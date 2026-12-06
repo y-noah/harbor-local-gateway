@@ -1,35 +1,49 @@
+import {createGatewayDiagnostics,createGatewayDiagnosticWriter,noteGatewayError} from './gateway-diagnostics.mjs';
+import {rollingReferenceWindow} from './reference-window.mjs';
 import http from 'node:http';
+import {createCodexSetupDownload} from './codex-setup-download.mjs';
+import {renderSetupScript} from './clients/harbor-setup/render.mjs';
+import {integer,name,expiry,bool,apiKeyValue,apiWeightValue} from './admin-input.mjs';
 import {homedir} from 'node:os';
 import {acquireInstance} from './instance.mjs';
-import {passwordHash,createAdminAuth} from './auth.mjs';
+import {passwordHash,createAdminAuth,adminCookieName} from './auth.mjs';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { Store, AppError, id, now, hash, usageWindow, nextDailyReset, modelAllowlist } from './store.mjs';
+import { Store, AppError, id, now, hash, usageWindow, modelAllowlist } from './store.mjs';
 import { runCodex, checkLogin, runnerEnv, codexAuthArgs } from './codex.mjs';
 import {readRateLimits,normalizeLimits,accountCapacity} from './rates.mjs';
+import {retainCodexQuotaDenials,codexQuotaDenials} from './codex-entitlements.mjs';
 import {createBalancer} from './balancing.mjs';
+import {normalizeConsumptionPolicy,normalizeConsumptionPolicyVersion} from './consumption-policy.mjs';
 import {needsReferenceReconciliation} from './pricing.mjs';
 import {runClaude,checkClaudeLogin,claudeEnv} from './claude.mjs';
 import {networkConfig,acceptsRequest} from './network.mjs';
 import {startCodexLogin,startLocalLogin} from './account-login.mjs';
 import {readJsonBody,responseBodyBytes} from './request-body.mjs';
-import {createResponsesTransport,validateResponses,validateCodexJson,codexJsonRoutes} from './responses.mjs';
-import {historyReader,historyQuery,requestObservation,requestsQuery,requestsReader} from './observability.mjs';
+import {createResponsesTransport,responseModelPolicyInput,validateResponses,validateCodexJson,codexJsonRoutes,responseErrorStatus} from './responses.mjs';
+import {historyReader,historyQuery,requestObservation,requestsQuery} from './observability.mjs';
 import {createPlatformService} from './platform-service.mjs';
 import {createPlatformTransport} from './platforms.mjs';
+import {createQueryService} from './query-service.mjs';
 
 const root=dirname(fileURLToPath(import.meta.url));
-function integer(value,label,{nullable=false,min=0,max=1e12}={}) {
-  if(nullable && (value===null || value===''))return null;
-  if(!Number.isSafeInteger(value)||value<min||value>max)throw new AppError(400,label+' 必须是有效整数');return value;
+// SQLite retains its original allocation only. Never accept a source setting
+// whose behavior this entry cannot enforce or persist.
+function sqliteConsumptionInput(payload,{create=false}={}){
+  const invalid=()=>{throw new AppError(400,'消耗来源与预期版本无效','consumption_policy_invalid');};
+  if(!payload||typeof payload!=='object'||Array.isArray(payload))invalid();
+  const policy=Object.hasOwn(payload,'consumption_policy'),expected=Object.hasOwn(payload,'expected_consumption_policy_version');
+  if(Object.hasOwn(payload,'consumption_policy_version')||create&&expected||!create&&policy!==expected)invalid();
+  if(!policy)return;
+  if(payload.consumption_policy===undefined)invalid();
+  const value=normalizeConsumptionPolicy(payload.consumption_policy),version=create?0:normalizeConsumptionPolicyVersion(payload.expected_consumption_policy_version);
+  if(value!=='inherit')throw new AppError(400,'此SQLite入口仅支持跟随现有分配，不能配置独立消耗来源','consumption_policy_unsupported');
+  if(version!==0)throw new AppError(409,'此SQLite入口没有该消耗来源版本','consumption_policy_conflict');
 }
-function name(value){if(typeof value!=='string'||!value.trim()||value.trim().length>60)throw new AppError(400,'名称需为 1–60 字');return value.trim();}
-function expiry(value){return integer(value,'到期时间',{nullable:true,max:9e15});}
-function bool(value){if(typeof value!=='boolean')throw new AppError(400,'状态无效');return value?1:0;}
 function equals(a,b){const x=Buffer.from(a||''),y=Buffer.from(b||'');return x.length===y.length&&timingSafeEqual(x,y);}
-const json=(res,status,body)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(body));};
+const json=(res,status,body)=>{noteGatewayError(res,status,body?.error?.type||body?.error?.code);res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(body));};
 const body=req=>readJsonBody(req);
 const codexBinFolder=()=>join(process.env.LOCALAPPDATA||join(homedir(),'AppData','Local'),'OpenAI','Codex','bin');
 function discoverCodex(folder=codexBinFolder()){
@@ -54,6 +68,7 @@ export function createGateway(options={}) {
     if(existsSync(configPath))config=JSON.parse(readFileSync(configPath,'utf8'));
     else {config={port:43127,adminToken:randomBytes(32).toString('base64url'),codexBinary:discoverCodex(),reserveTokens:32000};writeFileSync(configPath,JSON.stringify(config,null,2));}
   }
+  adminCookieName(config);
   if(!options.config){
     const binary=recoverCodexBinary(config.codexBinary);
     if(binary!==config.codexBinary){config.codexBinary=binary;writeFileSync(configPath,JSON.stringify(config,null,2));}
@@ -65,11 +80,13 @@ export function createGateway(options={}) {
     writeFileSync(configPath,JSON.stringify(config,null,2));
   }
   const adminAuth=createAdminAuth(config);
+  const setupDownloads=createCodexSetupDownload({auth:adminAuth,endpoint:()=>(network.origins[0]||'http://'+(network.listenHost==='::1'?'[::1]':network.listenHost)+':'+(server.address()?.port||network.port||config.port))+'/v1',render:renderSetupScript});
   const encryptionPath=join(data,'key-encryption.key');
   if(!existsSync(encryptionPath))writeFileSync(encryptionPath,randomBytes(32),{mode:0o600,flag:'wx'});
   const encryptionKey=readFileSync(encryptionPath);
   if(encryptionKey.length!==32)throw Error('Key encryption key invalid');
   const store=new Store(join(data,'gateway.sqlite'),{encryptionKey,pricingOptions:{clock:options.clock||Date.now,fetchImpl:options.pricingFetch||fetch}});
+  const queries=createQueryService(join(data,'gateway.sqlite'));
   const executor=options.executor||runCodex, checker=options.checker||checkLogin,rateReader=options.rateReader||readRateLimits;
   const responses=options.responsesTransport||createResponsesTransport();
   const apiResponses=options.apiResponsesTransport||createResponsesTransport({apiKeyMode:true,credentials:async(_binary,accountId)=>{
@@ -79,11 +96,8 @@ export function createGateway(options={}) {
   }});
   const usesApi=account=>account?.auth_mode==='openai_api';
   const inference=account=>usesApi(account)?apiResponses:responses;
-  const apiKeyValue=value=>{if(typeof value!=='string'||!value.trim()||value.length>4096||/\s/.test(value.trim()))throw new AppError(400,'请填写有效的官方API Key');return value.trim();};
   function apiWeight(accountId,value){
-    if(!Number.isFinite(value)||value<0||value>100||Math.abs(value*100-Math.round(value*100))>1e-8)throw new AppError(400,'API分配占比须为0至100，最多两位小数');
-    const other=store.get("SELECT COALESCE(SUM(api_weight),0) n FROM accounts WHERE auth_mode='openai_api' AND removed_at IS NULL AND id<>?",accountId).n;
-    if(other+value>100+1e-8)throw new AppError(400,'所有API账号的人工占比总和不能超过100%');return value;
+    return apiWeightValue(value,store.get("SELECT COALESCE(SUM(api_weight),0) n FROM accounts WHERE auth_mode='openai_api' AND removed_at IS NULL AND id<>?",accountId).n);
   }
   const claudeBinary=config.claudeBinary||join(root,'runtime','claude-cli','node_modules','@anthropic-ai','claude-code','bin','claude.exe');
   const provider=a=>a.kind==='claude'?{binary:claudeBinary,run:options.claudeExecutor||runClaude,check:options.claudeChecker||checkClaudeLogin,env:claudeEnv,loginArgs:['auth','login']}:{binary:config.codexBinary,run:executor,check:checker,env:runnerEnv,loginArgs:['login',...codexAuthArgs()]};
@@ -119,18 +133,23 @@ export function createGateway(options={}) {
         const data=await readQuota(account);
         if(stopping||(authVersions.get(account.id)||0)!==authVersion)return;
         const current=store.get('SELECT * FROM accounts WHERE id=?',account.id);if(current.route_epoch!==account.route_epoch)return;
+        let priorQuota=null;try{priorQuota=JSON.parse(current.quota_json);}catch{}
+        Object.assign(data,retainCodexQuotaDenials(priorQuota,data));
         let perPercent=current.tokens_per_percent;
         const windowId=data.windows.map(w=>w.reset).join(',');
         let baseline=null;try{baseline=JSON.parse(current.quota_calibration);}catch{}
-        if(!baseline||baseline.windowId!==windowId||data.remaining>baseline.remaining){baseline={windowId,remaining:data.remaining,used:beforeUsed};}
-        else if(baseline.remaining-data.remaining>=1){
-          const spend=beforeUsed-baseline.used;
-          if(spend>0)perPercent=Math.max(100,Math.min(1e7,spend/(baseline.remaining-data.remaining)));
-          baseline={windowId,remaining:data.remaining,used:beforeUsed};
+        if(data.windows.length&&Number.isFinite(data.remaining)){
+          if(!baseline||baseline.windowId!==windowId||data.remaining>baseline.remaining){baseline={windowId,remaining:data.remaining,used:beforeUsed};}
+          else if(baseline.remaining-data.remaining>=1){
+            const spend=beforeUsed-baseline.used;
+            if(spend>0)perPercent=Math.max(100,Math.min(1e7,spend/(baseline.remaining-data.remaining)));
+            baseline={windowId,remaining:data.remaining,used:beforeUsed};
+          }
         }
         store.run("UPDATE accounts SET state='ready',last_error=NULL,quota_json=?,quota_error=NULL,since_check_tokens=?,tokens_per_percent=?,quota_calibration=? WHERE id=?",JSON.stringify(data),Math.max(0,current.budget_used-beforeUsed),perPercent,JSON.stringify(baseline),account.id);
-        if(balancer.recover(account,data)&&account.route_block==='login_expired')authVersions.set(account.id,authVersion+1);
-        if(data.limitReached||data.remaining<=0)balancer.block(store.get('SELECT * FROM accounts WHERE id=?',account.id),'quota_exhausted',{quotaRefresh:true});
+        const denied=Object.values(codexQuotaDenials(data)).some(Boolean);
+        if(!denied&&balancer.recover(account,data)&&account.route_block==='login_expired')authVersions.set(account.id,authVersion+1);
+        if(denied||data.limitReached||data.remaining!==null&&data.remaining<=0)balancer.block(store.get('SELECT * FROM accounts WHERE id=?',account.id),'quota_exhausted',{quotaRefresh:true});
         if(balancer.settings().weighted)balancer.syncWeights();
         return data;
       }catch(e){if(!stopping&&(authVersions.get(account.id)||0)===authVersion&&store.get('SELECT route_epoch FROM accounts WHERE id=?',account.id)?.route_epoch===account.route_epoch)store.run('UPDATE accounts SET quota_error=? WHERE id=?',e.message,account.id);}
@@ -167,7 +186,7 @@ export function createGateway(options={}) {
       if(session.state==='uncertain')throw new AppError(409,'此会话的上次调用状态不确定，请创建新会话','session_uncertain');
       const latestAccount=store.get('SELECT * FROM accounts WHERE id=?',session.account_id);
       if(!latestAccount?.enabled||latestAccount.removed_at||!['ready','degraded'].includes(latestAccount.state))throw new AppError(503,'会话绑定账号不可用','session_account_unavailable');
-      if(!capacity(latestAccount,predicted).eligible)throw new AppError(429,'会话绑定账号预计额度不足；请等待恢复或创建新会话','session_quota_exhausted');
+      if(!capacity(latestAccount,predicted).eligible)throw new AppError(403,'会话绑定账号预计额度不足；请等待恢复或创建新会话','session_quota_exhausted');
       let delta=messages;
       if(session.message_count&&messages.length>1){
         if(messages.length<=session.message_count||digestMessages('',messages.slice(0,session.message_count))!==session.history_digest)throw new AppError(409,'完整历史与会话不匹配；请只发送本轮新消息，或创建新会话');
@@ -203,19 +222,17 @@ export function createGateway(options={}) {
     const authVersion=authVersions.get(account.id)||0;
     if(controller.signal.aborted){store.finish(requestId,{status:'cancelled',error:'排队期间取消'});reject(new AppError(499,'请求已取消'));return;}
     try{
-      const currentMember=store.authenticate(secret);store.checkModel(currentMember,model,job.responses?.tools);store.memberLimits.check(currentMember.id,model,{requestId,tools:job.responses?.tools});
+      const currentMember=store.authenticate(secret);store.checkModel(currentMember,model,job.policyTools,Boolean(job.jsonPath));store.memberLimits.check(currentMember.id,model,{requestId,tools:job.policyTools});
       if(!job.responses){
-      const held=store.get("SELECT COALESCE(SUM(reserved),0) n FROM requests WHERE member_id=? AND id<>?",currentMember.id,requestId).n;
-      const heldKey=store.get("SELECT COALESCE(SUM(reserved),0) n FROM requests WHERE key_id=? AND id<>?",currentMember.key_id,requestId).n;
-      if(currentMember.quota!==null&&currentMember.used+held>=currentMember.quota)throw new AppError(429,'排队期间员工额度已耗尽','quota_exceeded');
-      if(currentMember.key_quota!==null&&currentMember.key_used+heldKey>=currentMember.key_quota)throw new AppError(429,'排队期间 Key 额度已耗尽','key_quota_exceeded');
+      if(currentMember.quota!==null&&currentMember.used>=currentMember.quota)throw new AppError(403,'排队期间员工额度已耗尽','quota_exceeded');
+      if(currentMember.key_quota!==null&&currentMember.key_used>=currentMember.key_quota)throw new AppError(403,'排队期间 Key 额度已耗尽','key_quota_exceeded');
       }
     }catch(e){store.finish(requestId,{status:'rejected',error:e.message});reject(e);return;}
     const sessionState=store.get('SELECT enabled FROM sessions WHERE id=?',session.id);
     if(sessionState&&!sessionState.enabled){store.finish(requestId,{status:'rejected',error:'该会话已被禁止访问'});reject(new AppError(403,'该会话已被禁止访问','session_disabled'));return;}
     const current=store.get('SELECT * FROM accounts WHERE id=?',account.id);
     if(!current.enabled||current.removed_at||!['ready','degraded'].includes(current.state)||(job.responses&&current.route_block&&current.route_block!=='quota_exhausted')){store.finish(requestId,{status:'rejected',error:'绑定账号不可用'});reject(new AppError(503,'绑定账号不可用','session_account_unavailable'));return;}
-    if(!job.responses&&!capacity(current,predicted,requestId).eligible){store.finish(requestId,{status:'rejected',error:'绑定账号预计额度不足'});reject(new AppError(429,'绑定账号预计额度不足；会话不会换号'));return;}
+    if(!job.responses&&!capacity(current,predicted,requestId).eligible){store.finish(requestId,{status:'rejected',error:'绑定账号预计额度不足'});reject(new AppError(403,'绑定账号预计额度不足；会话不会换号','session_quota_exhausted'));return;}
     store.run("UPDATE requests SET status='running',account_id=?,route_version=? WHERE id=?",account.id,session.route_version||0,requestId);
     store.run('UPDATE accounts SET last_used=? WHERE id=?',now(),account.id);
     try{
@@ -267,13 +284,20 @@ export function createGateway(options={}) {
         const file=path==='/'?'index.html':path.slice(1);res.setHeader('Content-Type',file.endsWith('html')?'text/html; charset=utf-8':file.endsWith('js')?'text/javascript; charset=utf-8':'text/css; charset=utf-8');return res.end(readFileSync(join(root,'public',file)));
       }
       if(path==='/health'&&method==='GET')return json(res,200,{ok:true,service:'harbor',version:'1.0.0'});
-      if(path==='/api/auth/login'&&method==='POST'){const b=await body(req);adminAuth.login(b.password,res);return json(res,200,{ok:true});}
+      if(path==='/api/auth/login'&&method==='POST'){const b=await body(req);await adminAuth.loginAsync(b.password,res);return json(res,200,{ok:true});}
       if(path==='/api/auth/logout'&&method==='POST'){adminAuth.logout(req,res);return json(res,200,{ok:true});}
       if(path==='/api/auth/session'&&method==='GET')return json(res,200,{authenticated:adminAuth.authenticated(req)});
+      if(await setupDownloads.handle(req,res))return;
       if(path.startsWith('/api/admin/')){
         authAdmin(req);
         if(await platforms.admin(req,res,url))return;
-        if(path==='/api/admin/requests'&&method==='GET')return json(res,200,requestsReader(store,requestsQuery(url.searchParams)));
+        if(path==='/api/admin/requests'&&method==='GET'){
+          const query=requestsQuery(url.searchParams),at=now();
+          if(query.view==='list')return json(res,200,await queries.list(query,at));
+          const list=query.view==='summary'?{}:await queries.list({...query,view:'list'},at);
+          const statistics=await queries.statistics({...query,snapshot:list.snapshot||query.snapshot},at);
+          return json(res,200,{...list,...statistics,...(list.watermark!==undefined?{listWatermark:list.watermark}:{} )});
+        }
         if(path==='/api/admin/balancing/explanation'&&method==='GET')return json(res,200,balancer.explain());
         if(path==='/api/admin/history'&&method==='GET')return json(res,200,historyReader(store).list(historyQuery(url.searchParams)));
         const batch=path.match(/^\/api\/admin\/history\/nightly\/(\d{4}-\d{2}-\d{2})$/);
@@ -296,6 +320,7 @@ export function createGateway(options={}) {
         if(path==='/api/admin/pricing'&&method==='GET')return json(res,200,store.pricing.status());
         if(path==='/api/admin/pricing'&&method==='PATCH')return json(res,200,store.pricing.configure(await body(req)));
         if(path==='/api/admin/pricing/refresh'&&method==='POST')return json(res,200,await store.pricing.refresh({force:true}));
+        if(path==='/api/admin/balancing/schedule'&&method==='PATCH')return json(res,200,balancer.saveTransferSchedule(await body(req)));
         if(path==='/api/admin/balancing/weights'&&method==='PATCH')return json(res,200,balancer.saveWeights(await body(req)));
         if(path==='/api/admin/balancing/preview'&&method==='POST'){
           const result=await balancer.preview();
@@ -317,7 +342,7 @@ export function createGateway(options={}) {
           if(!session||session.member_removed)throw new AppError(404,'会话不存在');
           const enabled=b.enabled===undefined?session.enabled:bool(b.enabled);
           let nightly=b.nightly_enabled===undefined?(b.account_id!==undefined?0:session.nightly_enabled):bool(b.nightly_enabled);
-          let nightlyExpires=nightly?null:(b.account_id!==undefined||b.nightly_enabled!==undefined?nextDailyReset((options.clock||Date.now)()):session.nightly_expires);
+          let nightlyExpires=nightly?null:(b.account_id!==undefined||b.nightly_enabled!==undefined?balancer.nextReset():session.nightly_expires);
           let accountId=session.account_id,upstreamThread=session.upstream_thread,version=session.route_version;
           if(b.account_id!==undefined){
             if(session.protocol!=='responses')throw new AppError(409,'旧 CLI Session 的上下文保存在原账号目录，暂不支持切换绑定账号','session_route_unsupported');
@@ -343,11 +368,16 @@ export function createGateway(options={}) {
           return json(res,200,{ok:true,route_version:version});
         }
         if(path==='/api/admin/members'&&method==='POST'){
-          const b=await body(req);return json(res,201,store.createMember(name(b.name),integer(b.quota,'额度',{nullable:true}),expiry(b.expires),modelAllowlist(b.allowed_models===undefined?null:b.allowed_models)));
+          const b=await body(req);sqliteConsumptionInput(b,{create:true});return json(res,201,store.createMember(name(b.name),integer(b.quota,'额度',{nullable:true}),expiry(b.expires),modelAllowlist(b.allowed_models===undefined?null:b.allowed_models)));
         }
         const limitsMatch=path.match(/^\/api\/admin\/members\/([a-f0-9-]+)\/usage-limits$/);
-        if(limitsMatch&&method==='GET')return json(res,200,store.memberLimits.status(limitsMatch[1]));
-        if(limitsMatch&&method==='PATCH'){store.memberLimits.save(limitsMatch[1],await body(req));return json(res,200,store.memberLimits.status(limitsMatch[1]));}
+        if(limitsMatch&&method==='GET'){
+          const params=url.searchParams;
+          if(!params.has('view'))return json(res,200,store.memberLimits.status(limitsMatch[1]));
+          if(params.size!==1||params.get('view')!=='configuration')throw new AppError(400,'员工限额查询视图无效');
+          return json(res,200,{...store.memberLimits.configuration(limitsMatch[1]),currency:'USD',usage_pending:true});
+        }
+        if(limitsMatch&&method==='PATCH'){const saved=store.memberLimits.save(limitsMatch[1],await body(req));return json(res,200,{...saved,currency:'USD',usage_pending:true});}
         const memberMatch=path.match(/^\/api\/admin\/members\/([a-f0-9-]+)$/);
         if(memberMatch&&method==='DELETE'){
           const m=store.get('SELECT * FROM members WHERE id=? AND removed_at IS NULL',memberMatch[1]);if(!m)throw new AppError(404,'员工不存在或已移除');
@@ -362,9 +392,10 @@ export function createGateway(options={}) {
         }
         if(memberMatch&&method==='PATCH'){
           const b=await body(req),m=store.get('SELECT * FROM members WHERE id=? AND removed_at IS NULL',memberMatch[1]);if(!m)throw new AppError(404,'员工不存在或已移除');
+          if(['consumption_policy','consumption_policy_version','expected_consumption_policy_version'].some(field=>Object.hasOwn(b,field)))throw new AppError(400,'请在对应Key中设置消耗来源','consumption_policy_invalid');
           store.run('UPDATE members SET name=?,quota=?,enabled=? WHERE id=?',b.name===undefined?m.name:name(b.name),b.quota===undefined?m.quota:integer(b.quota,'额度',{nullable:true}),b.enabled===undefined?m.enabled:bool(b.enabled),m.id);store.audit('member.update',m.id);return json(res,200,{ok:true});
         }
-        if(path==='/api/admin/keys'&&method==='POST'){const b=await body(req);return json(res,201,store.createKey(b.memberId,expiry(b.expires),b.quota===undefined?null:integer(b.quota,'Key 额度',{nullable:true}),modelAllowlist(b.allowed_models===undefined?null:b.allowed_models)));}
+        if(path==='/api/admin/keys'&&method==='POST'){const b=await body(req);sqliteConsumptionInput(b,{create:true});return json(res,201,store.createKey(b.memberId,expiry(b.expires),b.quota===undefined?null:integer(b.quota,'Key 额度',{nullable:true}),modelAllowlist(b.allowed_models===undefined?null:b.allowed_models)));}
         const keyMatch=path.match(/^\/api\/admin\/keys\/([a-f0-9-]+)$/);
         if(keyMatch&&method==='DELETE'){
           const k=store.get('SELECT * FROM keys WHERE id=? AND removed_at IS NULL',keyMatch[1]);if(!k)throw new AppError(404,'Key 不存在或已删除');
@@ -377,6 +408,7 @@ export function createGateway(options={}) {
         }
         if(keyMatch&&method==='PATCH'){
           const b=await body(req),k=store.get('SELECT * FROM keys WHERE id=? AND removed_at IS NULL',keyMatch[1]);if(!k)throw new AppError(404,'Key 不存在或已删除');
+          sqliteConsumptionInput(b);
           const changesModels=b.allowed_models!==undefined;
           if(changesModels&&b.expected_model_policy_version!==k.model_policy_version)throw new AppError(409,'模型权限已变化，请重新打开设置','model_policy_conflict');
           const allowed=changesModels?(b.allowed_models===null?null:JSON.stringify(modelAllowlist(b.allowed_models))):k.allowed_models;
@@ -516,7 +548,7 @@ export function createGateway(options={}) {
         return json(res,200,{object:'list',data:[...(allowed===null?['codex','claude']:[]).map(id=>({id,object:'model',owned_by:'local'})),...models.map(m=>({id:m.slug,object:'model',owned_by:'openai'}))],models});
       }
       if(path==='/api/me'&&method==='GET'){
-        const m=employee(req),w=store.pruneUsage();return json(res,200,{id:m.id,name:m.name,standard:store.pricing.inWindow('member_id',m.id),keyStandard:store.pricing.inWindow('key_id',m.key_id),expires:m.expires,allowed_models:store.allowedModels(m),usage_limits:store.memberLimits.status(m.id),usageWindow:w});
+        const m=employee(req),at=now(),w=rollingReferenceWindow(at);return json(res,200,{id:m.id,name:m.name,standard:store.pricing.inWindow('member_id',m.id,at),keyStandard:store.pricing.inWindow('key_id',m.key_id,at),expires:m.expires,allowed_models:store.allowedModels(m),usage_limits:store.memberLimits.status(m.id),usageWindow:w});
       }
       if((path==='/v1/responses'||codexJsonRoutes.has(path.slice(3))&&path.startsWith('/v1/'))&&method==='POST'){
         const m=employee(req);
@@ -529,7 +561,8 @@ export function createGateway(options={}) {
           try{original=await readJsonBody(req,{maxBytes:responseBodyBytes,compressed:true});}
           finally{const remaining=responsePreparing.get(m.id)-1;if(remaining)responsePreparing.set(m.id,remaining);else responsePreparing.delete(m.id);}
           const payload=jsonPath?validateCodexJson(original,jsonPath):validateResponses(original);
-          store.checkModel(m,payload.model,payload.tools);store.memberLimits.check(m.id,payload.model,{tools:payload.tools});
+          const policyTools=jsonPath?payload.tools:responseModelPolicyInput(payload).tools;
+          store.checkModel(m,payload.model,policyTools,Boolean(jsonPath));store.memberLimits.check(m.id,payload.model,{tools:policyTools});
           if(req.aborted||res.destroyed)throw new AppError(499,'客户端已断开','client_cancelled');
           const clientId=req.headers['thread-id']||req.headers['session-id']||req.headers.session_id||req.headers['x-codex-thread-id']||payload.prompt_cache_key;
           if(clientId!==undefined&&(typeof clientId!=='string'||!clientId.length))throw new AppError(400,'客户端会话标识无效');
@@ -580,12 +613,12 @@ export function createGateway(options={}) {
           };
           try{
             const result=await new Promise((resolve,reject)=>{
-              const job={requestId,model:payload.model,resolve,reject,controller,secret,session,responses:payload,jsonPath,protocolHeaders:req.headers,collectOutput:!original.stream,onEvent:emit};
+              const job={requestId,model:payload.model,resolve,reject,controller,secret,session,responses:payload,policyTools,jsonPath,protocolHeaders:req.headers,collectOutput:!original.stream,onEvent:emit};
               startJob(job,store.get('SELECT * FROM accounts WHERE id=?',session.account_id));
             });
             if(!res.destroyed){if(original.stream){await emit(result.terminal);res.end();}else json(res,200,result.response);}
           }catch(e){
-            if(res.headersSent&&!res.destroyed){await emit({type:'error',error:{type:e.code||'upstream_error',message:e.status?e.message:'网关处理失败'}});res.end();}
+            if(res.headersSent&&!res.destroyed){noteGatewayError(res,responseErrorStatus(e)||500,e.code||'upstream_error');await emit({type:'error',error:{type:e.code||'upstream_error',message:e.status?e.message:'网关处理失败'}});res.end();}
             else throw e;
           }finally{controllers.delete(controller);}
         }finally{const left=responseMembers.get(m.id)-1;if(left)responseMembers.set(m.id,left);else responseMembers.delete(m.id);}
@@ -594,7 +627,8 @@ export function createGateway(options={}) {
       if(path==='/v1/chat/completions'&&method==='POST'){
         const m=employee(req);
         if(admittedMembers.has(m.id))throw new AppError(429,'该员工已有请求在处理，请稍后再试','member_busy');
-        if(stopping||admittedMembers.size>=16)throw new AppError(429,'请求准备队列已满，请稍后重试');
+        if(stopping)throw new AppError(503,'服务停止','service_stopping');
+        if(admittedMembers.size>=16)throw new AppError(429,'请求准备队列已满，请稍后重试','gateway_busy');
         store.allowance(m,config.reserveTokens);
         admittedMembers.add(m.id);
         try{
@@ -605,14 +639,16 @@ export function createGateway(options={}) {
         const kind=b.model||'codex';store.checkModel(m,kind);store.memberLimits.check(m.id,kind);
         if(b.max_tokens!==undefined||b.max_completion_tokens!==undefined)throw new AppError(400,'订阅 CLI 无硬输出 Token 上限，暂不支持 max_tokens 参数');
         if(b.stream!==undefined&&typeof b.stream!=='boolean')throw new AppError(400,'stream 必须为布尔值');
-        if(stopping||queue.length>=5)throw new AppError(429,'队列已满，请稍后重试');
+        if(stopping)throw new AppError(503,'服务停止','service_stopping');
+        if(queue.length>=5)throw new AppError(429,'队列已满，请稍后重试','gateway_busy');
         if(!store.get("SELECT id FROM accounts WHERE kind=? AND enabled=1 AND state IN ('ready','degraded')",kind))throw new AppError(503,'没有可用的 '+kind+' 订阅账号，请检查账号池');
         const secret=(req.headers.authorization||'').replace(/^Bearer /,'');
         const messages=b.messages.map(({role,content})=>({role,content})),predicted=expectedTokens(messages);
         const {session,delta,isNew}=await sessionFor(m,b.session_id||req.headers['x-harbor-session'],messages,predicted,kind);
         // Recheck queue and credentials after asynchronous quota reads.
         if(req.aborted||res.destroyed)throw new AppError(499,'客户端已断开');
-        if(stopping||queue.length>=5)throw new AppError(429,'队列已满，请稍后重试');store.authenticate(secret);
+        if(stopping)throw new AppError(503,'服务停止','service_stopping');
+        if(queue.length>=5)throw new AppError(429,'队列已满，请稍后重试','gateway_busy');store.authenticate(secret);
         if(isNew)session.account_id=chooseAccount(predicted,kind).id;
         const requestId=store.reserve(m,req.socket.remoteAddress||'unknown',String(req.headers['user-agent']||'').slice(0,200),config.reserveTokens,kind);
         if(isNew)store.run('INSERT INTO sessions(id,member_id,account_id,created,updated) VALUES(?,?,?,?,?)',session.id,m.id,session.account_id,session.created,session.updated);
@@ -640,20 +676,22 @@ export function createGateway(options={}) {
       }
       throw new AppError(404,'接口不存在');
     }catch(e){
-      if(e.status===429)console.warn('[gateway_rejection]',JSON.stringify({status:429,code:e.code||'rate_limit'}));
-      if(!res.headersSent&&!res.destroyed)json(res,e.status||500,{error:{message:e.status?e.message:'服务内部错误，请查看本机日志',type:e.code||'server_error'}});
-      if(!e.status)console.error('[server]',e.message);
+      const status=responseErrorStatus(e);
+      if(!options.onDiagnostic&&status===429)console.warn('[gateway_rejection]',JSON.stringify({status:429,code:e.code||'rate_limit'}));
+      if(!res.headersSent&&!res.destroyed)json(res,status||500,{error:{message:e.status?e.message:'服务内部错误，请查看本机日志',type:e.code||'server_error'}});
+      if(!options.onDiagnostic&&!e.status)console.error('[server]',e.message);
     }
   }
-  const server=http.createServer(handler);
+  const diagnostics=options.onDiagnostic&&createGatewayDiagnostics({component:'sqlite_gateway',emit:options.onDiagnostic});
+  const server=http.createServer((req,res)=>{diagnostics?.watch(req,res);return handler(req,res);});
   let closePromise;
-  function close(){if(closePromise)return closePromise;closePromise=(async()=>{stopping=true;clearInterval(maintenance);platforms.close();const pricingClosed=store.pricing.close();for(const c of controllers)c.abort();for(const c of logins.values())c.flow.cancel();while(queue.length){const job=queue.shift();clearTimeout(job.queueTimer);store.finish(job.requestId,{status:'cancelled',error:'服务停止'});job.reject(new AppError(503,'服务停止'));}await new Promise(resolve=>server.close(resolve));await Promise.allSettled([...tasks,...loginTasks,...quotaReads.values(),...quotaFetches.values(),balancer.pending()]);await pricingClosed;store.close();})();return closePromise;}
+  function close(){if(closePromise)return closePromise;closePromise=(async()=>{stopping=true;clearInterval(maintenance);platforms.close();const queryClosed=queries.close(),pricingClosed=store.pricing.close();for(const c of controllers)c.abort();for(const c of logins.values())c.flow.cancel();while(queue.length){const job=queue.shift();clearTimeout(job.queueTimer);store.finish(job.requestId,{status:'cancelled',error:'服务停止'});job.reject(new AppError(503,'服务停止'));}await new Promise(resolve=>server.close(resolve));await Promise.allSettled([...tasks,...loginTasks,...quotaReads.values(),...quotaFetches.values(),balancer.pending()]);await pricingClosed;await queryClosed;store.close();})();return closePromise;}
   return {server,store,config,close,data,runtime,network,balancer};
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   process.umask(0o077);
   const instance=await acquireInstance(resolve(process.env.HARBOR_DATA_DIR||join(root,'data')));
   const stopped=()=>instance.release().then(()=>process.exit(0));
-  const app=createGateway({onStopped:stopped});app.server.listen(app.network.port||app.config.port,app.network.listenHost,()=>console.log('Harbor ready'));
+  const app=createGateway({onStopped:stopped,onDiagnostic:createGatewayDiagnosticWriter(process.stdout)});app.server.listen(app.network.port||app.config.port,app.network.listenHost,()=>console.log('Harbor ready'));
   for(const signal of ['SIGINT','SIGTERM'])process.on(signal,()=>app.close().then(stopped));
 }

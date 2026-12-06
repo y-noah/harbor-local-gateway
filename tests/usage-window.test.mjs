@@ -23,15 +23,15 @@ test('rolling twelve hours use completion boundaries across midnight and isolate
  assert.equal(result.keys.find(k=>k.id===b.keyId).standard_12h.total_exact,'0.0000781');assert.equal(result.keys.find(k=>k.id===a.keyId).standard.total_exact,'0.0006743');
  assert.equal(s.snapshot(at+1).keys.find(k=>k.id===a.keyId).standard_12h.total_exact,'0.0004181');
 });
-test('all aggregate scopes use the same seven days and retain archived measurements outside the visible window',t=>{
- const f=fixture(t),s=f.store,m=s.createMember('Fixture',null,null),at=Date.now(),w=usageWindow(at);
+test('owner spend uses 168 hours while daily reports use seven Beijing dates and retain earlier measurements',t=>{
+ const f=fixture(t),s=f.store,m=s.createMember('Fixture',null,null),at=Date.parse('2026-11-12T12:00:00+08:00'),w=usageWindow(at);
  s.run("INSERT INTO accounts(id,name,home,state) VALUES('account','Fixture','unused','ready')");
  const old=record(s,m,w.start-1,9000),first=record(s,m,w.start,10),current=record(s,m,at,20,'unknown',1);
  record(s,m,w.end,8000);s.prunedStart=null;
  const snapshot=s.snapshot(at);
  assert.equal(snapshot.totals.standard.total_exact,'0.0000381');assert.equal(snapshot.totals.requests,2);assert.equal(snapshot.totals.success,1);assert.equal(snapshot.totals.standard.unmetered,1);
- for(const x of [snapshot.keys[0],snapshot.members[0]]){assert.equal(x.standard.total_exact,'0.0000381');assert.equal(x.standard.unmetered,1);assert.equal(x.ips,1);}
- assert.equal(snapshot.accounts[0].standard.total_exact,'0.0000381');assert.equal(snapshot.daily.reduce((n,d)=>n+d.requests,0),2);assert.equal(snapshot.daily.reduce((n,d)=>n+(d.standard.total||0),0),0.0000381);
+ for(const x of [snapshot.keys[0],snapshot.members[0]]){assert.equal(x.standard.total_exact,'0.0180562');assert.equal(x.standard.requests,3);assert.equal(x.standard.unmetered,1);assert.equal(x.ips,1);}
+ assert.equal(snapshot.accounts[0].standard.total_exact,'0.0180562');assert.equal(snapshot.daily.reduce((n,d)=>n+d.requests,0),2);assert.equal(snapshot.daily.reduce((n,d)=>n+(d.standard.total||0),0),0.0000381);
  assert.equal(s.get('SELECT input+output+cached+usage_unknown n FROM requests WHERE id=?',old).n,9003);
  assert.equal(snapshot.requests.length,2);assert.equal(s.usageFor('key_id',m.keyId,at).used,34);
  // The boundary-day row leaves the visible window but its stored measurements remain.

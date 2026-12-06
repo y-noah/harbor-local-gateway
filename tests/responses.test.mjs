@@ -272,3 +272,35 @@ test('non-streaming output retains ordered done items when the terminal response
  const full=complete([message]);const {transport}=fixtureTransport(()=>eventStream([...events.slice(0,-1),full]));const normal=await transport.run({payload:{model,input:[],stream:true}});assert.deepEqual(normal.response,full.response);
  const streamedOnly=fixtureTransport(()=>eventStream(events));const uncollected=await streamedOnly.transport.run({payload:{model,input:[],stream:true},collectOutput:false});assert.deepEqual(uncollected.response.output,[]);
 });
+
+for(const declared of [true,false])test('JSON image response bounds cancel '+(declared?'declared':'chunked')+' oversized bodies without retry',async()=>{
+ let calls=0,cancelled=false;const transport=createResponsesTransport({maxJsonResponseBytes:256,credentials:async()=>({token:'synthetic',accountId:'synthetic'}),version:async()=>'test',fetchImpl:async()=>{calls++;return new Response(new ReadableStream({start(c){c.enqueue(new Uint8Array(300));},cancel(){cancelled=true;}}),{headers:declared?{'content-length':'300'}:{}});}});
+ await assert.rejects(transport.runJson({path:'/images/generations',payload:imagePayload}),error=>error.code==='upstream_response_too_large'&&error.usageKnown===false);assert.equal(calls,1);assert.equal(cancelled,true);
+});
+
+test('JSON response resource configuration rejects invalid bounds and keeps exact-boundary JSON responses usable',async()=>{
+ for(const maxJsonResponseBytes of [0,255,1.5,512*1024*1024+1])assert.throws(()=>createResponsesTransport({maxJsonResponseBytes}),{code:'upstream_configuration'});
+ const body=JSON.stringify({data:[{b64_json:'x'.repeat(500)}],usage:{input_tokens:1,output_tokens:0}}),transport=createResponsesTransport({maxJsonResponseBytes:Buffer.byteLength(body),credentials:async()=>({token:'synthetic',accountId:'synthetic'}),version:async()=>'test',fetchImpl:async()=>new Response(body)});const result=await transport.runJson({path:'/images/generations',payload:imagePayload});assert.equal(result.input,1);assert.equal(result.usageKnown,true);
+});
+
+test('upstream request identifier follows response headers through success and failures without using response IDs',async()=>{
+ const run=async(response,json=false)=>{const {transport}=fixtureTransport(()=>response);return json?transport.runJson({path:'/images/generations',payload:imagePayload}):transport.run({payload:{model,input:'synthetic'}});};
+ const successful=eventStream([complete()]);successful.headers.set('x-request-id','req_synthetic-123');assert.equal((await run(successful)).upstreamRequestId,'req_synthetic-123');
+ assert.equal((await run(eventStream([complete()]))).upstreamRequestId,undefined);
+ for(const id of ['sk-synthetic-secret','hg_synthetic-secret','x'.repeat(129)]){const response=eventStream([complete()]);response.headers.set('x-request-id',id);assert.equal((await run(response)).upstreamRequestId,undefined);}
+ await assert.rejects(run(Response.json({error:{message:'synthetic'}},{status:429,headers:{'x-request-id':'req_rejected'}})),e=>e.code==='upstream_rate_limit'&&e.upstreamRequestId==='req_rejected');
+ await assert.rejects(run(new Response('data: broken\n\n',{headers:{'content-type':'text/event-stream','x-request-id':'req_broken'}})),e=>e.code==='upstream_protocol'&&e.upstreamRequestId==='req_broken');
+ const image=Response.json({data:[{b64_json:'synthetic'}],usage:{input_tokens:1,output_tokens:0}},{headers:{'x-request-id':'req_image'}});assert.equal((await run(image,true)).upstreamRequestId,'req_image');
+ await assert.rejects(run(new Response('invalid',{headers:{'x-request-id':'req_bad_json'}}),true),e=>e.code==='upstream_protocol'&&e.upstreamRequestId==='req_bad_json');
+});
+
+for(const stream of [false,true])test('overload '+(stream?'after SSE starts':'before buffered response')+' is safe, single dispatch and leaves account ready',async t=>{
+ const error={code:'server_is_overloaded',type:'service_unavailable_error',message:'fixture-private-overload'};
+ const app=await setup(t,()=>eventStream([...(stream?[{type:'response.output_text.delta',delta:'synthetic partial output'}]:[]),{...error,type:'error'},{type:'response.failed',response:{status:'failed',error}}])),m=app.member();
+ const response=await app.send(m,{stream}),text=await response.text();assert.equal(response.status,stream?200:503);
+ assert.match(text,/upstream_overloaded/);assert.match(text,/上游服务当前过载，请稍后重试/);assert.doesNotMatch(text,/fixture-private-overload|server_is_overloaded|service_unavailable_error|upstream_incomplete/);
+ if(stream){const events=text.split('\n').filter(line=>line.startsWith('data: ')).map(line=>JSON.parse(line.slice(6)));assert.equal(events[0].type,'response.output_text.delta');assert.deepEqual(events.at(-1),{type:'error',error:{type:'upstream_overloaded',message:'上游服务当前过载，请稍后重试'}});}
+ assert.equal(app.calls.length,1);assert.equal(JSON.parse(app.calls[0].options.body).model,model);
+ const account=app.store.get('SELECT state,last_error,route_block FROM accounts');assert.equal(account.state,'ready');assert.equal(account.last_error,null);assert.equal(account.route_block,null);
+ const request=app.store.get('SELECT status,error FROM requests');assert.equal(request.status,'unknown');assert.equal(request.error,'上游服务当前过载，请稍后重试');assert.equal(app.store.get('SELECT unmetered FROM keys').unmetered,1);
+});

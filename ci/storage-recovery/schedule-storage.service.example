@@ -1,0 +1,9 @@
+# 安装为 harbor-postgres-backup-schedule.service.d/95-tools-storage.conf。
+# 保留现有 schedule unit 的环境、重启与限额配置，只替换标准执行入口。
+[Unit]
+Requires=harbor-storage-tools-views.service
+After=harbor-storage-tools-views.service
+
+[Service]
+ExecStart=
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/harbor/storage-recovery/tools-storage.py run -- /opt/harbor-storage-tools/node/bin/node /opt/harbor-storage-tools/app/storage-backup.mjs schedule

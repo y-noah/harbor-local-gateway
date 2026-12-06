@@ -65,7 +65,7 @@ test('platform uses per-member shared limits; closed switch preserves legacy beh
   const app=await fixture(t,{upstream:compatible}),id=await app.create();await app.check(id);
   app.store.pricing.configure({expectedVersion:app.store.pricing.status().settings.version,manualRates:{'deepseek/example-model':{input:'1',cached:'0.5',output:'2',source:'合成验收费率'}}});
   app.store.memberLimits.save(app.member.memberId,{expected_version:0,enabled:true,rules:[{model:'deepseek/example-model',hours:24,limit_usd:'0.00'}]});
-  assert.equal((await app.chat()).status,429);const sibling=app.store.createKey(app.member.memberId);assert.equal((await app.chat({},sibling.secret)).status,429);assert.equal(app.calls.filter(c=>c.path.includes('chat/completions')).length,0);
+  assert.equal((await app.chat()).status,403);const sibling=app.store.createKey(app.member.memberId);assert.equal((await app.chat({},sibling.secret)).status,403);assert.equal(app.calls.filter(c=>c.path.includes('chat/completions')).length,0);
   app.store.memberLimits.save(app.member.memberId,{expected_version:1,enabled:false});assert.equal((await app.chat()).status,200);
 });
 test('unknown or malformed upstream usage is never recorded as free usage',async t=>{
@@ -73,6 +73,23 @@ test('unknown or malformed upstream usage is never recorded as free usage',async
 });
 test('upstream authentication messages cannot leak credentials or body',async t=>{
   const app=await fixture(t,{upstream:(req,res)=>{res.writeHead(401);res.end('synthetic-upstream-key private-upstream-text');}}),id=await app.create();const result=await app.check(id);assert.equal(result.status,401);assert.ok(!JSON.stringify(result).includes('synthetic-upstream-key'));assert.equal(app.store.get('SELECT state FROM accounts WHERE id=?',id).state,'offline');
+});
+test('upstream quota and request rate limits stay distinguishable',async t=>{
+  let code='insufficient_quota';
+  const app=await fixture(t,{upstream:(req,res)=>{
+    if(req.url.endsWith('/models'))return compatible(req,res);
+    res.writeHead(429,{'Content-Type':'application/json'});
+    res.end(JSON.stringify({error:{code,message:'synthetic private upstream text'}}));
+  }}),id=await app.create();
+  assert.equal((await app.check(id)).status,200);
+  const exhausted=await app.chat();
+  assert.equal(exhausted.status,403);
+  assert.match(exhausted.body.error.message,/额度已用完/);
+  assert.doesNotMatch(JSON.stringify(exhausted.body),/synthetic private upstream text/);
+  code='rate_limit_exceeded';
+  const limited=await app.chat();
+  assert.equal(limited.status,429);
+  assert.doesNotMatch(limited.body.error.message,/额度/);
 });
 test('credential replacement invalidates a late connection check',async t=>{
   let release,entered;const gate=new Promise(resolve=>release=resolve),started=new Promise(resolve=>entered=resolve);
@@ -135,15 +152,15 @@ test('R1 official normalized Qoder counters preserve exact USD and do not reject
   const app=await fixture(t,{transport:createPlatformTransport({qoderBinary:binary})}),id=await app.create('qoder');await app.check(id);const model='qoder/'+JSON.parse(app.store.get('SELECT platform_models FROM accounts WHERE id=?',id).platform_models)[0];
   app.store.pricing.configure({expectedVersion:app.store.pricing.status().settings.version,manualRates:{[model]:{input:'1',cached:'0.5',output:'1',source:'合成验收费率'}}});app.store.memberLimits.save(app.member.memberId,{expected_version:0,enabled:true,rules:[{model,hours:24,limit_usd:'1.00'}]});
   const first=await app.chat({model});assert.equal(first.status,200);assert.equal(first.body.usage.prompt_tokens,1000000);assert.equal(first.body.harbor_standard_usage.total_exact,'0.85001');assert.equal(app.store.get('SELECT input FROM requests').input,1000000);
-  assert.equal(app.store.memberLimits.status(app.member.memberId).usage[0].blocked,false);assert.equal((await app.chat({model})).status,200);assert.equal((await app.chat({model})).status,429);
+  assert.equal(app.store.memberLimits.status(app.member.memberId).usage[0].blocked,false);assert.equal((await app.chat({model})).status,200);assert.equal((await app.chat({model})).status,403);
 });
-test('R1 a Qoder result with masked zero usage cannot bypass a configured USD ceiling',async t=>{
+test('Qoder masked zero usage remains unknown without blocking subsequent requests',async t=>{
   const root=mkdtempSync(join(tmpdir(),'harbor-qoder-masked-'));t.after(()=>rmSync(root,{recursive:true,force:true}));const binary=join(root,'qoder');
   writeFileSync(binary,`#!/usr/bin/env node\nif(process.argv.includes('--list-models')){console.log('MODEL\\nPerformance');process.exit(0);}process.stdin.resume();process.stdin.on('end',()=>console.log(JSON.stringify({result:'合成有输出但计量隐藏',usage:{input_tokens:0,output_tokens:0,cache_read_input_tokens:0,cache_creation_input_tokens:0}})));\n`,{mode:0o700});
   const app=await fixture(t,{transport:createPlatformTransport({qoderBinary:binary})}),id=await app.create('qoder');await app.check(id);const model='qoder/'+JSON.parse(app.store.get('SELECT platform_models FROM accounts WHERE id=?',id).platform_models)[0];
   app.store.pricing.configure({expectedVersion:app.store.pricing.status().settings.version,manualRates:{[model]:{input:'1',cached:'1',output:'1',source:'合成验收费率'}}});app.store.memberLimits.save(app.member.memberId,{expected_version:0,enabled:true,rules:[{model,hours:24,limit_usd:'1.00'}]});
   const result=await app.chat({model});assert.equal(result.status,200);assert.equal(result.body.usage,null);assert.equal(app.store.get('SELECT usage_unknown FROM requests').usage_unknown,1);assert.notEqual(result.body.harbor_standard_usage.state,'priced');
-  const denied=await app.chat({model});assert.equal(denied.status,409);assert.equal(denied.body.error.type,'member_model_usage_unknown');
+  const next=await app.chat({model});assert.equal(next.status,200);assert.equal(next.body.usage,null);const status=app.store.memberLimits.status(app.member.memberId).usage[0];assert.equal(status.unresolved,2);assert.equal(status.blocked,false);assert.equal(status.used_usd,'0');
 });
 test('R3 unsupported Qoder arguments do not create unknown usage or block the next request',async t=>{
   let runs=0;const app=await fixture(t,{transport:{models:async()=>['example-model'],run:async()=>{runs++;return {text:'done',input:1,output:1,cached:0,usageKnown:true};}}}),id=await app.create('qoder');await app.check(id);
@@ -188,4 +205,8 @@ test('WorkBuddy refresh is single-flight and revoked Key is rechecked before dis
   const deadline=Date.now()+2000;while(app.store.get('SELECT COUNT(*) n FROM requests').n<2&&Date.now()<deadline)await new Promise(r=>setTimeout(r,5));
   try{assert.equal(app.store.get('SELECT COUNT(*) n FROM requests').n,2);app.store.run('UPDATE keys SET enabled=0 WHERE id=?',app.member.keyId);}finally{release();}
   const results=await Promise.all([first,second]);assert.deepEqual(results.map(r=>r.status),[403,403]);assert.equal(refreshes,1);assert.equal(runs,0);assert.ok(app.store.all('SELECT status FROM requests').every(r=>r.status==='rejected'));
+});
+
+test('WorkBuddy incremental text observation preserves Unicode across byte splits and observer failures do not affect usage',async()=>{
+ const frame=value=>'data: '+JSON.stringify(value)+'\r\n\r\n',raw=Buffer.from(frame({choices:[{index:0,delta:{content:'中文 🍋'}}]})+frame({model:'example-model',choices:[{index:0,finish_reason:'stop'}],usage:{prompt_tokens:100,completion_tokens:20}})+'data: [DONE]\r\n\r\n'),seen=[],transport=createPlatformTransport({fetchImpl:async()=>new Response(new ReadableStream({start(controller){for(let at=0;at<raw.length;at+=2)controller.enqueue(raw.subarray(at,at+2));controller.close();}}))});const result=await transport.run({kind:'workbuddy'},{accessToken:'synthetic'},{model:'workbuddy/example-model',messages:payload.messages},undefined,{onText:text=>{seen.push(text);throw Error('synthetic observer failure');}});assert.deepEqual(seen,['中文 🍋']);assert.equal(result.text,'中文 🍋');assert.equal(result.input,100);assert.equal(result.usageKnown,true);
 });

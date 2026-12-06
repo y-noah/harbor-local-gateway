@@ -1,0 +1,105 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {setImmediate as drain} from 'node:timers/promises';
+import {createHistoryArchivePacer} from '../postgres-history-archive-pacer.mjs';
+
+test('历史迁移按进展提速，退让或异常后恢复慢速，并在关闭时等当前记录收尾',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  let mode='running',checks=0,steps=[],release;
+  const pacer=createHistoryArchivePacer(async options=>{
+    steps.push(options.schedule);
+    if(mode==='throw')throw Object.assign(Error(),{code:'fixture_error'});
+    if(mode==='hold')await new Promise(resolve=>{release=resolve;});
+    return {state:mode};
+  },{accelerated:true,beforeTick:()=>{checks++;},clock:()=>0,wallClock:()=>Date.UTC(2026,10,28,12)});
+  t.after(async()=>{release?.();await pacer.close();});
+  const bump=async ms=>{t.mock.timers.tick(ms);await drain();};
+  pacer.start();
+  pacer.start();
+  await bump(1999);
+  assert.equal(steps.length,0);
+  await bump(1);
+  assert.deepEqual(steps,[true,false,false,false,false,false,false,false]);
+  assert.equal(checks,1);
+  mode='deferred';
+  await bump(249);
+  assert.equal(steps.length,8);
+  await bump(1);
+  assert.equal(steps.length,9);
+  assert.equal(steps.at(-1),true);
+  mode='throw';
+  await bump(1999);
+  assert.equal(steps.length,9);
+  await bump(1);
+  assert.equal(pacer.status().error,'fixture_error');
+  mode='hold';
+  await bump(2000);
+  assert.ok(pacer.status().running);
+  await bump(5000);
+  assert.equal(steps.length,11);
+  let finished=false;
+  const closed=pacer.close().then(()=>{finished=true;});
+  await drain();
+  assert.equal(finished,false);
+  release();
+  await closed;
+  pacer.start();
+  await bump(10000);
+  assert.equal(steps.length,11);
+  assert.equal(pacer.status().running,false);
+});
+
+test('旧表空间迁移维持固定两秒间隔，上一轮未结束时不并行执行',async t=>{
+  t.mock.timers.enable({apis:['setInterval']});
+  let calls=0,release;
+  const pacer=createHistoryArchivePacer(async()=>{
+    if(++calls===1)await new Promise(resolve=>{release=resolve;});
+    return {state:'idle'};
+  });
+  t.after(async()=>{release?.();await pacer.close();});
+  const bump=async ms=>{t.mock.timers.tick(ms);await drain();};
+  pacer.start();
+  await bump(2000);
+  assert.equal(calls,1);
+  await bump(3000);
+  assert.equal(calls,1);
+  release();await drain();
+  await bump(999);
+  assert.equal(calls,1);
+  await bump(1);
+  assert.equal(calls,2);
+});
+
+test('迁移仅在北京时间 21:00 至次日 07:00 缩短进展轮询，前台退让仍等待两秒',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  let now=Date.parse('2026-11-28T20:59:59+08:00'),calls=0,state='running';
+  const pacer=createHistoryArchivePacer(async()=>{calls++;return {state};},
+    {accelerated:true,clock:()=>0,wallClock:()=>now});
+  t.after(()=>pacer.close());
+  const bump=async ms=>{t.mock.timers.tick(ms);await drain();};
+  pacer.start();
+  await bump(2000);
+  assert.equal(calls,8);
+  now=Date.parse('2026-11-28T21:00:00+08:00');
+  await bump(249);
+  assert.equal(calls,8);
+  await bump(1);
+  assert.equal(calls,16);
+  await bump(124);
+  assert.equal(calls,16);
+  now=Date.parse('2026-11-29T06:59:59+08:00');
+  await bump(1);
+  assert.equal(calls,24);
+  now=Date.parse('2026-11-29T07:00:00+08:00');
+  await bump(125);
+  assert.equal(calls,32);
+  await bump(249);
+  assert.equal(calls,32);
+  state='deferred';
+  await bump(1);
+  assert.equal(calls,33);
+  await bump(1999);
+  assert.equal(calls,33);
+  await bump(1);
+  assert.equal(calls,34);
+});

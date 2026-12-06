@@ -1,0 +1,18 @@
+[Unit]
+Description=Harbor storage tools exact bind views
+RequiresMountsFor=/sdc-disk/harbor-data
+Requires=harbor-entry-runtime.service
+After=local-fs.target harbor-entry-runtime.service
+Before=harbor-pg-storage-start.service harbor-pg-storage-online.service harbor-postgres-backup.service harbor-postgres-backup-schedule.service harbor-postgres-maintain-base.service harbor-postgres-periodic-ssh.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/harbor/storage-recovery/tools-storage.py restore-views
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=harbor-pg-storage-start.service

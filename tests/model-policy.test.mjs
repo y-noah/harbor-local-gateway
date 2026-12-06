@@ -39,9 +39,21 @@ test('model policies reject invalid configurations before creation and only admi
  const snapshot=(await a.call('/api/admin/state')).body;assert.deepEqual(snapshot.keys[0].allowed_models,['astra']);assert.equal(snapshot.keys[0].model_policy_version,1);
  const history=(await a.call('/api/admin/history?kind=audit&action=key.models')).body;assert.ok(history.rows.some(r=>r.detail.allowed_models?.includes('astra')));
 });
+test('restricted chat Keys can generate and edit with the built-in image model',async t=>{
+ const a=await setup(t);
+ for(const path of ['/v1/images/generations','/v1/images/edits']){
+  const body={model:'gpt-image-2',prompt:'synthetic'};
+  if(path.endsWith('edits'))body.images=[{image_url:'data:image/png;base64,AAAA'}];
+  assert.equal((await a.call(path,'POST',body,a.member.secret)).status,200);
+ }
+ for(const tool of [{type:'image_generation'},{type:'image_generation',model:'gpt-image-2'}]){
+  assert.equal((await a.send('sol',{tools:[{type:'namespace',tools:[tool]}]})).status,200);
+ }
+ assert.equal(a.calls.length,4);
+});
 test('restricted requests reject before routing or inference, including existing sessions, spoofed fields, aliases and tool models',{timeout:10000},async t=>{
  const a=await setup(t);assert.equal((await a.send('sol')).status,200);assert.equal(a.calls.length,1);const sessions=a.store.all('SELECT id FROM sessions').length;
- for(const [model,extra] of [['astra',{}],['codex',{}],['sol-latest',{}],['SOL',{}],['astra',{allowed_models:null}],['sol',{tools:[{type:'image_generation',model:'sol'}]}],['sol',{tools:[{type:'namespace',tools:[{type:'image_generation'}]}]}],['sol',{tools:[{type:'hosted',model:'astra'}]}]])assert.equal((await a.send(model,extra)).status,403);
+ for(const [model,extra] of [['astra',{}],['codex',{}],['sol-latest',{}],['SOL',{}],['astra',{allowed_models:null}],['sol',{tools:[{type:'image_generation',model:'astra'}]}],['gpt-image-2',{}],['sol',{tools:[{type:'hosted',model:'astra'}]}]])assert.equal((await a.send(model,extra)).status,403);
  assert.equal(a.calls.length,1);assert.equal(a.store.all('SELECT id FROM sessions').length,sessions);
  assert.equal((await a.send(undefined,{model:null})).status,400);
  assert.equal((await a.call('/v1/chat/completions','POST',{messages:[{role:'user',content:'synthetic'}]},a.member.secret)).status,403);

@@ -3,12 +3,13 @@
 model = "gpt-6.1-sol"
 model_provider = "harbor"
 web_search = "disabled"
-# Download /v1/codex/models first; set this to its absolute local path.
-# model_catalog_json = 'C:\Users\YOUR_USER\.codex\harbor-models.json'
+# 删除已有顶层 model_catalog_json 后，Codex 才会自动读取下方远程目录。
 
 [model_providers.harbor]
 name = "Harbor"
 base_url = "http://127.0.0.1:43127/v1"
+# 使用与 base_url 同源的地址。公网接入优先采用管理员提供的 HTTPS 地址。
+model_catalog_url = "http://127.0.0.1:43127/v1/codex/models"
 wire_api = "responses"
 env_key = "HARBOR_API_KEY"
 requires_openai_auth = false

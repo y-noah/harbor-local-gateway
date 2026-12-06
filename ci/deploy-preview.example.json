@@ -1,0 +1,19 @@
+{
+  "purpose": "isolated-preview",
+  "storage_engine": "postgres",
+  "image_prefix": "registry.example.invalid/project/gateway",
+  "approved_revision": "35bd9294e3fce129761a5a5923f3713c6d52916d",
+  "approved_manifest_digest": "sha256:dd2539b1003c798c534a2da695d109033b983ed3b63dbe04adaa522cffefe84b",
+  "approved_config_digest": "REPLACE_WITH_VERIFIED_OCI_CONFIG_DIGEST",
+  "postgres_module_sha256": "REPLACE_WITH_APPROVED_HELPER_SHA256",
+  "source_digest": "REPLACE_WITH_APPROVED_BUSINESS_SOURCE_DIGEST",
+  "schema_digest": "REPLACE_WITH_ACTUAL_SHADOW_SCHEMA_DIGEST",
+  "database_digest": "REPLACE_WITH_ACTUAL_SHADOW_CLUSTER_AND_DATABASE_DIGEST",
+  "device_ca_digest": "REPLACE_WITH_INDEPENDENT_PREVIEW_DEVICE_CA_SHA256",
+  "origin": "http://preview.example.invalid:18094",
+  "port": 18094,
+  "device_origin": "https://preview.example.invalid:18095",
+  "device_tls_port": 18095,
+  "postgres_network": "harbor-scale-preview-pg",
+  "postgres_shutdown": {"gateway_drain_ms": 300000, "cleanup_grace_ms": 30000, "worker_stop_ms": 30000}
+}

@@ -4,8 +4,10 @@ import {readFileSync,mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store,usageWindow} from '../store.mjs';
-import {parseOfficialPrices,quoteReference,publicUsage,exactUsd,referenceMetric} from '../pricing.mjs';
+import {parseOfficialPrices,quoteReference,pricingPublication,estimatedPriceRange,publicUsage,exactUsd,referenceMetric} from '../pricing.mjs';
 import {requestsReader,requestObservation} from '../observability.mjs';
+import {modelReleaseSource} from '../model-release-dates.mjs';
+import seed from '../pricing-data.mjs';
 const official=readFileSync(new URL('./fixtures/pricing-standard.md',import.meta.url),'utf8');
 const completed=(model,input,output=0,cached=0)=>({model,input,output,cached,started:Date.now(),ended:Date.now(),status:'ok',usage_unknown:0});
 function fixture(t,options={}){
@@ -14,6 +16,18 @@ function fixture(t,options={}){
  const add=(model,input,output=0,cached=0,extra={})=>{const id=store.observe(employee,'synthetic','fixture',model);store.finish(id,{input,output,cached,...extra});return id;};
  return {store,add,employee};
 }
+test('滚动参考用量按毫秒取两端，首页与每日用量按自然日独立统计',t=>{
+ const {store,add,employee}=fixture(t),at=Date.parse('2026-11-03T12:00:00+08:00'),week=7*86400000;
+ for(const [offset,input] of [[-week,1000000],[-week+1,2000000],[0,4000000],[1,8000000]]){
+  const id=add('gpt-6.1-sol',input);store.run('UPDATE requests SET started=?,ended=? WHERE id=?',at+offset-1,at+offset,id);
+ }
+ const snapshot=store.snapshot(at),amount=snapshot.members[0].standard;
+ assert.equal(amount.requests,2);assert.equal(amount.total_exact,'12');
+ assert.deepEqual(snapshot.keys[0].standard,amount);
+ assert.deepEqual(store.pricing.inWindow('member_id',employee.id,at),amount);
+ assert.deepEqual(store.pricing.inWindow('key_id',employee.key_id,at),amount);
+ assert.equal(snapshot.totals.standard.total_exact,'24');assert.equal(snapshot.daily[0].standard.total_exact,'24');
+});
 test('official Standard parsing keeps distinct cached rates and never substitutes Batch pricing',()=>{
  const rates=parseOfficialPrices(official);assert.equal(Object.keys(rates).length,37);assert.deepEqual(rates['gpt-6.1-sol'],{input:'2.00',cached:'0.10',output:'10.00'});assert.equal(rates['gpt-6-astra'].input,'10.00');
  const book={rates,aliases:[]};assert.equal(publicUsage(quoteReference(completed('gpt-6.1-sol',1000000,10000,800000),book)).total_exact,'0.58');assert.equal(publicUsage(quoteReference(completed('gpt-6-astra',1000000,10000,800000),book)).total_exact,'3.3');
@@ -25,9 +39,37 @@ test('missing usage, unavailable cache price and unknown aliases are not priced 
  assert.equal(quoteReference({...completed('gpt-6.1-sol',0),usage_unknown:1}).state,'unmetered');assert.equal(quoteReference(completed('gpt-5.5-pro',100,1,1)).state,'unpriced');
  assert.equal(quoteReference(completed('gpt-6.1-sol',0)).totalAtoms,0n);assert.equal(quoteReference(completed('gpt-6.1-sol',1,0,2)).state,'unmetered');
 });
+test('official specialized context rows retain Standard short prices without long-context collisions',()=>{
+ const text=readFileSync(new URL('./fixtures/pricing-specialized-context.md',import.meta.url),'utf8'),rates=parseOfficialPrices(text);
+ assert.deepEqual(rates['gpt-6-cyber'],{input:'20.00',cached:'2.00',output:'100.00'});
+ assert.deepEqual(rates['gpt-6-rosalind'],{input:'15.00',cached:'1.50',output:'75.00'});
+ assert.deepEqual(rates['gpt-6.1-sol'],{input:'2.00',cached:'0.10',output:'10.00'});
+ const longOnly=text.split('\n').filter(line=>!line.includes('gpt-6-cyber (short context)')).join('\n');
+ assert.equal(Object.hasOwn(parseOfficialPrices(longOnly),'gpt-6-cyber'),false);
+ const lines=text.split('\n'),short=lines.findIndex(line=>line.includes('gpt-6-cyber (short context)')),long=lines.findIndex(line=>line.includes('gpt-6-cyber (long context)'));
+ [lines[short],lines[long]]=[lines[long],lines[short]];assert.deepEqual(parseOfficialPrices(lines.join('\n')),rates);
+ const duplicate=lines.find(line=>line.includes('gpt-6-cyber (short context)'));
+ lines.splice(long+1,0,duplicate.replace('$20.00','$21.00'));assert.throws(()=>parseOfficialPrices(lines.join('\n')),/冲突/);
+});
 test('specialized Standard text models are discovered without ingesting Fast, training or mixed-modality prices',()=>{
  const text=official+'\nStandard\n### Grouped Pricing Table data\n| Category | Model | Input | Output | Cached input |\n| --- | --- | --- | --- | --- |\n| Codex | gpt-5.3-codex | $1.75 | $14.00 | $0.175 |\n\nFast\n### Grouped Pricing Table data\n| Category | Model | Input | Output | Cached input |\n| --- | --- | --- | --- | --- |\n| Codex | gpt-5.3-codex | $3.50 | $28.00 | $0.35 |\n\nStandard\n| Model | Training | Input | Output | Cached input |\n| --- | --- | --- | --- | --- |\n| gpt-5.3-codex | $1 | $99 | $99 | $99 |\n\n| Model | Modality | Input | Output | Cached input |\n| --- | --- | --- | --- | --- |\n| mixed-image | Image | $8 | $30 | $2 |\n';
  const parsed=parseOfficialPrices(text);assert.deepEqual(parsed['gpt-5.3-codex'],{input:'1.75',cached:'0.175',output:'14.00'});assert.ok(!Object.hasOwn(parsed,'mixed-image'));assert.equal(Object.keys(parsed).length,38);
+});
+test('unlabelled sections cannot inherit Standard tier or the previous table columns',()=>{
+ const text=official+'\n### Standard pricing data\n| Model | Input | Output | Cached input |\n| --- | --- | --- | --- |\n| synthetic-standard | $2.00 | $10.00 | $0.10 |\n\n### Grouped Pricing Table data\n| Model configuration | Input | Output | Cached input |\n| --- | --- | --- | --- |\n| synthetic-unqualified | $9 | $90 | $1 |\n\n### Grouped Pricing Table data\n| Model | Input | Output | Cached input |\n| --- | --- | --- | --- |\n| synthetic-stale-tier | $8 | $80 | $1 |\n\nStandard\n### Grouped Pricing Table data\n| Category | Model | Input | Output | Cached input |\n| --- | --- | --- | --- | --- |\n| Text | synthetic-explicit | $3 | $15 | $0.30 |\n';
+ const parsed=parseOfficialPrices(text);assert.equal(parsed['synthetic-standard'].input,'2.00');assert.equal(parsed['synthetic-explicit'].input,'3');
+ assert.ok(!Object.hasOwn(parsed,'synthetic-unqualified'));assert.ok(!Object.hasOwn(parsed,'synthetic-stale-tier'));
+ assert.throws(()=>parseOfficialPrices(text.replace('| synthetic-standard | $2.00 | $10.00 | $0.10 |','| synthetic-standard | $2.00 | $10.00 |')),/不完整/);
+});
+test('legal ATX heading levels and closing markers preserve the complete Standard model set',()=>{
+ const expected=parseOfficialPrices(official);
+ for(const level of [1,2,3,4,5,6])for(const closing of ['', ' ###']){
+  const text=official.replace(/^### ((?:Standard|Batch|Fast|Ultrafast|Flex) pricing data)$/gm,(_,title)=>'#'.repeat(level)+' '+title+closing);
+  assert.deepEqual(parseOfficialPrices(text),expected,level+closing);
+  const extra='\nStandard\n#### Grouped Pricing Table data ####\n| Model | Input | Output | Cached input |\n| --- | --- | --- | --- |\n| synthetic-extra | $2 | $10 | $0.10 |\n';
+  const parsed=parseOfficialPrices(text+extra);assert.equal(Object.keys(parsed).length,Object.keys(expected).length+1);for(const [name,rate] of Object.entries(expected))assert.deepEqual(parsed[name],rate);
+  assert.throws(()=>parseOfficialPrices(text+extra.replace('synthetic-extra','gpt-6-astra')),/冲突/);
+ }
 });
 test('price versions stay fixed across changes while unpriced data can be resolved by explicit dated mappings',t=>{
  const {store,add}=fixture(t);const prior=add('gpt-6.1-sol',1000000),unpriced=add('codex-auto-review',1000000),old=store.pricing.current();
@@ -50,7 +92,7 @@ test('a response model is authoritative and a manual amount does not invent raw 
  const row=store.get('SELECT * FROM requests WHERE id=?',manual);assert.equal(row.input,0);assert.equal(row.usage_unknown,1);assert.equal(store.pricing.usage(row).adjustment,0.25);assert.equal(store.snapshot().totals.standard.total_exact,'10.25');
 });
 test('automatic source failure retains the prior version, successful refresh adds new models and respects manual overrides',async t=>{
- let text=official,failed=true,calls=0;const {store,add}=fixture(t,{fetchImpl:async()=>{calls++;return failed?new Response('<html>challenge</html>',{status:403}):new Response(text);}});const before=store.pricing.current();await store.pricing.refresh({force:true});assert.equal(store.pricing.current(),before);assert.match(store.pricing.status().state.error,/上次有效/);
+ let text=official,failed=true,calls=0;const {store,add}=fixture(t,{fetchImpl:async url=>{if(url===modelReleaseSource)return new Response('synthetic unavailable release metadata',{status:503});calls++;return failed?new Response('<html>challenge</html>',{status:403}):new Response(text);}});const before=store.pricing.current();await store.pricing.refresh({force:true});assert.equal(store.pricing.current(),before);assert.match(store.pricing.status().state.error,/上次有效/);
  store.pricing.configure({expectedVersion:0,manualRates:{'gpt-6-astra':{input:'12',cached:'1',output:'50',source:'manual fixture'}}});const unknown=add('gpt-future',1000000);assert.equal(store.pricing.usage(store.get('SELECT * FROM requests WHERE id=?',unknown)).total,null);
  text=official.replace('| gpt-6-astra |','| gpt-future | $6.00 | $30.00 | $0.30 | $7.50 | $15.00 | $12.00 | $45.00 | $0.60 | $15.00 | $30.00 |\n| gpt-6-astra |');failed=false;await store.pricing.refresh({force:true});assert.equal(store.pricing.usage(store.get('SELECT * FROM requests WHERE id=?',unknown)).total,6);assert.equal(store.pricing.status().rates.find(r=>r.model==='gpt-6-astra').input,'12');assert.equal(calls,2);
  const stable=store.pricing.current();await store.pricing.refresh({force:true});assert.equal(store.pricing.current(),stable);
@@ -86,4 +128,46 @@ test('legacy aggregate-token settlements remain unknown across upgrade and old-w
  const rollback=store.observe(store.authenticate(member.secret),'synthetic','fixture','gpt-6.1-sol');store.finish(rollback,{usageKnown:false,status:'unknown'});store.close();
  store=new Store(file);store.run("UPDATE requests SET status='reconciled',usage_unknown=0,input=2000000 WHERE id=?",rollback);store.close();store=new Store(file);t.after(()=>store.close());
  assert.equal(store.pricing.usage(store.get('SELECT * FROM requests WHERE id=?',rollback)).state,'legacy_manual');assert.equal(store.snapshot().totals.standard.total,null);assert.equal(store.get('SELECT input FROM requests WHERE id=?',rollback).input,2000000);
+});
+
+
+test('遮住已有模型的缓存费率，仅已知缓存用量影响估算误差',()=>{
+  const model='gpt-6.2-sol',rates=seed.rates;
+  const masked={rates:{...rates,[model]:{...rates[model],cached:null}},
+    estimateRanges:[{model,low:'gpt-6.1-terra',high:'gpt-6.1-sol'}]};
+  for(const [input,cached,output] of [[1,1,0],[50000,1,20000],[1000000,1000000,0],[1000000,999999,50000]]){
+    const row={model,input,cached,output,started:1,ended:2,status:'ok'};
+    const truth=quoteReference(row,seed,'original');
+    const observed=quoteReference(row,masked,'masked');
+    const range=estimatedPriceRange(row,observed,masked);
+    // Preserve input and output prices. Only the cached tokens have an unknown rate.
+    assert.equal(observed.state,'unpriced');
+    assert.equal(range.high_exact,exactUsd(truth.totalAtoms));
+    assert.equal(range.low_exact,exactUsd(truth.totalAtoms-BigInt(cached)*50000n));
+  }
+  const uncached={model,input:1000000,cached:0,output:0,started:1,ended:2,status:'ok'};
+  const quote=quoteReference(uncached,masked,'masked');
+  assert.equal(quote.totalAtoms,quoteReference(uncached,seed).totalAtoms);
+  assert.equal(estimatedPriceRange(uncached,quote,masked),null);
+});
+
+test('Gemini 3.1 Pro USD follows the official prompt threshold and pins previous books',()=>{
+ const publication=pricingPublication({},{aliases:[],manualRates:{}});
+ const book=JSON.parse(publication.json);
+ const at=Date.UTC(2026,10,26),model='gemini/gemini-3.1-pro-preview-high';
+ const request={billing_model:model,started:at,ended:at+1000,status:'ok',input:200000,cached:50000,output:10000};
+ const priced=(row,bookForQuote=book)=>quoteReference(row,bookForQuote,publication.id,{includeUnitRates:true});
+ const short=priced(request);
+ assert.deepEqual(short.unitRates,{input:'2',cached:'0.20',output:'12'});
+ assert.equal(exactUsd(short.totalAtoms),'0.43');
+ const long=priced({...request,input:200001});
+ assert.deepEqual(long.unitRates,{input:'4',cached:'0.40',output:'18'});
+ assert.equal(exactUsd(long.totalAtoms),'0.800004');
+ const tools=priced({...request,input:200001,billing_model:'gemini/gemini-3.1-pro-preview-customtools'});
+ assert.equal(tools.totalAtoms,long.totalAtoms);
+ const prior={...book,rates:{...book.rates}};
+ delete prior.rates['google-standard/gemini-3.1-pro-preview-long'];
+ assert.deepEqual(priced({...request,input:200001},prior).unitRates,short.unitRates);
+ const override=pricingPublication({}, {aliases:[],manualRates:{[model]:{input:'5',cached:'6',output:'7'}}});
+ assert.deepEqual(priced({...request,input:200001},JSON.parse(override.json)).unitRates,{input:'5',cached:'6',output:'7'});
 });

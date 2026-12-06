@@ -3,16 +3,27 @@ import { createHash, randomBytes, randomUUID, createCipheriv, createDecipheriv }
 import {createPricing} from './pricing.mjs';
 import {createMemberLimits} from './member-limits.mjs';
 export const hash = value => createHash('sha256').update(value).digest('hex');
+export function encryptStoredKey(encryptionKey,secret,keyId) {
+    if(!encryptionKey)return null;
+    const iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',encryptionKey,iv);
+    cipher.setAAD(Buffer.from(keyId));
+    const data=Buffer.concat([cipher.update(secret,'utf8'),cipher.final()]);
+    return Buffer.concat([iv,cipher.getAuthTag(),data]).toString('base64');
+}
+export function revealStoredKey(encryptionKey,row) {
+    if(!encryptionKey||!row.secret_cipher)return null;
+    try {
+      const data=Buffer.from(row.secret_cipher,'base64'),cipher=createDecipheriv('aes-256-gcm',encryptionKey,data.subarray(0,12));
+      cipher.setAAD(Buffer.from(row.id));cipher.setAuthTag(data.subarray(12,28));
+      const secret=Buffer.concat([cipher.update(data.subarray(28)),cipher.final()]).toString('utf8');
+      return hash(secret)===row.digest?secret:null;
+    }catch{return null;}
+}
 export const token = () => 'hg_' + randomBytes(30).toString('base64url');
 export const id = () => randomUUID();
 export const now = () => Date.now();
 export const requestPhases=new Set(['queued','credentials','upstream','streaming','cli','settling','ok','failed','unknown','interrupted','cancelled','rejected']);
-export function nextDailyReset(at) {
-  const day=86400000,offset=8*3600000;
-  const end=Math.floor((at+offset)/day)*day-offset+2*3600000;
-  return end>at?end:end+day;
-}
-export const participatesNightly=(s,at)=>!!s.nightly_enabled||(Number.isFinite(s.nightly_expires)&&s.nightly_expires<=at);
+export const participatesNightly=s=>!!s.nightly_enabled;
 export class AppError extends Error {
   constructor(status, message, code = 'invalid_request') { super(message); this.status = status; this.code = code; }
 }
@@ -21,9 +32,24 @@ export function modelAllowlist(value) {
   if(!Array.isArray(value)||!value.length||value.length>50||value.some(model=>typeof model!=='string'||!/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$/.test(model)||['codex','claude'].includes(model)))throw new AppError(400,'请选择1至50个精确模型ID；不能使用codex/claude路由别名','invalid_model_policy');
   return [...new Set(value)];
 }
-function storedModelAllowlist(value) {
+export function storedModelAllowlist(value) {
   if(value===null)return null;
   try{return modelAllowlist(JSON.parse(value));}catch{throw new AppError(403,'Key模型权限配置无效，请联系管理员','model_policy_invalid');}
+}
+const builtInImageModel='gpt-image-2';
+export const isImageSourceChannel=channel=>channel==='images/generations'||channel==='images/edits';
+export function checkAllowedModel(allowed,model,tools,imageRoute=false,{allowBuiltInImages=true,visible}={}){
+  if(allowed===null&&!visible)return;
+  if(visible&&!visible(model)||allowed!==null&&!(allowBuiltInImages&&imageRoute&&model===builtInImageModel)&&!allowed.includes(model))
+    throw new AppError(403,allowed===null?'当前模型不可用':'此Key只允许使用：'+allowed.join('、'),'model_not_allowed');
+  const stack=[tools];while(stack.length){const items=stack.pop();if(!Array.isArray(items))continue;for(const tool of items){
+    if(!tool||typeof tool!=='object')continue;
+    const imageTool=tool.type==='image_generation';
+    const toolModel=!allowBuiltInImages&&imageTool&&tool.model===undefined?builtInImageModel:tool.model;
+    const builtInImageTool=allowBuiltInImages&&imageTool&&toolModel===builtInImageModel;
+    if(toolModel!==undefined&&(visible&&!visible(toolModel)||allowed!==null&&!builtInImageTool&&!allowed.includes(toolModel)))throw new AppError(403,'工具模型不在此Key允许列表中','model_not_allowed');
+    stack.push(tool.tools);
+  }}
 }
 export function usageWindow(at=now()) {
   const day=86400000, offset=8*3600000;
@@ -66,6 +92,26 @@ export class Store {
     if(missingFlag)this.db.exec("UPDATE requests SET usage_unknown=1 WHERE status IN ('unknown','interrupted')");
     add('keys','secret_cipher','TEXT');add('keys','allowed_models','TEXT');add('keys','model_policy_version','INTEGER NOT NULL DEFAULT 0');
     this.db.exec('CREATE INDEX IF NOT EXISTS request_usage_time ON requests(COALESCE(ended,started))');
+    add('requests','query_sequence','INTEGER');
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS request_stable_page ON requests(started DESC,id DESC);
+      CREATE INDEX IF NOT EXISTS request_member_page ON requests(member_id,started DESC,id DESC);
+      CREATE INDEX IF NOT EXISTS request_model_page ON requests(COALESCE(billing_model,model),started DESC,id DESC);
+      CREATE INDEX IF NOT EXISTS request_status_page ON requests(status,started DESC,id DESC);
+      CREATE TABLE IF NOT EXISTS request_query_version(singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS pricing_versions(id TEXT PRIMARY KEY,created INTEGER NOT NULL,book TEXT NOT NULL);
+      INSERT OR IGNORE INTO request_query_version VALUES(1,0);
+    `);
+    // SQL-only triggers remain usable by old binaries and external maintenance tools.
+    for(const table of ['requests','members','pricing_versions'])for(const event of ['INSERT','UPDATE','DELETE'])this.db.exec(`CREATE TRIGGER IF NOT EXISTS query_version_${table}_${event.toLowerCase()} AFTER ${event} ON ${table} BEGIN UPDATE request_query_version SET version=version+1 WHERE singleton=1; END;`);
+    this.db.exec(`
+      UPDATE requests SET query_sequence=rowid WHERE query_sequence IS NULL;
+      UPDATE request_query_version SET version=MAX(version,COALESCE((SELECT MAX(query_sequence) FROM requests),0)) WHERE singleton=1;
+      CREATE INDEX IF NOT EXISTS request_insert_sequence ON requests(query_sequence);
+      CREATE TRIGGER IF NOT EXISTS request_assign_sequence AFTER INSERT ON requests WHEN NEW.query_sequence IS NULL BEGIN
+        UPDATE requests SET query_sequence=(SELECT version+1 FROM request_query_version WHERE singleton=1) WHERE id=NEW.id;
+      END;
+    `);
     add('requests','session_id','TEXT REFERENCES sessions(id)');add('requests','predicted','INTEGER NOT NULL DEFAULT 10000');
     add('sessions','cum_input','INTEGER NOT NULL DEFAULT 0');add('sessions','cum_output','INTEGER NOT NULL DEFAULT 0');add('sessions','cum_cached','INTEGER NOT NULL DEFAULT 0');
     add('sessions','protocol',"TEXT NOT NULL DEFAULT 'chat'");add('sessions','client_key','TEXT');add('sessions','client_session_id','TEXT');
@@ -97,11 +143,7 @@ export class Store {
     this.memberLimits=createMemberLimits(this,{clock:pricingOptions?.clock||Date.now});
   }
   encryptKey(secret,keyId) {
-    if(!this.encryptionKey)return null;
-    const iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',this.encryptionKey,iv);
-    cipher.setAAD(Buffer.from(keyId));
-    const data=Buffer.concat([cipher.update(secret,'utf8'),cipher.final()]);
-    return Buffer.concat([iv,cipher.getAuthTag(),data]).toString('base64');
+    return encryptStoredKey(this.encryptionKey,secret,keyId);
   }
   saveUpstreamKey(accountId,secret) {
     const encrypted=this.encryptKey(secret,'upstream:'+accountId);
@@ -112,13 +154,7 @@ export class Store {
     return this.revealKey({id:'upstream:'+account.id,secret_cipher:account.api_secret_cipher,digest:account.api_secret_digest});
   }
   revealKey(row) {
-    if(!this.encryptionKey||!row.secret_cipher)return null;
-    try {
-      const data=Buffer.from(row.secret_cipher,'base64'),cipher=createDecipheriv('aes-256-gcm',this.encryptionKey,data.subarray(0,12));
-      cipher.setAAD(Buffer.from(row.id));cipher.setAuthTag(data.subarray(12,28));
-      const secret=Buffer.concat([cipher.update(data.subarray(28)),cipher.final()]).toString('utf8');
-      return hash(secret)===row.digest?secret:null;
-    }catch{return null;}
+    return revealStoredKey(this.encryptionKey,row);
   }
   // Compatibility entry point: compute the visible window without erasing archived measurements.
   pruneUsage(at=now()) { return usageWindow(at); }
@@ -157,27 +193,17 @@ export class Store {
     if(!key)throw new AppError(401,'Key无效','invalid_api_key');
     return storedModelAllowlist(key.allowed_models);
   }
-  checkModel(member,model,tools) {
-    const allowed=this.allowedModels(member);if(allowed===null)return;
-    if(!allowed.includes(model))throw new AppError(403,'此Key只允许使用：'+allowed.join('、'),'model_not_allowed');
-    // Hosted image tools can choose their own model; use an explicitly checked image endpoint instead.
-    const checkTools=items=>{if(!Array.isArray(items))return;for(const tool of items){
-      if(!tool||typeof tool!=='object')continue;
-      if(tool.type==='image_generation')throw new AppError(403,'受限Key不能使用隐式图片模型工具，请使用获准模型的图片接口','model_not_allowed');
-      if(tool.model!==undefined&&!allowed.includes(tool.model))throw new AppError(403,'工具模型不在此Key允许列表中','model_not_allowed');
-      checkTools(tool.tools);
-    }};checkTools(tools);
+  checkModel(member,model,tools,imageRoute=false) {
+    checkAllowedModel(this.allowedModels(member),model,tools,imageRoute);
   }
   allowance(member,reserveSize) {
       const m=this.get('SELECT * FROM members WHERE id=?',member.id);
       const key=this.get('SELECT * FROM keys WHERE id=?',member.key_id);
       if(!m||m.removed_at!==null||!key||key.removed_at!==null||key.member_id!==m.id||!m.enabled||!key.enabled||(key.expires!==null&&key.expires<=now()))throw new AppError(403,'Key 或员工已停用或到期');
-      const pending=this.get("SELECT COALESCE(SUM(reserved),0) n FROM requests WHERE member_id=? AND status IN ('queued','running','interrupted','unknown')",m.id).n;
-      const keyPending=this.get("SELECT COALESCE(SUM(reserved),0) n FROM requests WHERE key_id=? AND status IN ('queued','running','interrupted','unknown')",key.id).n;
       if(this.get("SELECT id FROM requests WHERE member_id=? AND status IN ('queued','running')",m.id)) throw new AppError(429,'该员工已有请求在处理，请稍后再试','member_busy');
-      if(m.quota!==null && m.used+pending>=m.quota) throw new AppError(429,'额度已用完或被待核对请求占用','quota_exceeded');
-      if(key.quota!==null&&key.used+keyPending>=key.quota)throw new AppError(429,'此 Key 的独立额度已用完或被预占','key_quota_exceeded');
-      return Math.min(reserveSize,m.quota===null?Infinity:m.quota-m.used-pending,key.quota===null?Infinity:key.quota-key.used-keyPending);
+      if(m.quota!==null && m.used>=m.quota) throw new AppError(403,'额度已用完','quota_exceeded');
+      if(key.quota!==null&&key.used>=key.quota)throw new AppError(403,'此 Key 的独立额度已用完','key_quota_exceeded');
+      return Math.min(reserveSize,m.quota===null?Infinity:m.quota-m.used,key.quota===null?Infinity:key.quota-key.used);
   }
   reserve(member,ip,agent,reserveSize,model) {
     this.db.exec('BEGIN IMMEDIATE');
@@ -224,7 +250,7 @@ export class Store {
       this.db.exec('COMMIT');
     } catch(e) {this.db.exec('ROLLBACK');throw e;}
   }
-  snapshot(at=now(),{sessionPage=1,sessionPageSize=25}={}) {
+  snapshot(at=now(),{sessionPage=1,sessionPageSize=20}={}) {
     if(!Number.isSafeInteger(sessionPage)||sessionPage<1||!Number.isSafeInteger(sessionPageSize)||sessionPageSize<1||sessionPageSize>100)throw new AppError(400,'会话分页参数无效');
     const window=this.pruneUsage(at),where='COALESCE(ended,started)>=? AND COALESCE(ended,started)<?',range=[window.start,window.end];
     const sessionFrom='FROM sessions s JOIN members m ON m.id=s.member_id JOIN accounts a ON a.id=s.account_id WHERE s.updated>=? AND s.updated<?';

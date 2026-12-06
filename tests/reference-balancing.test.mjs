@@ -36,3 +36,21 @@ test('USD reconciliation counts completed work but never substitutes for raw sam
  const known=planBalance({accounts:[account('a'),account('b')],sessions:work,requests:rows,at});
  assert.equal(known.skipped.some(x=>x.reason==='unknown_fixed_load'),false);assert.equal(known.summaries[0].fixedLoad.a,0.002);assert.equal(known.summaries[0].before.a,3.252);assert.equal(rows[0].input,1000000);
 });
+
+test('定时规划给同一官方订阅分配一次容量，并保留备用登录会话的负载',()=>{
+ const accounts=[{...account('a'),company_account_group:'a'},{...account('a-alt'),company_account_group:'a'},account('b')];
+ const sessions=[session('alias','a-alt'),session('primary','a'),session('other','b')];
+ const requests=[req('alias','gpt-6.1-sol',1000),req('primary','gpt-6.1-sol',1000),req('other','gpt-6.1-sol',1000)];
+ const planned=planBalance({accounts,sessions,requests,at});
+ assert.deepEqual(planned.summaries[0].weights,{a:0.5,b:0.5});
+ assert.equal(planned.summaries[0].before.a,0.004);
+ assert.equal(planned.summaries[0].fixedLoad.a,0.002);
+ assert.ok(planned.summaries[0].fixed.includes('alias'));
+ assert.ok(planned.moves.every(move=>move.session_id!=='alias'&&move.to!=='a-alt'));
+ const stale=JSON.parse(accounts[0].quota_json);
+ stale.checked=at-hour;
+ const fallback=planBalance({accounts:[{...accounts[0],quota_json:JSON.stringify(stale)},...accounts.slice(1)],sessions,requests,at});
+ assert.deepEqual(fallback.summaries[0].weights,{'a-alt':0.5,b:0.5});
+ assert.equal(fallback.summaries[0].fixedLoad['a-alt'],0.002);
+ assert.ok(fallback.summaries[0].fixed.includes('primary'));
+});

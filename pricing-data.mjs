@@ -1,9 +1,14 @@
 // Public official price snapshot; background synchronization extends this data without a release.
+export const codex62ReferenceRates=Object.freeze({
+  'gpt-6.2-astra':{input:'8.00',cached:'0.40',output:'40.00'},
+  'gpt-6.2-sol':{input:'2.00',cached:'0.10',output:'10.00'},
+});
 export default {
   "source": "https://developers.openai.com/api/docs/pricing",
   "basis": "Standard short context input, cached input and output; token reference only",
   "captured": "2026-10-29",
   "rates": {
+    ...codex62ReferenceRates,
     "gpt-6-astra": {
       "input": "10.00",
       "cached": "1.00",

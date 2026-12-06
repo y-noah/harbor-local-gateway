@@ -1,0 +1,30 @@
+# 新装完整服务；已有服务使用 schedule-storage.service.example drop-in。
+[Unit]
+Description=Harbor periodic encrypted PostgreSQL backups and WAL checkpoints
+Requires=harbor-storage-tools-views.service
+After=harbor-storage-tools-views.service
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+CPUQuota=100%
+Nice=10
+IOWeight=10
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/harbor/storage-recovery/tools-storage.py run -- /opt/harbor-storage-tools/node/bin/node /opt/harbor-storage-tools/app/storage-backup.mjs schedule
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=infinity
+KillSignal=SIGTERM
+KillMode=mixed
+SendSIGKILL=no
+# launcher转发取消并等待工具及后代退出、租约释放，不提前终止整个进程组。
+
+[Install]
+WantedBy=multi-user.target
+# 管理员显式安装并核验固定root配置后启用；不自动修改现有服务或部署。

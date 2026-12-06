@@ -1,14 +1,24 @@
 # Windows 与 WSL Codex 接入
 
-网关负责发放和验证员工Key、选择已登录的订阅账号、转发模型协议及统计用量。客户端可以安装在其他电脑上；不需要复制服务器订阅凭据，不要求客户端登录服务器上的ChatGPT账号。上下文管理、压缩策略、文件操作、终端命令和工具调用均由客户端控制。客户端通过Responses发来的压缩结果及相关参数由网关转发，不主动压缩、生成摘要或接管客户端工作流。
+Harbor负责发放和验证员工Key、选择已登录的订阅账号、转发模型协议及统计用量。客户端可以安装在其他电脑上；不需要复制服务器订阅凭据，不要求客户端登录服务器上的ChatGPT账号。上下文管理、压缩策略、文件操作、终端命令和工具调用均由客户端控制。客户端通过Responses发来的压缩结果及相关参数由网关转发，不主动压缩、生成摘要或接管客户端工作流。
 
 ## 共同配置
 
-将 [harbor.example.toml](harbor.example.toml) 合并到客户端用户配置，不覆盖已有规则或工具配置，不重复定义同名键和表。`model`、`model_provider`、`model_catalog_json`、`web_search` 必须放在第一个表头之前。模型名从带员工Key的 `GET /v1/models` 读取，按实际可用名称填写；`codex`是旧聊天接口的提供方别名，不用于本接口。
+将 [harbor.example.toml](harbor.example.toml) 合并到客户端用户配置，不覆盖已有规则或工具配置，不重复定义同名键和表。`model`、`model_provider`、`web_search` 放在第一个表头之前。`model_catalog_url` 放在 `[model_providers.harbor]`，设置为与 `base_url` 同源的 `/v1/codex/models`。若以前设置了顶层 `model_catalog_json`，删除或注释该设置，否则会继续优先读取旧文件。模型按实际可用名称填写，`codex` 是旧聊天接口的提供方别名。
+
+使用远程目录时，Windows 桌面端启动时会带员工 Key 从 Harbor 取得目录。应用运行期间可能沿用该次目录，若上游更新后菜单仍未变化，完全退出并重新打开 Codex 即可重新拉取，无需下载目录文件。
 
 示例默认使用 `gpt-6.1-sol`，可在 Codex 中切换；推理强度也按客户端选择透传。示例保留原联网搜索配置，关闭记忆生成和使用。
 
 使用 `wire_api = "responses"` 和HTTP完整历史重放，关闭WebSocket。网关保留工具调用、调用结果及流式事件，不把工具操作放到服务器执行。MCP、插件及工具权限由客户端独立配置。
+
+## 使用设备辅助入口时
+
+管理员启用设备策略后，按[Windows／WSL设备说明](harbor-device/README.md)登记并运行辅助程序。模型请求、模型目录下载和图片MCP都使用该本机入口；不能只改模型provider而让图片工具继续直连服务器。Windows默认为 `http://127.0.0.1:43128/v1`，WSL桥默认为 `http://127.0.0.1:43129/v1`，以实际监听端口为准。
+
+将辅助程序输出的本机令牌安全加载到 `HARBOR_DEVICE_LOCAL_TOKEN`，员工Key仍使用 `HARBOR_API_KEY`。下载模型目录／MCP脚本时，向本机入口同时发送 `Authorization: Bearer 员工Key` 和 `X-Harbor-Local-Token: 本机令牌`；令牌通过环境变量读取，不粘贴进配置或命令历史。下文普通接入地址在设备模式下替换为本机入口，下载路径和原模型权限不变。
+
+图片MCP的 `env_vars` 改为 `["HARBOR_API_KEY", "HARBOR_DEVICE_LOCAL_TOKEN"]`，其 `HARBOR_BASE_URL` 使用对应本机 `/v1` 地址。新版脚本只向固定回环IP的HTTP辅助入口发送本机令牌，拒绝将其带到远程地址；普通未启用设备的接入不设置此令牌。模型配置工具默认保留已有MCP配置，因此这两处需分别核对。辅助程序停止、令牌缺失或设备被停用时明确失败，不自动直连或重发。
 
 ## Windows 桌面应用与原生命令行
 
@@ -26,14 +36,34 @@ Remove-Variable harborKey, secureKey
 
 完全退出并重新启动桌面应用，使进程读取新的用户环境变量。已运行的应用或启动器可能保留旧环境；必要时重新登录Windows。原生命令行可直接在上述PowerShell窗口运行 `codex`。不要在TOML、工程或命令行参数中填写明文Key。
 
-为使模型选择器显示网关的最新模型，在已设置Key的PowerShell中下载目录：
+使用 Harbor 的 Windows 桌面应用按上面的远程目录方式设置一次，完全退出并重启后新建任务。之后 Codex 会带当前员工 Key 读取 Harbor 按权限和上游可用性返回的完整模型目录，无需反复下载文件。官方账号模式由官方服务提供目录，继续使用原有配置。HTTPS 或启用设备辅助的本机入口优先使用。当前 HTTP 地址用于受信网络。
+
+原生 Windows 桌面内置 Codex `0.169.0-alpha.11.1` 和 Linux CLI `0.169.1` 已验证远程目录。旧客户端若不支持 `model_catalog_url`，可以升级。升级前可用以下方法临时加载目录：
 
 ```powershell
-Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:43127/v1/codex/models' -Headers @{Authorization="Bearer $env:HARBOR_API_KEY"} -OutFile "$env:USERPROFILE\.codex\harbor-models.json"
-"model_catalog_json = '$env:USERPROFILE\.codex\harbor-models.json'"
+& {
+    if (-not $env:HARBOR_API_KEY) { throw '请先在此 PowerShell 中设置员工 Key' }
+    $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
+    $catalogFile = Join-Path $codexHome 'harbor-models.json'
+    $app = Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1
+    $cli = if ($app) { Join-Path $app.InstallLocation 'app/resources/codex.exe' } else { (Get-Command codex.exe,codex.cmd -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
+    if (-not $cli) { throw '找不到 Codex，请先安装客户端后重试' }
+    $version = & $cli --version
+    if ($LASTEXITCODE -ne 0 -or $version -notmatch '^codex-cli ([0-9]+[.][0-9]+[.][0-9]+(?:-[A-Za-z0-9-]+(?:[.][A-Za-z0-9-]+)*)?)(?: |$)') { throw '无法识别客户端版本，请升级 Codex 后重试' }
+    $clientVersion = $Matches[1]
+    $catalogUrl = 'http://127.0.0.1:43127/v1/codex/models' + '?client_version=' + [Uri]::EscapeDataString($clientVersion)
+    $response = Invoke-WebRequest -UseBasicParsing $catalogUrl -Headers @{Authorization="Bearer $env:HARBOR_API_KEY"} -ErrorAction Stop
+    $catalog = $response.Content | ConvertFrom-Json -ErrorAction Stop
+    if (-not $catalog.models -or @($catalog.models | Where-Object { -not $_.slug }).Count) { throw '没有可写入的 Codex 模型目录' }
+    [IO.File]::WriteAllText($catalogFile, $response.Content, [Text.UTF8Encoding]::new($false))
+    $catalog.models | Select-Object -ExpandProperty slug
+    'model_catalog_json = ' + (ConvertTo-Json -InputObject $catalogFile -Compress)
+}
 ```
 
-把第二行输出的配置放在 `config.toml` 的第一个表头之前（已有同名键则替换），然后重启Codex。示例默认使用 `gpt-6.1-sol`，可在 Codex 中切换其他可用模型，无需固定为它。目录文件不含Key；上游模型或管理员对该Key的模型权限更新后重新下载，顶层`model`也须属于允许列表。默认内置目录不会自动从网关刷新，单改 `model` 不保证下拉列表同步更新。
+把最后一行放在 Windows `config.toml` 的第一个表头之前（已有同名键则替换），完全退出桌面应用并重启，再新建任务查看模型选择器。目录含 `gpt-6.2-sol` 或 `gpt-6.2-astra` 时才能通过这份目录选择对应型号。若下载结果缺少对应 ID，请管理员按这把员工 Key 的权限、消耗来源和实际可用账号核对目录。目录文件不含 Key。上游模型或 Key 权限更新后重新下载，顶层 `model` 也须属于允许列表。
+
+远程目录及旧客户端本地目录的配置见 [Codex 官方网关文档](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#configure-your-model-catalog)。
 
 ## WSL 命令行
 
@@ -48,11 +78,15 @@ export HARBOR_API_KEY
 codex
 ```
 
-环境变量在当前终端及其子进程有效，新终端需重新加载。长期使用时通过组织批准的凭据工具加载，避免将Key写进工程或共享脚本。模型目录也需在WSL单独下载，并使用Linux绝对路径设置顶层 `model_catalog_json`：
+环境变量在当前终端及其子进程有效，新终端需重新加载。长期使用时通过组织批准的凭据工具加载，避免将 Key 写进工程或共享脚本。按共同配置在 WSL 独立设置远程目录。旧客户端无法使用远程目录时，可在 WSL 下载并用 Linux 绝对路径配置：
 
 ```bash
-curl --fail --silent --show-error -H "Authorization: Bearer $HARBOR_API_KEY" http://127.0.0.1:43127/v1/codex/models -o "$HOME/.codex/harbor-models.json"
-printf "model_catalog_json = '%s/.codex/harbor-models.json'\n" "$HOME"
+if client_output=$(codex --version) && [[ $client_output =~ ^codex-cli[[:space:]]+([0-9]+[.][0-9]+[.][0-9]+(-[A-Za-z0-9-]+([.][A-Za-z0-9-]+)*)?)([[:space:]]|$) ]]; then
+  curl --fail --silent --show-error --get --data-urlencode "client_version=${BASH_REMATCH[1]}" -H "Authorization: Bearer $HARBOR_API_KEY" 'http://127.0.0.1:43127/v1/codex/models' -o "${CODEX_HOME:-$HOME/.codex}/harbor-models.json" &&
+    printf "model_catalog_json = '%s/harbor-models.json'\n" "${CODEX_HOME:-$HOME/.codex}"
+else
+  echo '无法识别客户端版本，请安装或升级 WSL 中的 Codex 后重试' >&2
+fi
 ```
 
 把输出的配置合并到第一个表头之前，然后重启客户端。
@@ -61,7 +95,21 @@ printf "model_catalog_json = '%s/.codex/harbor-models.json'\n" "$HOME"
 
 新建任务，确认客户端当前提供方为Harbor、模型为配置的实际模型。先发送短消息，再在可恢复的测试目录内读取文件、修改文件并运行断言，最后追问前一轮内容。管理员通过网关记录核对员工归属、模型路由与用量；仅收到文字不能证明工具或续聊可用。
 
-401通常表示员工Key未正确传入；403检查Key停用、到期或模型白名单（`model_not_allowed`）；Responses不按员工、Key额度或单账号串行限制返回429；上游429仍由管理员通过gateway_rejection日志的code识别；`upstream_authentication`由管理员检查账号池；`upstream_not_found`检查实际可用模型。同一Key和同一上游账号支持多会话直接并行。最近7天用量可能漏计中断请求，不影响其他并发请求或当前任务继续；网关不自动重放失败请求。
+收到 HTTP 401 时检查员工 Key 是否正确传入。收到 HTTP 403 时查看响应正文的 `error.code`，核对 Key 是否停用、到期，模型是否获准（`model_not_allowed`），以及是否触发用量限额。`upstream_authentication` 由管理员检查上游账号认证状态。`upstream_not_found` 需要核对实际可用模型。
+
+Harbor 按同时在途的模型请求计数。默认每个员工最多 8 个在途请求，该员工的所有 Key 共用这 8 路。主 agent 和每个子 agent 经 Harbor 发出的模型请求分别计数。即使只开一个 Codex 会话，主 agent 和 7 个子 agent 的请求同时在途时，第 9 个请求也可能被拒绝。子 agent 在本地执行工具或等待时，如果没有未结束的模型请求，就不占用并发位。增加上游账号不会提高员工的并发上限。
+
+收到 HTTP 429 时，可通过响应正文的 `error.code` 判断触发了哪项限制。
+
+- `gateway_busy` 表示员工并发或网关总并发达到上限。网关总并发默认 200 路。可以等在途请求结束，或减少同时运行的子 agent。入口并发拒绝可能发生在请求明细生成之前。
+- `inference_capacity_busy` 表示未取得模型执行位，常见原因是当前会话可用的上游账号执行位已满。单个上游账号默认最多同时执行 32 个请求。
+- `upstream_rate_limit` 表示上游返回了限流响应。可用报错时间和响应头中的 `X-Harbor-Request-Id`（如有）在 Harbor 请求明细中核对。
+
+排查时优先保存响应头中的 `X-Harbor-Diagnostic-Id`（如有）。Harbor 将 HTTP 错误和已开始返回的流内错误写入结构化 `harbor_request_error` 日志。流内错误可能伴随 HTTP 200，读取 `error_status` 和 `code`。用已有会话 ID 排查时，按该 UUID 的小写文本计算 SHA-256，再查询 `session_fingerprint`。诊断日志不记录原始会话 ID、请求地址、正文、Key、Cookie 或错误正文。
+
+`harbor_execution_window` 每分钟记录模型执行位、全局峰值、单账号或已核验共享上游身份的峰值、账号容量拒绝次数和实际配置上限。请求完成数与同时占用的执行位是不同指标。严重运行事件和后台管理写操作还有独立的事件类型。日志接收端阻塞时网关保持服务，缓冲达到上限后会在恢复时用 `harbor_diagnostics_gap` 报告遗漏数。
+
+最近 7 天用量可能漏计中断请求。网关不会自动重放失败请求。
 
 本接入不依赖某台开发机或单一版本号。协议兼容与已实测版本分开记录；不将未运行过的历史或未来版本写成已验证。
 

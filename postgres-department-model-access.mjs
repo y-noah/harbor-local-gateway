@@ -1,0 +1,249 @@
+import {AppError,checkAllowedModel,storedModelAllowlist} from './store.mjs';
+import {companyPoolDepartmentId} from './department-access.mjs';
+import {createPostgresAudit} from './postgres-audit.mjs';
+import {lockPostgresRouting} from './postgres-routing.mjs';
+import {departmentAllowsModel,departmentSelectableModels,isListedModel} from './model-catalog-visibility.mjs';
+import {createPostgresPlatformAccess} from './postgres-platform-access.mjs';
+import {bundledCodexCapabilities,codexCapabilities,modelSpeedTier} from './codex-model-metadata.mjs';
+
+const setting='model_access';
+const capabilitiesSetting='models.codex_capabilities';
+const bundled=bundledCodexCapabilities();
+const baselineOpenAI=new Set(departmentSelectableModels);
+export const agyDefaultModels=new Set(['gemini/default','gemini/auto']);
+const openAIClientSelectable=profile=>profile.visibility==='list'&&validModel(profile.slug)&&
+ profile.slug!=='chat-latest'&&(baselineOpenAI.has(profile.slug)||isListedModel(profile.slug));
+const openAISpeedTiers=['default','fast','ultrafast'];
+const speedLabels={default:'默认（标准速度）',fast:'快速（Fast）',ultrafast:'超快（Ultrafast）'};
+const defaultControls=Object.freeze({blocked_efforts:[],blocked_tiers:[]});
+const validControls=items=>Array.isArray(items)&&items.length<=64&&new Set(items).size===items.length&&
+ items.every(value=>typeof value==='string'&&/^(?:gemini:)?[a-z][a-z0-9_-]{0,31}$/.test(value));
+const levelLabel=level=>({low:'Low',medium:'Medium',high:'High',xhigh:'XHigh',max:'Max',ultra:'Ultra',fast:'Fast',ultrafast:'Ultrafast'})[level]??level;
+const effortDenied=level=>new AppError(403,'该团队未开放 '+levelLabel(level)+' 推理等级，请在客户端选择其他等级。','department_reasoning_effort_disabled');
+
+function effectiveTier(payload){
+ return modelSpeedTier(typeof payload?.service_tier==='string'?payload.service_tier.toLowerCase():'auto');
+}
+function permittedDefault(policy,capabilities){
+ const preferred=capabilities?.defaultEffort;
+ if(preferred&&!policy.blocked_efforts.includes(preferred))return preferred;
+ return capabilities?.efforts.find(level=>!policy.blocked_efforts.includes(level));
+}
+function checkInference(policy,model,inference,capabilities){
+ const {protocol,payload,dispatch}=inference??{};
+ if(protocol==='responses'){
+  const declaredTier=effectiveTier(payload);
+  const tier=declaredTier==='auto'?'default':declaredTier;
+  const alternative=policy.blocked_tiers.includes('default')?'请在客户端选择团队已开放的档位。':'请使用标准速度。';
+  if(policy.blocked_tiers.includes(tier))
+   throw new AppError(403,'该团队未开放'+(speedLabels[tier]??levelLabel(tier))+'档位。'+alternative,'department_fast_disabled');
+  if(dispatch&&policy.blocked_tiers.length&&declaredTier==='auto')
+   throw new AppError(403,'团队的加速权限已变化。'+alternative,'department_fast_disabled');
+  if(!policy.blocked_efforts.some(level=>!level.includes(':')))return;
+  const declared=payload?.reasoning?.effort;
+  if(declared!=null&&(typeof declared!=='string'||!/^[a-z][a-z0-9_-]{0,31}$/.test(declared)))
+   throw new AppError(400,'推理等级无效，请从模型支持的等级中选择。','department_reasoning_effort_invalid');
+  const effort=declared??permittedDefault(policy,capabilities);
+  if(!effort)throw new AppError(403,'请为此请求明确指定团队允许的推理等级','department_reasoning_effort_required');
+  if(policy.blocked_efforts.includes(effort))throw effortDenied(effort);
+  return;
+ }
+ const effort=protocol==='legacy-chat'&&model==='codex'?'low':
+  protocol==='platform'&&model.startsWith('gemini/')?model.match(/-(low|medium|high|xhigh|max|ultra)$/)?.[1]:undefined;
+ if(effort&&policy.blocked_efforts.includes(protocol==='platform'?'gemini:'+effort:effort))throw effortDenied(effort);
+}
+const validModel=value=>typeof value==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$/.test(value)&&!['codex','claude'].includes(value);
+const validModels=value=>Array.isArray(value)&&value.length<=500&&new Set(value).size===value.length&&value.every(validModel);
+
+function modelPlatform(model){
+ const name=model.toLowerCase();
+ if(/^(?:gemini|google-standard)\//.test(name))return 'gemini';
+ if(/^(?:claude(?:[-/]|$)|(?:workbuddy|qwen|deepseek|qoder)\/)/.test(name))return null;
+ return 'openai';
+}
+
+const googleVariant=/-(low|medium|high|xhigh|max|ultra|thinking)$/;
+export function googlePricedModels(book){
+ return [...new Set((book?.aliases??[]).filter(({name,target})=>
+  name.startsWith('gemini/')&&validModel(name)&&Object.hasOwn(book.rates,target)).map(({name})=>name))];
+}
+
+export function createPostgresDepartmentModelAccess(store,{clock=Date.now,platformAccess=createPostgresPlatformAccess(store,{clock})}={}){
+ const audit=createPostgresAudit(store,{clock});
+ async function read(departmentId){
+  if(!departmentId)return {enabled:false,models:[],...defaultControls,version:0};
+  const row=await store.get('SELECT value,version FROM harbor.department_settings WHERE department_id=$1 AND name=$2',departmentId,setting);
+  if(!row)return {enabled:false,models:[],...defaultControls,version:0};
+  const value=row.value;
+  const {blocked_efforts,blocked_tiers}={...defaultControls,...value};
+  if(typeof value?.enabled!=='boolean'||!validModels(value.models)||!validControls(blocked_efforts)||!validControls(blocked_tiers))
+   throw new AppError(503,'团队模型权限配置无效','department_model_access_invalid');
+  return {enabled:value.enabled,models:value.models,blocked_efforts,blocked_tiers,version:row.version};
+ }
+
+ async function pricingBook(){
+  const row=await store.get(`SELECT p.book FROM harbor.gateway_settings s JOIN harbor.pricing_versions p
+    ON p.id=s.value::jsonb->>'active' WHERE s.name='pricing.state'`);
+  if(!row)throw new AppError(503,'计价版本尚未准备好','pricing_unavailable');
+  return JSON.parse(row.book);
+ }
+
+ async function capabilities(){
+  const row=await store.get('SELECT value FROM harbor.gateway_settings WHERE name=$1',capabilitiesSetting);
+  const saved=row?JSON.parse(row.value):null;
+  return {checkedAt:saved?.checkedAt??null,models:{...bundled,...saved?.models},selectable:saved?.selectable??departmentSelectableModels};
+ }
+
+ async function googleCatalog(departmentId,{readyOnly=false}={}){
+  const pools=departmentId?await store.companyPoolPolicy?.read(departmentId):null;
+  const owners=pools?[
+   ...(pools.department>0?[departmentId]:[]),
+   ...(pools.company>0?[companyPoolDepartmentId]:[]),
+  ]:[companyPoolDepartmentId,...(departmentId?[departmentId]:[])];
+  const pages=await store.all("SELECT platform_models FROM harbor.accounts WHERE department_id=ANY($1::text[]) AND kind='gemini' AND auth_mode='platform' AND enabled=1 AND removed_at IS NULL AND (NOT $2::boolean OR state='ready') ORDER BY department_id,id",owners,readyOnly);
+  return [...new Set(pages.flatMap(({platform_models})=>JSON.parse(platform_models).map(id=>'gemini/'+id)).filter(model=>validModel(model)&&!agyDefaultModels.has(model)))];
+ }
+
+ async function catalog(departmentId){
+  const [{selectable},google,enabled]=await Promise.all([capabilities(),googleCatalog(departmentId),platformAccess.read()]);
+  return [...selectable,...google].map(model=>{
+   const platform=modelPlatform(model);
+   return {model,platform,group:platform,available:enabled.includes(platform)};
+  });
+ }
+
+ async function effective(departmentId){
+  const policy=await read(departmentId);
+  if(!policy.enabled)return {...policy,controlled:[]};
+  const options=await catalog(departmentId);
+  return {...policy,controlled:options.map(row=>row.model)};
+ }
+
+ async function saveCapabilities(profiles){
+  const models=codexCapabilities(profiles.filter(profile=>validModel(profile.slug)));
+  if(!Object.keys(models).length||Object.keys(models).length>500)
+   throw new AppError(502,'上游未提供可验证的模型档位','model_capabilities_unavailable');
+  const reported=new Map(profiles.map(profile=>[profile.slug,profile]));
+  const selectable=[...new Set([
+   ...departmentSelectableModels.filter(model=>!reported.has(model)||openAIClientSelectable(reported.get(model))),
+   ...profiles.filter(openAIClientSelectable).map(profile=>profile.slug),
+  ])];
+  const value={checkedAt:clock(),models,selectable};
+  await store.run(`INSERT INTO harbor.gateway_settings(name,value) VALUES($1,$2)
+    ON CONFLICT(name) DO UPDATE SET value=EXCLUDED.value`,capabilitiesSetting,JSON.stringify(value));
+  return value;
+ }
+
+ async function describe(departmentId){
+  const [configuration,models,details,book,enabled]=await Promise.all([
+   read(departmentId),catalog(departmentId),capabilities(),pricingBook(),platformAccess.read(),
+  ]);
+  const openAI=models.filter(row=>row.platform==='openai').map(row=>details.models[row.model]).filter(Boolean);
+  const efforts=[...new Set([...openAI.flatMap(row=>row.efforts),...configuration.blocked_efforts.filter(level=>!level.includes(':'))])];
+  const speedTiers=[...new Set([...openAISpeedTiers,...openAI.flatMap(row=>row.speedTiers),...configuration.blocked_tiers])];
+  const googleEfforts=new Set();
+  for(const name of googlePricedModels(book)){
+   const effort=name.match(googleVariant)?.[1];
+   if(effort&&effort!=='thinking')googleEfforts.add(effort);
+  }
+  const platformGroups=[
+   {id:'openai',label:'OpenAI',enabled:enabled.includes('openai'),efforts,speedTiers},
+   {id:'gemini',label:'Google Antigravity',enabled:enabled.includes('gemini'),efforts:[...googleEfforts].map(level=>'gemini:'+level),speedTiers:[]},
+  ];
+  return {configuration,models,efforts,speedTiers,platformGroups};
+ }
+
+ async function lockPolicy(departmentId){
+  await store.query("SELECT pg_advisory_xact_lock(hashtextextended('harbor:department:model-access:'||$1,0))",[departmentId]);
+ }
+ async function modelFilter(departmentId){
+  if(!departmentId)return models=>models;
+  const [policy,enabled]=await Promise.all([effective(departmentId),platformAccess.read()]);
+  return models=>models==null?models:models.filter(model=>{
+   const platform=modelPlatform(model);
+   return departmentAllowsModel(policy,model)&&(!platform||enabled.includes(platform));
+  });
+ }
+ async function requireAssignable(departmentId,models){
+  if(!departmentId||!models?.length)return;
+  if(store.context?.getStore())await lockPolicy(departmentId);
+  const filter=await modelFilter(departmentId);
+  if(filter(models).length!==models.length)
+   throw new AppError(403,'无法分配此模型。公司未向本团队开放该模型，或对应平台已关闭接入。请从可用模型目录选择。','department_model_assignment_denied');
+ }
+ async function save(scope,departmentId,value){
+  if(!value||Object.keys(value).sort().join(',')!=='blocked_efforts,blocked_tiers,enabled,expected_version,models'||typeof value.enabled!=='boolean'||
+    !validModels(value.models)||!validControls(value.blocked_efforts)||!validControls(value.blocked_tiers)||!Number.isSafeInteger(value.expected_version)||value.expected_version<0)
+   throw new AppError(400,'团队模型权限设置无效','department_model_access_invalid');
+  return store.transaction(async()=>{
+   await lockPostgresRouting(store);
+   await lockPolicy(departmentId);
+   const previous=await read(departmentId);
+   if(previous.version!==value.expected_version)throw new AppError(409,'团队模型权限已变化，请重新打开','department_model_access_conflict');
+   const rates=new Map((await catalog(departmentId)).map(row=>[row.model,row.available]));
+   const previousModels=new Set(previous.models);
+   if(value.models.some(model=>rates.get(model)!==true&&!previousModels.has(model)))
+    throw new AppError(400,'只能新增对应平台已开启且在可用目录中的模型','department_model_access_unavailable');
+   const next={enabled:value.enabled,models:[...value.models].sort(),blocked_efforts:[...value.blocked_efforts].sort(),blocked_tiers:[...value.blocked_tiers].sort()};
+   const saved=await store.get(`INSERT INTO harbor.department_settings(department_id,name,value,version)
+     VALUES($1,$2,$3::jsonb,1) ON CONFLICT(department_id,name) DO UPDATE
+     SET value=EXCLUDED.value,version=harbor.department_settings.version+1 RETURNING version`,departmentId,setting,JSON.stringify(next));
+   await audit.write(scope,{action:'department.model_access.update',subject:{kind:'department',id:departmentId},detail:{previous,...next,version:saved.version}});
+   return {...next,version:saved.version};
+  });
+ }
+
+ function permittedDefaults(policy,provider,keyModels){
+  return policy.controlled.filter(model=>modelPlatform(model)===provider&&policy.models.includes(model)&&(keyModels===null||keyModels.includes(model)));
+ }
+
+ async function defaultModels(departmentId,storedModels,provider='openai'){
+  const policy=await effective(departmentId);
+  if(!policy.enabled)return null;
+  const choices=permittedDefaults(policy,provider,storedModelAllowlist(storedModels));
+  if(provider!=='gemini'||!choices.length)return choices;
+  const ready=new Set(await googleCatalog(departmentId,{readyOnly:true}));
+  return choices.filter(model=>ready.has(model));
+ }
+
+ async function requireAllowed(departmentId,model,tools,inference){
+  const policy=await effective(departmentId);
+  if(!departmentAllowsModel(policy,model)){
+   const detail=validModel(model)?'模型 '+model:'此模型';
+   throw new AppError(403,'该团队未开放'+detail+'，请从可用模型目录中选择。','department_model_not_allowed');
+  }
+  const details=inference?.protocol==='responses'&&policy.blocked_efforts.some(level=>!level.includes(':'))&&inference.payload?.reasoning?.effort==null
+   ?(await capabilities()).models[model]:null;
+  checkInference(policy,model,inference,details);
+  if(!policy.enabled)return;
+  try{checkAllowedModel(null,model,tools,false,{visible:toolModel=>departmentAllowsModel(policy,toolModel)});}
+  catch(error){
+   if(error.code!=='model_not_allowed')throw error;
+   throw new AppError(403,'请求包含团队未开放的工具模型，请移除对应工具或联系公司管理员。','department_model_not_allowed');
+  }
+ }
+ function clientProfile(profile,policy){
+  if(!policy?.blocked_efforts.length&&!policy?.blocked_tiers.length)return profile;
+  const next={...profile};
+  const capabilities=codexCapabilities([profile])[profile.slug];
+  if(capabilities&&policy.blocked_efforts.some(level=>!level.includes(':'))){
+   next.supported_reasoning_levels=(profile.supported_reasoning_levels??[]).filter(({effort})=>!policy.blocked_efforts.includes(effort));
+   next.default_reasoning_level=permittedDefault(policy,capabilities)??null;
+  }
+  if(Array.isArray(profile.additional_speed_tiers))next.additional_speed_tiers=profile.additional_speed_tiers.filter(tier=>!policy.blocked_tiers.includes(modelSpeedTier(tier)));
+  if(Array.isArray(profile.service_tiers))next.service_tiers=profile.service_tiers.filter(({id})=>!policy.blocked_tiers.includes(modelSpeedTier(id)));
+  if(policy.blocked_tiers.includes(modelSpeedTier(profile.default_service_tier)))next.default_service_tier=null;
+  return next;
+ }
+ async function prepareResponses(departmentId,payload){
+  const policy=await read(departmentId);
+  let result=payload;
+  if(effectiveTier(payload)==='auto'&&policy.blocked_tiers.length)result={...result,service_tier:'default'};
+  if(payload.reasoning?.effort==null&&policy.blocked_efforts.some(level=>!level.includes(':'))){
+   const effort=permittedDefault(policy,(await capabilities()).models[payload.model]);
+   if(effort)result={...result,reasoning:{...payload.reasoning,effort}};
+  }
+  return result;
+ }
+ return {capabilities,saveCapabilities,clientProfile,effective,permittedDefaults,defaultModels,modelFilter,requireAssignable,describe,save,requireAllowed,prepareResponses};
+}
