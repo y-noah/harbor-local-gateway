@@ -11,6 +11,21 @@ test('device TLS enrollment proves key possession, requires approval and rejects
   await devices.saveKeyPolicy(first.keyId,{device_ids:[],expected_version:0});assert.equal((await call(first.secret,client)).status,403);await devices.saveKeyPolicy(first.keyId,{device_ids:null,expected_version:1});assert.equal((await call(first.secret,client)).status,200);
 }));
 
+test('setup device metadata persists for compatible requests and cannot authorize a restricted Key',integration,async t=>fixture(t,async({store,devices,first,plainOrigin,enroll,approve,call})=>{
+ const digest='1'.repeat(32),header={'x-harbor-setup-device':'wsl:'+digest};
+ const report=value=>request(plainOrigin,'/v1/responses',{headers:{authorization:'Bearer '+first.secret,'x-harbor-setup-device':value}});
+ assert.equal((await report(header['x-harbor-setup-device'])).status,200);
+ const row=await store.get("SELECT device_id,device_name,device_system,device_auth_state FROM harbor.requests WHERE device_name IS NOT NULL");
+ assert.deepEqual(row,{device_id:null,device_name:'Harbor 客户端 '+digest,device_system:'WSL',device_auth_state:'compatible_unverified'});
+ assert.equal((await report('bad-format')).status,200);
+ assert.equal((await store.get("SELECT count(*) n FROM harbor.requests WHERE device_name IS NOT NULL")).n,1);
+ const approved=await enroll(first.memberId,'合成正式设备'),client=await approve(approved);
+ assert.equal((await call(first.secret,client,{headers:header})).status,200);
+ assert.equal((await store.get("SELECT device_name FROM harbor.requests WHERE device_id=$1",approved.registration.device_id)).device_name,'合成正式设备');
+ await devices.policy(first.memberId,{mode:'enforced',expected_version:0});
+ assert.equal((await report(header['x-harbor-setup-device'])).status,403);
+}));
+
 test('device revocation is rechecked on reused TLS and queued dispatch while already dispatched streams finish',integration,async t=>fixture(t,async({store,devices,first,enroll,approve,call,setDispatchGate,setUpstreamGate,counters})=>{
   const enrollment=await enroll(first.memberId,'合成撤销设备'),client=await approve(enrollment);await call(first.secret,client);await devices.policy(first.memberId,{mode:'enforced',expected_version:0});let device=await store.get('SELECT * FROM harbor.employee_devices WHERE id=$1',enrollment.registration.device_id);
   let release;setDispatchGate(new Promise(resolve=>{release=resolve;}));const before=(await store.get('SELECT COUNT(*) n FROM harbor.requests')).n,pending=call(first.secret,client);await wait(async()=> (await store.get('SELECT COUNT(*) n FROM harbor.requests')).n>before);await devices.update(device.id,{enabled:false,expected_version:device.version});release();assert.equal((await pending).status,403);assert.equal(counters().dispatched,1);setDispatchGate(null);

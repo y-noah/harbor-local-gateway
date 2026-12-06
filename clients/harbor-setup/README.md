@@ -26,7 +26,9 @@ bash ./harbor-codex-setup.sh
 
 原始 TOML 完整备份到 `CODEX_HOME/harbor-setup/<随机代次>`。Windows 使用仅当前用户的 ACL；WSL 使用 0700/0600。新配置合并采用完整 TOML 1.0 解析，保留其他 provider、MCP、Skill、profile 和自定义字段的语义；注释与排版可能变化。恢复只覆盖仍与本次写入内容摘要一致的配置，人工改动后拒绝覆盖。默认解除顶层 `model_catalog_json`，旧文件保留在原处且配置备份可恢复；只有显式兼容模式写入本地完整目录。
 
-运行时优先复用 Node.js 24；缺失时下载 Node 官方 24.21.0 用户态便携包，固定 HTTPS 和 SHA256。下载发生在输入 Key 之前，无需管理员，不改永久执行策略。安装缓存保留以供重复运行；临时解包目录自动清理。
+脚本通过 Windows 安装标识生成当前 Harbor 地址专用的摘要，配置到当前 Harbor provider。Windows 和 WSL 使用同一 Windows 安装及 Harbor 地址时，摘要相同。请求记录显示该标识和系统类型；Windows 重装后标识可能变化。原始安装标识保留在本机，采集失败仍可接入，员工无需手填。设备认证仍由原有证书与审批流程管理。
+
+运行时优先复用 Node.js 24；首次缺失时下载并缓存 Node 官方 24.21.0 的用户态便携包，固定 HTTPS 和 SHA256。进度显示「正在配置 Harbor」。脚本无需管理员，系统 Node、PATH 和永久执行策略保持原值；临时解包目录自动清理。
 
 `vendor/smol-toml` 是 BSD-3-Clause 的 1.9.1，来源与完整性见其 `source.json`。模型 schema 来自工程 `codex-model-profile-contract.mjs`（OpenAI Codex rust-v0.167.2，Apache-2.0），保留完整类型校验和许可，不从模型 slug 猜测能力。
 

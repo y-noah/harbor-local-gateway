@@ -9,6 +9,7 @@ param([switch]$LegacyLocalCatalog,[string]$Restore)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+Write-Host '正在配置 Harbor…'
 $stage = Join-Path ([IO.Path]::GetTempPath()) ('harbor-setup-' + [Guid]::NewGuid().ToString('N'))
 try {
   if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -notmatch 'AMD64') { throw 'Windows x64 is required.' }
@@ -25,7 +26,6 @@ try {
     $cached = Join-Path $runtime 'node.exe'
     if (Test-Path -LiteralPath $cached) { $v = & $cached --version; if ($LASTEXITCODE -eq 0 -and $v -eq 'v24.21.0') { $node = $cached } }
     if (-not $node) {
-      Write-Host 'Preparing the verified Node.js runtime (no administrator rights required)...'
       $zip = Join-Path $stage 'node.zip'
       Add-Type -AssemblyName System.Net.Http
       $http = New-Object Net.Http.HttpClient
@@ -88,6 +88,7 @@ export function renderSetupScript({platform='windows',baseUrl}){
 set -euo pipefail
 umask 077
 if [[ "$(uname -m)" != x86_64 || -z "${'$'}{WSL_DISTRO_NAME:-}" ]]; then echo 'This script requires WSL x64 with Windows PowerShell interop.' >&2; exit 1; fi
+echo '正在配置 Harbor…'
 stage=$(mktemp -d -t harbor-setup-XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
 node_bin=''
@@ -95,7 +96,6 @@ if command -v node >/dev/null 2>&1 && [[ "$(node --version)" == v24.* ]]; then n
 if [[ -z "$node_bin" ]]; then
   runtime="${'$'}{XDG_DATA_HOME:-$HOME/.local/share}/harbor/runtime/node-v24.21.0-linux-x64"
   if [[ -x "$runtime/bin/node" && "$("$runtime/bin/node" --version)" == v24.21.0 ]]; then node_bin="$runtime/bin/node"; else
-    echo 'Preparing the verified Node.js runtime...'
     curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 180 --max-filesize 104857600 'https://nodejs.org/dist/v24.21.0/node-v24.21.0-linux-x64.tar.xz' -o "$stage/node.tar.xz"
     echo 'fd8e59d5a511510f6a298afb548f18c7d2b1be404d8b4a27d94fbe49f56cb2d6  '"$stage/node.tar.xz" | sha256sum --check --status
     tar -tf "$stage/node.tar.xz" | awk '$0 !~ /^node-v24[.]21[.]0-linux-x64\// || $0 ~ /(^|\/)\.\.(\/|$)/ { bad=1 } END { exit bad }'

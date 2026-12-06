@@ -1580,6 +1580,14 @@ test('请求详情以原始精度显示固定版本计价模型与单位费率',
  assert.match(html,/普通输入：0\.000001/);assert.match(html,/缓存输入：未配置/);assert.match(html,/输出：0</);
  assert.doesNotMatch(page.run('phaseDetail({standard:{}})'),/请求适用费率/);
 });
+test('请求明细区分客户端上报与已认证设备',async()=>{
+ const digest='1'.repeat(32),page=await ui(()=>response({}));
+ page.run('globalThis.record='+JSON.stringify({id:'request',started:1,ended:2,standard:{},device_id:null,device_name:'Harbor 客户端 '+digest,device_system:'WSL',device_auth_state:'compatible_unverified'}));
+ const list=page.run('requestTable([record])'),detail=page.run('phaseDetail(record)');
+ assert.match(list,new RegExp('客户端：'+digest));assert.match(list,/WSL · 客户端上报/);
+ assert.match(detail,new RegExp(digest+'（客户端上报）'));assert.doesNotMatch(list,/未提供设备标识|data-action="requests-device"/);
+});
+
 test('请求列表分别展示设备标识与会话标识，仅真实设备可筛选',async()=>{
  const page=await ui(()=>response({}));
  for(const row of [

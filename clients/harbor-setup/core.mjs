@@ -25,6 +25,13 @@ export function validateCatalog(value){
  return value.models;
 }
 export function trustedBase(input){const u=new URL(input);if(!['http:','https:'].includes(u.protocol)||u.username||u.password||u.search||u.hash)throw Error('Harbor 地址无效');u.pathname=u.pathname.replace(/\/+$/,'').replace(/\/v1$/,'')+'/v1';return u;}
+const setupDeviceHeader='x-harbor-setup-device';
+export function setupDeviceIdentifier(machineGuid,baseUrl,platform){
+ const guid=typeof machineGuid==='string'?machineGuid.trim().toLowerCase():'';
+ if(!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(guid)||!['windows','wsl'].includes(platform))return null;
+ const hash=createHash('sha256').update('harbor-client-device-v1\0'+trustedBase(baseUrl).href+'\0'+guid).digest('hex');
+ return platform+':'+hash.slice(0,32);
+}
 const loopback=u=>['127.0.0.1','[::1]'].includes(u.hostname);
 export function resolveTargetProvider(config,baseUrl){
  const remote=trustedBase(baseUrl),selectedId=config.model_provider,selected=typeof selectedId==='string'?config.model_providers?.[selectedId]:null;
@@ -45,8 +52,8 @@ export function connection(config,baseUrl,env=process.env){
  const tokenName=Object.entries(mappings).find(([k])=>k.toLowerCase()==='x-harbor-local-token')?.[1];
  if(tokenName&&!loopback(target))throw Error('本机令牌只能发往本机辅助入口，原配置未修改');
  if(loopback(target)&&(!tokenName||!env[tokenName]))throw Error('请从现有设备辅助启动入口运行脚本；本机令牌缺失，原配置未修改');
- const headers={};for(const [name,variable] of Object.entries(mappings)){if(typeof variable!=='string'||!env[variable])throw Error('Harbor 请求头环境变量缺失，原配置未修改');headers[name]=env[variable];}
- for(const [name,v] of Object.entries(provider?.http_headers||{})){if(typeof v!=='string')throw Error('Harbor 请求头格式无效');headers[name]=v;}
+ const headers={};for(const [name,variable] of Object.entries(mappings)){if(name.toLowerCase()===setupDeviceHeader)continue;if(typeof variable!=='string'||!env[variable])throw Error('Harbor 请求头环境变量缺失，原配置未修改');headers[name]=env[variable];}
+ for(const [name,v] of Object.entries(provider?.http_headers||{})){if(name.toLowerCase()===setupDeviceHeader)continue;if(typeof v!=='string')throw Error('Harbor 请求头格式无效');headers[name]=v;}
  if(Object.keys(headers).some(name=>name.toLowerCase()==='authorization'))throw Error('Harbor Authorization 头存在额外覆盖，请先核对；原配置未修改');
  return {providerId,baseUrl:target.href,headers,device:loopback(target),remoteBase:remote.href,...(tokenName?{localTokenEnv:tokenName}:{})};
 }
@@ -66,7 +73,7 @@ export async function fetchCatalog({baseUrl,headers={},key,clientVersion,fetcher
  const reader=response.body?.getReader();if(!reader)throw Error('目录响应为空');const chunks=[];let bytes=0;try{while(true){const {done,value}=await reader.read();if(done)break;bytes+=value.length;if(bytes>8*1024*1024)throw Error('目录响应过大');chunks.push(value);}}finally{await reader.cancel().catch(()=>{});}
  try{return validateCatalog(JSON.parse(Buffer.concat(chunks).toString('utf8')));}catch(e){if(e instanceof SyntaxError)throw Error('目录不是有效 JSON，原配置未修改');throw e;}
 }
-export function planSetup({original='',models,connection:conn,auth,selectedModel,localCatalogPath}){
+export function planSetup({original='',models,connection:conn,auth,selectedModel,localCatalogPath,setupDevice}){
  const config=parse(original);const slugs=models.map(m=>m.slug),chosen=slugs.includes(config.model)?config.model:models.length===1?slugs[0]:selectedModel;
  if(!slugs.includes(chosen))throw Error('请选择当前获准的默认模型');
  const model=models.find(m=>m.slug===chosen),levels=model.supported_reasoning_levels.map(x=>x.effort);
@@ -74,6 +81,13 @@ export function planSetup({original='',models,connection:conn,auth,selectedModel
  if(!levels.includes(config.model_reasoning_effort)){if(model.default_reasoning_level&&levels.includes(model.default_reasoning_level))config.model_reasoning_effort=model.default_reasoning_level;else delete config.model_reasoning_effort;}
  config.model_providers??={};const provider=config.model_providers[providerId]??={};
  Object.assign(provider,{name:'Harbor',base_url:conn.baseUrl,wire_api:'responses',auth});
+ for(const table of [provider.http_headers,provider.env_http_headers]){
+  for(const name of Object.keys(table||{}))if(name.toLowerCase()===setupDeviceHeader)delete table[name];
+ }
+ if(setupDevice){
+  if(!/^(windows|wsl):[a-f0-9]{32}$/.test(setupDevice))throw Error('Harbor 客户端标识无效');
+  (provider.http_headers??={})[setupDeviceHeader]=setupDevice;
+ }
  for(const field of ['env_key','experimental_bearer_token','requires_openai_auth'])delete provider[field];
  if(localCatalogPath){config.model_catalog_json=localCatalogPath;delete provider.model_catalog_url;}else{delete config.model_catalog_json;provider.model_catalog_url=conn.baseUrl+'/codex/models';}
  const text=stringify(config);parse(text);return {text,model:chosen,models:slugs,removedLocalCatalog:!localCatalogPath&&!!parse(original).model_catalog_json};

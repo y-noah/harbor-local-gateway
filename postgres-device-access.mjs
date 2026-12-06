@@ -117,7 +117,13 @@ export function createPostgresDeviceAccess(store,{issuer,clock=Date.now,queryQue
     const at=clock(),owner=await store.get('SELECT m.device_mode,k.device_ids,k.enabled,m.enabled member_enabled,k.expires FROM harbor.members m JOIN harbor.keys k ON k.member_id=m.id WHERE m.id=$1 AND k.id=$2 AND m.removed_at IS NULL AND k.removed_at IS NULL',identity.id,identity.key_id);
     if(!owner||!owner.enabled||!owner.member_enabled||owner.expires!==null&&owner.expires<=at)fail(403,'员工或Key已停用或到期','key_disabled');
     const proof=deviceTransportProof(request);if(proof?.invalidCertificate)fail(403,'设备证书未通过TLS验证','device_proof_invalid');
-    if(!proof?.authorized){if(owner.device_mode==='enforced'||owner.device_ids!==null)fail(403,'此员工或Key需要已批准设备证明','device_required');return Object.freeze({deviceId:null,deviceName:null,deviceSystem:null,generation:null,authState:'compatible_unverified'});}
+    if(!proof?.authorized){
+      if(owner.device_mode==='enforced'||owner.device_ids!==null)fail(403,'此员工或Key需要已批准设备证明','device_required');
+      const header=request?.headers?.['x-harbor-setup-device'];
+      const observed=phase==='admission'&&typeof header==='string'&&/^(windows|wsl):([a-f0-9]{32})$/.exec(header);
+      return Object.freeze({deviceId:null,deviceName:observed?'Harbor 客户端 '+observed[2]:null,
+        deviceSystem:observed?(observed[1]==='windows'?'Windows':'WSL'):null,generation:null,authState:'compatible_unverified'});
+    }
     const value=await store.get(`SELECT d.*,c.generation,c.expires certificate_expires,c.revoked FROM harbor.device_credentials c JOIN harbor.employee_devices d ON d.id=c.device_id WHERE c.fingerprint=$1`,proof.certificateFingerprint);
     if(!value||value.member_id!==identity.id||value.revoked!==null||value.certificate_expires<=at||value.generation!==value.credential_generation||value.state!=='approved')fail(403,'设备未批准、已停用、归属不符或证书已失效','device_not_authorized');
     if(owner.device_ids!==null&&!owner.device_ids.includes(value.id)||value.allowed_key_ids!==null&&!value.allowed_key_ids.includes(identity.key_id))fail(403,'此Key不可在该设备使用','device_key_not_allowed');

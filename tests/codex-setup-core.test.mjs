@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile,mkdtemp,writeFile,mkdir,rm,symlink,readdir,rename} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {parse,validateCatalog,connection,fetchCatalog,planSetup,applySetup,restoreSetup,loadOriginal,assertDefaultConfigTarget,wrapImageMcp} from '../clients/harbor-setup/core.mjs';
+import {parse,validateCatalog,connection,fetchCatalog,planSetup,applySetup,restoreSetup,loadOriginal,assertDefaultConfigTarget,wrapImageMcp,setupDeviceIdentifier} from '../clients/harbor-setup/core.mjs';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {renderSetupScript} from '../clients/harbor-setup/render.mjs';
@@ -103,6 +103,21 @@ test('first run and empty existing file restore preserve original existence',asy
 test('config and CODEX_HOME symlinks rejected before write',async()=>{
  const dir=await mkdtemp(path.join(os.tmpdir(),'harbor-setup-links-'));try{await mkdir(path.join(dir,'real'));await symlink(path.join(dir,'real'),path.join(dir,'linked'));await assert.rejects(loadOriginal(path.join(dir,'linked')),/普通目录/);await writeFile(path.join(dir,'elsewhere'),'x=1');await symlink(path.join(dir,'elsewhere'),path.join(dir,'real','config.toml'));await assert.rejects(loadOriginal(path.join(dir,'real')),/普通文件/);}finally{await rm(dir,{recursive:true,force:true});}
 });
+test('setup adds an origin-scoped Windows installation hash to only the Harbor provider',()=>{
+ const guid='12345678-1234-4abc-abcd-123456789012',base='https://example.invalid/v1';
+ const device=setupDeviceIdentifier(guid,base,'windows');
+ assert.match(device,/^windows:[a-f0-9]{32}$/);
+ assert.equal(setupDeviceIdentifier(guid.toUpperCase(),base,'wsl').slice(4),device.slice(8));
+ assert.notEqual(setupDeviceIdentifier(guid,'https://other.invalid','windows'),device);
+ assert.equal(setupDeviceIdentifier(null,base,'windows'),null);
+ const original='[model_providers.harbor.http_headers]\nX-Harbor-Setup-Device="old"\nX-Custom="kept"\n[model_providers.harbor.env_http_headers]\nx-harbor-setup-device="OLD_DEVICE"';
+ const configured=plan(original,[fixture],{setupDevice:device}).text;
+ assert.equal(configured.includes(guid),false);
+ const provider=parse(configured).model_providers.harbor;
+ assert.deepEqual({...provider.http_headers},{'X-Custom':'kept','x-harbor-setup-device':device});
+ assert.deepEqual({...provider.env_http_headers},{});
+ assert.deepEqual({...parse(plan(configured).text).model_providers.harbor.http_headers},{'X-Custom':'kept'});
+});
 test('rendered downloads are self contained, contain no Key, version/checksum pinned',()=>{
  const ps1=renderSetupScript({platform:'windows',baseUrl:'https://example.invalid'});
  const bat=renderSetupScript({platform:'bat',baseUrl:'https://example.invalid'});
@@ -114,7 +129,7 @@ test('rendered downloads are self contained, contain no Key, version/checksum pi
  assert.match(launcher,/exit \/b %harbor_status%/);
  assert.ok(launcher.split('\r\n').every(line=>line.length<8191));
  assert.equal(embedded.replace(/\r\n/g,'\n'),ps1);
- for(const platform of ['windows','wsl']){const text=renderSetupScript({platform,baseUrl:'https://example.invalid'});assert.equal(typeof text,'string');assert.match(text,/24\.21\.0/);assert.match(text,/SHA256|sha256sum/);assert.ok(text.length>50000);assert.doesNotMatch(text,/synthetic-key/);}
+ for(const platform of ['windows','wsl']){const text=renderSetupScript({platform,baseUrl:'https://example.invalid'});assert.equal(typeof text,'string');assert.match(text,/24\.21\.0/);assert.match(text,/SHA256|sha256sum/);assert.ok(text.length>50000);assert.doesNotMatch(text,/synthetic-key|Preparing the verified Node/);assert.match(text,/正在配置 Harbor/);}
  assert.throws(()=>renderSetupScript({platform:'invalid',baseUrl:'https://example.invalid'}));assert.throws(()=>renderSetupScript({platform:'windows',baseUrl:'https://user:secret@example.invalid'}));
 });
 test('modern external profile overlays are detected without rewriting any profile',async()=>{
