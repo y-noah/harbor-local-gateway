@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {companyPoolDepartmentId} from './department-access.mjs';
 import {installMemberDepartmentTransferSchema} from './postgres-company-pool-schema.mjs';
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 
 const identities={
   members:[],

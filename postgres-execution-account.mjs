@@ -4,7 +4,10 @@ export const executionIdentity = row => evidence.get(row);
 // Both the account and its verified peers come from one PostgreSQL statement.
 // Strip the internal aliases before handing an account to any adapter.
 export async function readExecutionAccount(store, id, {ready=false, dispatch=false}={}) {
-  const fields=dispatch?'id,kind,auth_mode,enabled,state,removed_at,route_epoch,route_block,quota_json':'a.*';
+  // Refresh the provider from the locked row even when reset-credit identity
+  // verification is off. The external endpoint column is optional on older schemas.
+  const fields=dispatch?`id,kind,auth_mode,enabled,state,removed_at,route_epoch,route_block,quota_json,platform_config,
+    CASE WHEN auth_mode='openai_api' THEN to_jsonb(a)->>'external_api_base_url' END AS external_api_base_url`:'a.*';
   const condition=ready?" AND enabled=1 AND removed_at IS NULL AND state IN ('ready','degraded')":"";
   const lock=dispatch?' FOR UPDATE OF a':' FOR SHARE OF a';
   const verified=store.verifiedExecutionAccounts;

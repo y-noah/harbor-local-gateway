@@ -49,7 +49,8 @@ export function validatePlatformChat(body){
 }
 function counts(usage){
   const input=usage?.prompt_tokens??usage?.input_tokens,output=usage?.completion_tokens??usage?.output_tokens,cached=usage?.prompt_cache_hit_tokens??usage?.prompt_tokens_details?.cached_tokens??usage?.cache_read_input_tokens??0;
-  if([input,output,cached].some(v=>!Number.isSafeInteger(v)||v<0)||cached>input)return {input:0,output:0,cached:0,usageKnown:false};
+  if([input,output,cached].some(v=>!Number.isSafeInteger(v)||v<0)||cached>input||!Number.isSafeInteger(input+output)||
+     usage.total_tokens!==undefined&&usage.total_tokens!==input+output)return {input:0,output:0,cached:0,usageKnown:false};
   return {input,output,cached,usageKnown:true};
 }
 export function qoderCounts(usage){
@@ -59,7 +60,8 @@ export function qoderCounts(usage){
   // inclusive input_tokens total before serializing the CLI result.
   const [input,output,cached,created]=values;
   // Qoder's default serializer masks counters as zero. Never turn those into free requests.
-  if(cached>input||created>input||cached+created>input||!Number.isSafeInteger(input+output)||input+output===0)return {input:0,output:0,cached:0,usageKnown:false};
+  if(cached>input||created>input||cached+created>input||!Number.isSafeInteger(input+output)||input+output===0||
+     usage.total_tokens!==undefined&&usage.total_tokens!==input+output)return {input:0,output:0,cached:0,usageKnown:false};
   return {input,output,cached,usageKnown:true};
 }
 async function boundedText(response,max=4*1024*1024){
@@ -164,36 +166,51 @@ export function createPlatformTransport({fetchImpl=fetch,qoderBinary='qodercli',
       if(!model.startsWith('name-'))throw fail(400,'请使用Qoder目录返回的模型ID');
       const selected=Buffer.from(model.slice(5),'base64url').toString('utf8');
       let value;try{const raw=await qoder(credential,['--print','--output-format','json','--model',selected,'--tools','','--no-session-persistence','--max-model-request-retries','0'],JSON.stringify(payload.messages),signal,account,output);output?.resize('qoder:payload',Buffer.byteLength(raw));value=JSON.parse(raw);output?.resize('qoder:text',0);}catch(error){if(error instanceof AppError)throw error;throw fail(502,'Qoder未返回有效结果；用量需核对');}
-      if(value.is_error||typeof value.result!=='string')throw fail(502,'Qoder未返回成功的文本结果；用量需核对');
-      observed(value.result);return {text:value.result,...qoderCounts(value.usage),actualModel:typeof value.model==='string'?'qoder/'+value.model:payload.model};
+      const measured={...qoderCounts(value?.usage),actualModel:modelId(value?.model)?'qoder/'+value.model:payload.model};
+      if(value?.is_error||typeof value?.result!=='string')
+        throw Object.assign(fail(502,'Qoder未返回成功的文本结果；用量需核对'),measured.usageKnown?measured:{});
+      observed(value.result);return {text:value.result,...measured};
     }
     const isWB=account.kind==='workbuddy',messages=payload.messages.map(m=>({role:m.role==='developer'?'system':m.role,content:m.content}));
     const body={model,messages,stream:isWB,...(isWB?{stream_options:{include_usage:true}}:{}),...(payload.max_tokens===undefined?{}:{max_tokens:payload.max_tokens}),...(payload.temperature===undefined?{}:{temperature:payload.temperature})};
     const response=await request(isWB?platformProviders.workbuddy.origin+'/v2/chat/completions':origin(account)+'/chat/completions',{method:'POST',headers:isWB?workbuddyHeaders(credential):{Authorization:'Bearer '+credential.token,'Content-Type':'application/json'},body:JSON.stringify(body),signal});
-    let text='',usage,actualModel,finish,knownUsage,usageFinal=false;
+    let text='',actualModel,finish,measured,usageFinal=false;
+    const measure=usage=>({...counts(usage),actualModel:modelId(actualModel)?account.kind+'/'+actualModel:payload.model});
     try{if(isWB){
       let done=false,size=0,pending='';const decoder=new TextDecoder();
       const line=value=>{
-        if(!value.startsWith('data:'))return;const rawData=value.slice(5).trim();if(rawData==='[DONE]'){done=true;return;}
+        if(done||!value.startsWith('data:'))return;const rawData=value.slice(5).trim();if(rawData==='[DONE]'){done=true;return;}
         output?.resize('wb:event',Buffer.byteLength(rawData));let event;try{event=JSON.parse(rawData);}catch{throw fail(502,'WorkBuddy流格式无效；用量需核对');}
+        // Only a receipt at or after the final choice can be billed, even
+        // if buffering that choice or reading the DONE marker later fails.
+        const choices=event.choices||[];
+        if(event.model)actualModel=event.model;
+        for(const choice of choices){
+          if(choice.index!==0)continue;
+          if(typeof choice.delta?.content==='string'&&choice.delta.content.length){
+            measured=undefined;usageFinal=false;
+          }
+          if(choice.finish_reason){
+            finish=choice.finish_reason;
+            usageFinal=typeof finish==='string'&&!!finish;
+          }
+        }
         if(event.error)throw fail(502,'WorkBuddy返回错误；用量需核对');
-        // Snapshot final metering before optional text buffering can fail.
-        // This flag qualifies recovery facts without changing successful completion.
-        const choices=event.choices||[];if(choices.some(choice=>choice.index===0&&typeof choice.delta?.content==='string'&&choice.delta.content.length>0)&&finish){knownUsage=undefined;usageFinal=false;}
-        if(event.model)actualModel=event.model;for(const choice of choices)if(choice.index===0&&choice.finish_reason){finish=choice.finish_reason;usageFinal=typeof finish==='string'&&!!finish;}
-        if(event.usage){usage=event.usage;const measured=counts(usage);knownUsage=usageFinal&&measured.usageKnown?{...measured,actualModel:modelId(actualModel)?account.kind+'/'+actualModel:payload.model}:undefined;}
-        for(const choice of event.choices||[]){if(choice.index!==0)continue;if(typeof choice.delta?.content==='string'){output?.resize('wb:text-copy',(text.length+choice.delta.content.length)*2);text+=choice.delta.content;output?.resize('wb:text',text.length*2);output?.resize('wb:text-copy',0);observed(choice.delta.content);}if(choice.finish_reason)finish=choice.finish_reason;}output?.resize('wb:event',0);
+        if(event.usage!=null)measured=usageFinal?measure(event.usage):undefined;
+        for(const choice of choices){if(choice.index!==0)continue;if(typeof choice.delta?.content==='string'){output?.resize('wb:text-copy',(text.length+choice.delta.content.length)*2);text+=choice.delta.content;output?.resize('wb:text',text.length*2);output?.resize('wb:text-copy',0);observed(choice.delta.content);}}output?.resize('wb:event',0);
       };
       for await(const chunk of response.body||[]){size+=chunk.length;if(size>4*1024*1024)throw fail(502,'平台响应过大；用量需核对');output?.resize('wb:scratch',chunk.length*3+(pending.length+chunk.length)*2);pending+=decoder.decode(chunk,{stream:true});output?.resize('wb:pending',pending.length*2);output?.resize('wb:scratch',0);let end;while((end=pending.indexOf('\n'))!==-1){output?.resize('wb:parse',end*6);line(pending.slice(0,end).replace(/\r$/,''));output?.resize('wb:parse',0);output?.resize('wb:scratch',(pending.length-end-1)*2);pending=pending.slice(end+1);output?.resize('wb:scratch',0);output?.resize('wb:pending',pending.length*2);}}
       output?.resize('wb:scratch',pending.length*2+8);pending+=decoder.decode();output?.resize('wb:pending',pending.length*2);output?.resize('wb:scratch',0);if(pending){output?.resize('wb:parse',pending.length*6);line(pending.replace(/\r$/,''));output?.resize('wb:parse',0);}pending='';output?.resize('wb:pending',0);
       if(!done||!finish)throw fail(502,'WorkBuddy响应中断；用量需核对');
     }else{
       let value;try{value=await readOutputJson(response,{maxBytes:4*1024*1024,output,prefix:'platform'});}catch(error){if(error instanceof AppError)throw error;throw fail(502,'平台响应无效；用量需核对');}
-      const choice=value.choices?.[0];if(typeof choice?.message?.content!=='string'||!choice.finish_reason||choice.message.tool_calls?.length)throw fail(502,'平台未返回纯文本完成结果；用量需核对');
-      text=choice.message.content;usage=value.usage;actualModel=value.model;finish=choice.finish_reason;observed(text);
+      actualModel=value?.model;
+      measured=measure(value?.usage);
+      const choice=value?.choices?.[0];if(typeof choice?.message?.content!=='string'||!choice.finish_reason||choice.message.tool_calls?.length)throw fail(502,'平台未返回纯文本完成结果；用量需核对');
+      text=choice.message.content;finish=choice.finish_reason;observed(text);
     }
-    return {text,...counts(usage),actualModel:modelId(actualModel)?account.kind+'/'+actualModel:payload.model,finishReason:finish};
-    }catch(error){if(knownUsage)Object.assign(error,knownUsage);throw error;}
+    return {text,...(measured??measure()),finishReason:finish};
+    }catch(error){if(measured?.usageKnown)Object.assign(error,measured);throw error;}
   }
   async function login({signal,onChallenge}){
     const start=data(await wb('/v2/plugin/auth/state?platform=workbuddy',{method:'POST',body:{},signal}));

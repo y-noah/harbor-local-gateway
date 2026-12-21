@@ -4,7 +4,7 @@ import {createRoutingDepartments} from './postgres-routing-departments.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {AppError,usageWindow} from './store.mjs';
 import {balanceSettings,planBalanceWorkloads,nightlyWindow,quotaFreshnessMs} from './balancing.mjs';
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 import {transferWindow} from './transfer-schedule.mjs';
 import {createPostgresPlanningInput} from './postgres-planning-input.mjs';
 import {nightlyPlanningWeights} from './postgres-company-pool-policy.mjs';
@@ -83,7 +83,10 @@ export function createPostgresPlanningJobs(store,{jobs,clock=Date.now,input={},t
     },{level:'REPEATABLE READ',readOnly:true});
     stopped(signal);
     const companySlot=nightly&&scope?.department_id===companyPoolDepartmentId;
-    const plan=planBalanceWorkloads({...captured,quietMinutes:captured.settings.quietMinutes,
+    // All participants in a company slot score the time until reset at its
+    // scheduled boundary. Snapshot freshness and eligibility use each job's actual time.
+    const sharedSlot=nightly&&(companySlot||captured.configuration.company_only===true);
+    const plan=planBalanceWorkloads({...captured,weightAt:sharedSlot?boundary:at,quietMinutes:captured.settings.quietMinutes,
       weighted:companySlot||captured.configuration.company_only===true||captured.settings.weighted,includeIdleGroups:companySlot,
       configuredWeights:nightlyPlanningWeights(scope,captured.configuration)});
     const identities=new Map(captured.workloads.map(row=>[row.id,{client_session_id:row.client_session_id??null,protocol:row.protocol}])),identify=row=>({...row,...(identities.get(row.session_id)||{})});

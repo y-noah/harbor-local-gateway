@@ -1,7 +1,8 @@
+import {accountApiConfiguration} from './anthropic-messages.mjs';
 import {AppError,checkAllowedModel,storedModelAllowlist} from './store.mjs';
 import {companyPoolDepartmentId} from './department-access.mjs';
 import {createPostgresAudit} from './postgres-audit.mjs';
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 import {departmentAllowsModel,departmentSelectableModels,isListedModel} from './model-catalog-visibility.mjs';
 import {createPostgresPlatformAccess} from './postgres-platform-access.mjs';
 import {bundledCodexCapabilities,codexCapabilities,modelSpeedTier} from './codex-model-metadata.mjs';
@@ -11,8 +12,17 @@ const capabilitiesSetting='models.codex_capabilities';
 const bundled=bundledCodexCapabilities();
 const baselineOpenAI=new Set(departmentSelectableModels);
 export const agyDefaultModels=new Set(['gemini/default','gemini/auto']);
+const openAIChatModel=model=>baselineOpenAI.has(model)||/^gpt-\d+(?:\.\d+)?-[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(model)&&isListedModel(model);
 const openAIClientSelectable=profile=>profile.visibility==='list'&&validModel(profile.slug)&&
- profile.slug!=='chat-latest'&&(baselineOpenAI.has(profile.slug)||isListedModel(profile.slug));
+ openAIChatModel(profile.slug);
+// An upstream API inventory can include retired models and internal tools.
+// Team controls use the clients' model selections, independently of routing discovery.
+const claudeClientModels=new Set(['claude-fable-5-2','claude-opus-5-5','claude-sonnet-5-5','claude-haiku-5-5']);
+// A missing upstream inventory must never turn a client model into an unrestricted tool.
+const controlledModels=options=>[...new Set([...options.map(row=>row.model),...claudeClientModels])];
+const agyClientModel=/^gemini\/(?:gemini-(?:4-(?:neon|carbon|hydrogen|argon)|3\.[678]-flash|3\.1-pro)|claude-(?:sonnet|opus)-5-5)(?:-(?:low|medium|high|xhigh|thinking))?$/;
+const agyOrchestrator='gemini/gemini-pro-orchestrator';
+const agyClientSelectable=model=>model===agyOrchestrator||agyClientModel.test(model);
 const openAISpeedTiers=['default','fast','ultrafast'];
 const speedLabels={default:'默认（标准速度）',fast:'快速（Fast）',ultrafast:'超快（Ultrafast）'};
 const defaultControls=Object.freeze({blocked_efforts:[],blocked_tiers:[]});
@@ -58,7 +68,8 @@ const validModels=value=>Array.isArray(value)&&value.length<=500&&new Set(value)
 function modelPlatform(model){
  const name=model.toLowerCase();
  if(/^(?:gemini|google-standard)\//.test(name))return 'gemini';
- if(/^(?:claude(?:[-/]|$)|(?:workbuddy|qwen|deepseek|qoder)\/)/.test(name))return null;
+ if(/^claude(?:[-/]|$)/.test(name))return 'claude';
+ if(/^(?:workbuddy|qwen|deepseek|qoder)\//.test(name))return null;
  return 'openai';
 }
 
@@ -91,32 +102,63 @@ export function createPostgresDepartmentModelAccess(store,{clock=Date.now,platfo
  async function capabilities(){
   const row=await store.get('SELECT value FROM harbor.gateway_settings WHERE name=$1',capabilitiesSetting);
   const saved=row?JSON.parse(row.value):null;
-  return {checkedAt:saved?.checkedAt??null,models:{...bundled,...saved?.models},selectable:saved?.selectable??departmentSelectableModels};
+  return {checkedAt:saved?.checkedAt??null,models:{...bundled,...saved?.models},selectable:(saved?.selectable??departmentSelectableModels).filter(openAIChatModel)};
  }
 
- async function googleCatalog(departmentId,{readyOnly=false}={}){
+ async function subscriptionPoolOwners(departmentId){
   const pools=departmentId?await store.companyPoolPolicy?.read(departmentId):null;
-  const owners=pools?[
+  return pools?[
    ...(pools.department>0?[departmentId]:[]),
    ...(pools.company>0?[companyPoolDepartmentId]:[]),
   ]:[companyPoolDepartmentId,...(departmentId?[departmentId]:[])];
+ }
+ async function googleCatalog(departmentId,{readyOnly=false}={}){
+  const owners=await subscriptionPoolOwners(departmentId);
   const pages=await store.all("SELECT platform_models FROM harbor.accounts WHERE department_id=ANY($1::text[]) AND kind='gemini' AND auth_mode='platform' AND enabled=1 AND removed_at IS NULL AND (NOT $2::boolean OR state='ready') ORDER BY department_id,id",owners,readyOnly);
-  return [...new Set(pages.flatMap(({platform_models})=>JSON.parse(platform_models).map(id=>'gemini/'+id)).filter(model=>validModel(model)&&!agyDefaultModels.has(model)))];
+  return [...new Set(pages.flatMap(({platform_models})=>JSON.parse(platform_models).map(id=>'gemini/'+id)).filter(model=>validModel(model)&&agyClientSelectable(model)))];
+ }
+
+ async function externalModelsByPlatform(departmentId,otherModelOwners=[]){
+  // API policies can use a department or company key even at zero subscription share.
+  // This is the team configuration inventory. Dispatch still checks each employee's scope.
+  const owners=[companyPoolDepartmentId,...(departmentId?[departmentId]:[])];
+  const rows=await store.all(`SELECT department_id,platform_models,platform_config FROM harbor.accounts WHERE department_id=ANY($1::text[])
+    AND auth_mode='openai_api' AND removed_at IS NULL AND to_jsonb(accounts)->>'external_api_base_url' IS NOT NULL ORDER BY id`,owners);
+  const distinct=new Map();
+  for(const row of rows){
+   const config=accountApiConfiguration(row);
+   const platform=['openai','gemini','claude'].includes(config.provider_family)?config.provider_family:config.external_protocol==='messages'?'claude':'openai';
+   let models;
+   try{models=JSON.parse(row.platform_models);}catch{continue;}
+   if(!Array.isArray(models))continue;
+   for(const model of models){
+    if(!validModel(model))continue;
+    // Prefer the matching client protocol even if another inventory lists the same ID.
+    const selectable=platform==='claude'&&claudeClientModels.has(model)||platform==='gemini'&&agyClientSelectable(model);
+    if(selectable||otherModelOwners.includes(row.department_id)&&!distinct.has(model))distinct.set(model,platform);
+   }
+  }
+  return distinct;
+ }
+ async function externalCatalog(departmentId){
+  // Preserve the existing scope for vendor-specific entries in member templates.
+  const owners=await subscriptionPoolOwners(departmentId);
+  const [models,enabled]=await Promise.all([externalModelsByPlatform(departmentId,owners),platformAccess.read()]);
+  return [...models].filter(([,platform])=>enabled.includes(platform)).map(([model])=>model);
  }
 
  async function catalog(departmentId){
-  const [{selectable},google,enabled]=await Promise.all([capabilities(),googleCatalog(departmentId),platformAccess.read()]);
-  return [...selectable,...google].map(model=>{
-   const platform=modelPlatform(model);
-   return {model,platform,group:platform,available:enabled.includes(platform)};
-  });
+  const [{selectable},google,external,enabled]=await Promise.all([capabilities(),googleCatalog(departmentId),externalModelsByPlatform(departmentId),platformAccess.read()]);
+  const choices=new Map([...selectable,...google].map(model=>[model,modelPlatform(model)]));
+  for(const [model,platform] of external)choices.set(model,platform);
+  return [...choices].map(([model,platform])=>({model,platform,group:platform,available:enabled.includes(platform)}));
  }
 
  async function effective(departmentId){
   const policy=await read(departmentId);
   if(!policy.enabled)return {...policy,controlled:[]};
   const options=await catalog(departmentId);
-  return {...policy,controlled:options.map(row=>row.model)};
+  return {...policy,controlled:controlledModels(options)};
  }
 
  async function saveCapabilities(profiles){
@@ -148,6 +190,7 @@ export function createPostgresDepartmentModelAccess(store,{clock=Date.now,platfo
   }
   const platformGroups=[
    {id:'openai',label:'OpenAI',enabled:enabled.includes('openai'),efforts,speedTiers},
+   ...(enabled.includes('claude')?[{id:'claude',label:'Claude',enabled:true,efforts:[],speedTiers:[]}]:[]),
    {id:'gemini',label:'Google Antigravity',enabled:enabled.includes('gemini'),efforts:[...googleEfforts].map(level=>'gemini:'+level),speedTiers:[]},
   ];
   return {configuration,models,efforts,speedTiers,platformGroups};
@@ -158,10 +201,12 @@ export function createPostgresDepartmentModelAccess(store,{clock=Date.now,platfo
  }
  async function modelFilter(departmentId){
   if(!departmentId)return models=>models;
-  const [policy,enabled]=await Promise.all([effective(departmentId),platformAccess.read()]);
+  const [configuration,options,enabled]=await Promise.all([read(departmentId),catalog(departmentId),platformAccess.read()]);
+  const availability=new Map(options.map(row=>[row.model,row.available]));
+  const policy={...configuration,controlled:controlledModels(options)};
   return models=>models==null?models:models.filter(model=>{
    const platform=modelPlatform(model);
-   return departmentAllowsModel(policy,model)&&(!platform||enabled.includes(platform));
+   return departmentAllowsModel(policy,model)&&(availability.get(model)??(!platform||enabled.includes(platform)));
   });
  }
  async function requireAssignable(departmentId,models){
@@ -245,5 +290,5 @@ export function createPostgresDepartmentModelAccess(store,{clock=Date.now,platfo
   }
   return result;
  }
- return {capabilities,saveCapabilities,clientProfile,effective,permittedDefaults,defaultModels,modelFilter,requireAssignable,describe,save,requireAllowed,prepareResponses};
+ return {capabilities,saveCapabilities,clientProfile,externalCatalog,effective,permittedDefaults,defaultModels,modelFilter,requireAssignable,describe,save,requireAllowed,prepareResponses};
 }

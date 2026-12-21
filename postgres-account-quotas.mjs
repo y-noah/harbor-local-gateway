@@ -2,7 +2,7 @@ import {createAccountDepartments,accountAuthorizationError} from './postgres-acc
 import {AppError} from './store.mjs';
 import {normalizeLimits} from './rates.mjs';
 import {retainCodexQuotaDenials} from './codex-entitlements.mjs';
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 import {codexQuotaSubject} from './quota-subject.mjs';
 import {createPostgresQuotaSubjects} from './postgres-quota-subjects.mjs';
 

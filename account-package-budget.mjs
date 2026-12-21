@@ -25,7 +25,7 @@ export function packageRecognition(definition,selection,plan){
  const confirmed=confirmation?.plan===(known?plan:null)&&confirmation?.template_version===selection.template_version&&Number.isSafeInteger(confirmation?.recognition_version)&&confirmation.recognition_version===(selection.recognition_version??0)&&confirmation?.basis_confirmed===true;
  return {plan:known?plan:null,status,capacity_confirmed:definition.source.confirmed&&(status==='match'||confirmed),exception_confirmed:status==='conflict'&&confirmed};
 }
-export function accountPackageBudget(account,{at=Date.now(),enabled=false,protocol,model,freshnessMs=300000}={}){
+export function accountPackageBudget(account,{at=Date.now(),weightAt=at,enabled=false,protocol,model,freshnessMs=300000}={}){
  const selection=account.package_selection??{mode:'unknown'},q=snapshot(account),plan=typeof q?.plan==='string'?q.plan:null;
  const identity=packageFingerprint({account:account.id,kind:account.kind,auth_mode:account.auth_mode,route_epoch:account.route_epoch??0,selection:{mode:selection.mode,template_id:selection.template_id??null,template_version:selection.template_version??null,revision:selection.revision??0,recognition_version:selection.recognition_version??0,observed_plan:selection.observed_plan??null,capacity_override:selection.capacity_override?{capacities:selection.capacity_override.capacities,confirmed:selection.capacity_override.confirmed}:null,official_confirmation:selection.official_confirmation?{plan:selection.official_confirmation.plan,template_version:selection.official_confirmation.template_version,basis_confirmed:selection.official_confirmation.basis_confirmed,recognition_version:selection.official_confirmation.recognition_version}:null,definition:selection.definition??null},plan,quota_scope:Array.isArray(q?.windows)?q.windows.map(w=>w&&typeof w==='object'&&!Array.isArray(w)?{id:w.id??null,minutes:w.minutes??null,absolute_unit:w.absolute?.source==='official'?w.absolute.unit??null:null}:null).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b))):null});
  const result={id:account.id,mode:'unknown',eligible:false,score:null,comparison_key:null,identity,reason:null,windows:[],recognition:null,estimate:true};
@@ -57,7 +57,7 @@ export function accountPackageBudget(account,{at=Date.now(),enabled=false,protoc
   }else{
    const capacity=override?.capacities[rule.id]??rule.capacity;if(capacity===null||!Number.isFinite(window.used)||window.used<0||window.used>100)return rejected('window_capacity_unavailable','unknown');remaining=capacity*(100-window.used)/100*definition.comparison.units[rule.unit];source=override?.capacities[rule.id]!==undefined?'account_estimate':'package_estimate';estimated=true;
   }
-  const hours=(window.reset-at)/3600000,denominator=Math.max(hours,24),score=remaining/denominator;if(!Number.isFinite(remaining)||!Number.isFinite(score))return rejected('capacity_overflow','unknown');result.windows.push({id:rule.id,minutes:window.minutes,remaining,unit:definition.comparison.unit,hours,denominator,score,source,reset:window.reset});
+  const hours=(window.reset-weightAt)/3600000,denominator=Math.max(hours,24),score=remaining/denominator;if(!Number.isFinite(remaining)||!Number.isFinite(score))return rejected('capacity_overflow','unknown');result.windows.push({id:rule.id,minutes:window.minutes,remaining,unit:definition.comparison.unit,hours,denominator,score,source,reset:window.reset});
  }
  if(matched.size!==definition.windows.length)return rejected('quota_window_missing','unknown');
  if(exhausted)return rejected('quota_exhausted');

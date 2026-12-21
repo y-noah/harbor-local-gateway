@@ -721,3 +721,26 @@ test('disabling while a scheduled quota refresh waits prevents automatic weight 
   const running=b.tick();await started;b.saveSettings({nightly:false});release();await running;assert.equal(store.get("SELECT value FROM gateway_settings WHERE name='routing_auto'").value,before);assert.equal(store.get("SELECT COUNT(*) n FROM audit WHERE action='session.route'").n,0);
  }finally{release?.();store.close();}
 });
+
+test('Codex uses comparable official amounts first, otherwise applies the monthly price ratio',()=>{
+ const make=(id,price,absolute)=>{
+   const a={...account(id),auth_mode:'subscription',subscription_monthly_usd:price};
+   const q=JSON.parse(a.quota_json);
+   if(absolute!==undefined)q.windows[0].absolute={source:'official',unit:'credits',remaining:absolute};
+   return {...a,quota_json:JSON.stringify(q)};
+ };
+ const price=automaticWeights([make('a',200),make('b',100)],at);
+ assert.ok(Math.abs(price.weights.get('a')-200/3)<1e-9);
+ assert.equal(price.basis.formula,'monthly_price_weighted_remaining_per_hour');
+ const official=automaticWeights([make('a',200,20),make('b',100,80)],at);
+ assert.equal(official.weights.get('a'),20);
+ assert.equal(official.basis.formula,'official_remaining_per_hour');
+ const four=automaticWeights([make('a',20),make('b',100),make('c',200),make('d',500)],at);
+ for(const [id,coefficient] of [['a',0.1],['b',1],['c',2],['d',5]]){
+   assert.ok(Math.abs(four.weights.get(id)-100*coefficient/8.1)<1e-9);
+ }
+ const updated=automaticWeights([{...make('a',20),codex_coefficient_overrides:{20:1}},make('b',100)],at);
+ assert.equal(updated.weights.get('a'),50);
+ const partial=automaticWeights([make('a',200,20),make('b',100)],at);
+ assert.deepEqual(partial.weights,price.weights);
+});

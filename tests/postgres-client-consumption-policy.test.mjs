@@ -1,3 +1,4 @@
+import {enableFixtureApiPool} from './enabled-api-pool-fixture.mjs';
 import {syntheticCodexProfile} from './codex-model-profile-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -29,6 +30,7 @@ async function fixture(run,{install=true,policy='inherit',allowed=null,reader=tr
  const at=Date.now(),catalogs=new Map(),seen=[],transports=new Map(),sourceCalls=[];
  try{
   await root.query('CREATE DATABASE '+database);store=new PostgresStore(options(database));await store.migrate();await store.initializePricing();if(install){await createUsageRollupRuntime(store);await migrateConsumptionPolicy(store,{apply:true});}
+  await enableFixtureApiPool(store);
   admin=createPostgresMemberAdmin(store,{clock:()=>at,encryptionKey:randomBytes(32)});const member=(await admin.handle('/api/admin/members','POST',{name:'合成来源目录员工',quota:null,expires:null,allowed_models:allowed,...(install?{consumption_policy:policy}:{})})).value;
   const devices=createPostgresDeviceAccess(store,{clock:()=>at}),router=createPostgresRouter(store,{clock:()=>at});queue=createPostgresQueryQueue();const self=createPostgresSelfQuery(store,{clock:()=>at,queryQueue:queue});
   upstream=http.createServer((req,res)=>{void(async()=>{const id=req.url.slice(1);seen.push(id);let value=catalogs.get(id);if(typeof value==='function')value=await value();if(value instanceof Error){res.statusCode=502;res.end('{}');return;}const account=await store.get('SELECT auth_mode FROM harbor.accounts WHERE id=$1',id);res.setHeader('content-type','application/json');res.end(JSON.stringify(account.auth_mode==='openai_api'?{data:(value??[]).map(model=>({id:model.slug}))}:{models:value??[]}));})().catch(()=>{res.statusCode=502;res.end('{}');});});await listen(upstream);

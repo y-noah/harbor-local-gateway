@@ -1,3 +1,10 @@
+import {createAiWeLinkDayReader} from './aiwelink-reconciliation.mjs';
+import {apiKeyBudgetsInstalled} from './postgres-api-key-budgets.mjs';
+import {readOutputJson} from './output-budget.mjs';
+import {upstreamRetryAfter} from './upstream-http.mjs';
+import {createExternalApiBalances} from './external-api-balance.mjs';
+import {accountApiConfiguration,accountPlatform,anthropicRoute,anthropicError,externalProtocol} from './anthropic-messages.mjs';
+import {readFilePolicy,readFilePolicyEditor,updateFilePolicy} from './file-routing-settings.mjs';
 import {createAdmissionUsageCache} from './admission-usage-cache.mjs';
 import {recordingIndexPressurePublisher} from './recording-index-pressure.mjs';
 import {inspectCompanyPoolRollout,prepareCompanyPoolRollout} from './postgres-company-pool-rollout.mjs';
@@ -67,7 +74,7 @@ import {MeteringRecovery} from './metering-recovery.mjs';
 import {createPostgresPlatformAccess} from './postgres-platform-access.mjs';
 import {createPostgresResponsesHandler,allowsPlatformLogin} from './postgres-responses.mjs';
 import {nativeGeminiError,nativeGeminiRoute} from './gemini-client-protocol.mjs';
-import {createResponsesTransport,accountCredentials,refreshCredentials,installedVersion,responseErrorStatus} from './responses.mjs';
+import {createResponsesTransport,createAnthropicMessagesTransport,accountCredentials,refreshCredentials,installedVersion,responseErrorStatus} from './responses.mjs';
 import {sanitizeRecord} from './record-redaction.mjs';
 import {createPostgresNightly} from './postgres-nightly.mjs';
 import {createPlatformTransport} from './platforms.mjs';
@@ -205,6 +212,10 @@ export async function createPostgresGateway(options={}){
     controlStore=new PostgresStore({...database,poolSize:2,maxParallelWorkersPerGather:0,jit:false});
     clientQueryStore=new PostgresStore({...database,poolSize:1,maxParallelWorkersPerGather:0,jit:false});
     try{await store.verifySchema();}catch(e){if(e.code==='42P01')throw new AppError(503,'数据库尚未迁移，请先运行db:migrate','database_migration_required');throw e;}
+    const fileRoutingEnabled=env.HARBOR_FILE_ROUTING===undefined
+      ?(await store.get("SELECT value FROM harbor.gateway_settings WHERE name='routing.external_api_files'"))?.value==='true'
+      :env.HARBOR_FILE_ROUTING==='1';
+    if(fileRoutingEnabled)await store.query('SELECT a.external_api_base_url,s.protected_file_reason,t.reason FROM harbor.accounts a,harbor.sessions s,harbor.protected_client_threads t LIMIT 0');
     const consumptionSchemaAvailable=await verifyConsumptionPolicyAvailability(store),consumptionReadSchemaAvailable=await verifyConsumptionPolicyAvailability(queryStore);
     if(consumptionSchemaAvailable!==consumptionReadSchemaAvailable)throw new AppError(503,'读写连接的消耗来源结构不一致','database_migration_conflict');
     store.onCommittedUsage=admissionUsage.posted;
@@ -280,12 +291,23 @@ export async function createPostgresGateway(options={}){
         }
       }
     };
+    const departmentHold=dailyQuotaInstalled?`EXISTS(
+      SELECT 1 FROM harbor.department_daily_quota_holds h WHERE h.request_id=r.id
+      AND h.department_id=r.department_id AND h.price_version=r.price_version
+    )`:'FALSE';
+    // Current admission writes the initial attempt snapshot and reservation
+    // in the same transaction. Legacy NULL snapshots do not prove non-dispatch.
+    const apiHold=consumptionSchemaAvailable&&await apiKeyBudgetsInstalled(store)?`(
+      r.source_channel='responses' AND r.consumption_attempts='[]'::jsonb
+      AND r.consumption_policy IS NOT NULL AND r.consumption_source IS NULL AND NOT r.consumption_fallback
+      AND EXISTS(SELECT 1 FROM harbor.api_key_budget_usage u JOIN harbor.api_key_budgets b
+        ON b.account_id=u.account_id AND b.generation=u.generation
+        WHERE u.account_id=r.account_id AND u.request_id=r.id AND u.spent_atoms IS NULL)
+    )`:'FALSE';
     for(;;){
-      const rows=await readStartupRecovery(`SELECT r.id${dailyQuotaInstalled?`,
-        (r.status='queued' AND r.business_status='queued' AND r.upstream_request_id IS NULL AND EXISTS(
-          SELECT 1 FROM harbor.department_daily_quota_holds h WHERE h.request_id=r.id
-          AND h.department_id=r.department_id AND h.price_version=r.price_version
-        )) confirmed_unspent`:''}
+      const rows=await readStartupRecovery(`SELECT r.id,
+        (r.status='queued' AND r.business_status='queued' AND r.upstream_request_id IS NULL
+          AND (${departmentHold} OR ${apiHold})) confirmed_unspent
         FROM harbor.requests r WHERE r.ended IS NULL AND r.status IN ('queued','running')
           AND pg_visible_in_snapshot(r.inserted_xid,$1::pg_snapshot) ORDER BY r.started,r.id LIMIT 100`);
       if(!rows.length)break;
@@ -317,10 +339,12 @@ export async function createPostgresGateway(options={}){
       config,installed:departmentInstalled,issuer:scopeIssuer,adopt:true
     });
     if(companyMode){
-      store.platformAccess=createPostgresPlatformAccess(store,{clock});
+      store.platformAccess=createPostgresPlatformAccess(store,{clock,claudeAvailable:fileRoutingEnabled});
       store.departmentModelAccess=createPostgresDepartmentModelAccess(store,{clock,platformAccess:store.platformAccess});
-      for(const target of [queryStore,controlStore,clientQueryStore])
-        target.departmentModelAccess=createPostgresDepartmentModelAccess(target,{clock});
+      for(const target of [queryStore,controlStore,clientQueryStore]){
+        target.platformAccess=createPostgresPlatformAccess(target,{clock,claudeAvailable:fileRoutingEnabled});
+        target.departmentModelAccess=createPostgresDepartmentModelAccess(target,{clock,platformAccess:target.platformAccess});
+      }
     }
     const backupDirectory=env.HARBOR_PLATFORM_BACKUP_DIRECTORY,backupKeyFile=env.HARBOR_PLATFORM_BACKUP_KEY_FILE;
     const backupDeviceMaterial={
@@ -356,6 +380,7 @@ export async function createPostgresGateway(options={}){
       queryStore.departmentQuotaHourCache=true;
     }
     const readDailyQuota=dailyQuotaInstalled?createPostgresDepartmentDailyQuota(queryStore,{clock,readPool:true}):undefined;
+    queryStore.overviewQuota=readDailyQuota;
     const departmentHttp=createPostgresDepartmentHttp({auth,departments:adminDepartments,issuer:scopeIssuer,installed:departmentInstalled,companyMode,modelAccess:store.departmentModelAccess,companyPools:store.companyPoolPolicy,preparePoolRollout:async(id,{signal,allowEmptyOpenAI})=>{
       const department=await store.get('SELECT id,name,enabled FROM harbor.departments WHERE id=$1',id);
       if(!department)throw new AppError(404,'部门不可用','department_not_found');
@@ -364,32 +389,58 @@ export async function createPostgresGateway(options={}){
     },dailyQuota:store.departmentDailyQuota,readDailyQuota,runCost:(operation,options)=>handler.runManagementCost(operation,options),readBody:requestBodies.read});
     const publicIdentity=async identity=>{const department=identity.view==='department'?await adminDepartments.getDepartment(identity,identity.department_id):null;return {role:identity.role,view:identity.view,department_id:identity.department_id,department_name:department?.name??null,...(identity.role==='super_admin'?{home_department_id:companyMode?'global':defaultDepartmentId,...(companyMode?{company_management:true}:{})}:{}),...(department?{business_available:department.enabled}:{})};};
     const router=createPostgresRouter(store,{clock,extraRuntime}),limits=createPostgresMemberLimits(store,{clock,admissionUsage,usageStore:queryStore}),clientRouter=createPostgresRouter(clientQueryStore,{clock});
-    const consumptionRouting=createPostgresConsumptionRouting(store,{router,clock,schemaAvailable:consumptionSchemaAvailable}),readConsumptionRouting=createPostgresConsumptionRouting(clientQueryStore,{router:clientRouter,clock,schemaAvailable:consumptionReadSchemaAvailable});
+    const consumptionRouting=createPostgresConsumptionRouting(store,{router,clock,schemaAvailable:consumptionSchemaAvailable,fileRouting:fileRoutingEnabled}),readConsumptionRouting=createPostgresConsumptionRouting(clientQueryStore,{router:clientRouter,clock,schemaAvailable:consumptionReadSchemaAvailable,fileRouting:fileRoutingEnabled});
     const consumptionFeatureReady=()=>{if(!consumptionSchemaAvailable||!consumptionReadSchemaAvailable)return false;const readiness=handler?.status().consumptionRouting;return readiness?.configured===true&&readiness?.sourceAccounts===true;};
-    const responses=options.responsesTransport||createResponsesTransport({outputBudget,stageObserver:options.stageObserver,fetchImpl:options.responsesFetch,credentials:(binary,home)=>accountCredentials(binary,home,{refresh:(binary,home)=>refreshCredentials(binary,home,{spawnProcess:spawnFor(home)})}),version:binary=>installedVersion(binary,{spawnProcess:spawnFor('internal:cli-version')})}),apiResponses=options.apiResponsesTransport||createResponsesTransport({outputBudget,stageObserver:options.stageObserver,apiKeyMode:true,credentials:async(_binary,accountId)=>{
-      const account=await store.get("SELECT * FROM harbor.accounts WHERE id=$1 AND removed_at IS NULL AND enabled=1 AND auth_mode='openai_api'",accountId);
+    const responses=options.responsesTransport||createResponsesTransport({outputBudget,stageObserver:options.stageObserver,fetchImpl:options.responsesFetch,credentials:(binary,home)=>accountCredentials(binary,home,{refresh:(binary,home)=>refreshCredentials(binary,home,{spawnProcess:spawnFor(home)})}),version:binary=>installedVersion(binary,{spawnProcess:spawnFor('internal:cli-version')})}),apiResponses=options.apiResponsesTransport||createResponsesTransport({outputBudget,stageObserver:options.stageObserver,apiKeyMode:true,credentials:(_binary,accountId)=>readApiCredential(accountId)});
+    async function readApiCredential(accountId,expectedEpoch=null){
+      const account=await store.get(`SELECT * FROM harbor.accounts WHERE id=$1 AND removed_at IS NULL AND enabled=1
+        AND auth_mode='openai_api' AND ($2::bigint IS NULL OR route_epoch=$2)`,accountId,expectedEpoch);
+      if(expectedEpoch!==null&&!account)return null;
+      if(account)await store.platformAccess?.requirePlatform(accountPlatform(account),{fresh:true});
+      if(account?.external_api_base_url&&(!fileRoutingEnabled||!(await readFilePolicy(store)).external_enabled))throw new AppError(503,'外部 API 渠道已停用','external_api_disabled');
       const secret=account&&revealStoredKey(key,{id:'upstream:'+account.id,secret_cipher:account.api_secret_cipher,digest:account.api_secret_digest});
-      if(!secret)throw new AppError(503,'官方API Key不可用，请检查账号配置','upstream_authentication');return {token:secret};
-    }});
+      if(!secret)throw new AppError(503,'官方API Key不可用，请检查账号配置','upstream_authentication');return {token:secret,baseUrl:account.external_api_base_url,officialClaude:accountApiConfiguration(account).official_key===true};
+    }
+    const externalApiBalances=createExternalApiBalances({
+      clock,
+      listAccounts:async()=>{
+        if(!fileRoutingEnabled)return [];
+        const accounts=await controlStore.all(`SELECT id,route_epoch,platform_config FROM harbor.accounts
+          WHERE external_api_base_url IS NOT NULL AND auth_mode='openai_api' AND enabled=1
+            AND removed_at IS NULL AND state IN ('ready','degraded') ORDER BY id`);
+        return accounts.filter(account=>accountApiConfiguration(account).official_key!==true);
+      },
+      readCredential:readApiCredential,
+    });
+    const messagesTransport=createAnthropicMessagesTransport({credentials:readApiCredential,fetchImpl:options.messagesFetch});
     const platformTransport=options.platformTransport||createPlatformTransport({qoderBinary:config.qoderBinary||'qodercli',geminiBinary:await configuredGeminiExecutable(env.HARBOR_GEMINI_CLI),clock,spawnForAccount:(account,context)=>spawnFor(account.home,context)});
-    accountAdmin=createPostgresAccountAdmin(store,{recordResetSnapshot:resetCredits?.recordSnapshot,platformTransport,runtime,encryptionKey:key,router,clock,checks:options.accountChecks,readQuota:(account,{signal})=>(options.rateReader||readRateLimits)(config.codexBinary,account.home,{signal,temporaryRoot:runtime,spawnProcess:spawnFor(account.home,{signal})}),local:['127.0.0.1','::1'].includes(network.listenHost),
+    accountAdmin=createPostgresAccountAdmin(store,{externalApiEnabled:fileRoutingEnabled,recordResetSnapshot:resetCredits?.recordSnapshot,platformTransport,runtime,encryptionKey:key,router,clock,checks:options.accountChecks,readQuota:(account,{signal})=>(options.rateReader||readRateLimits)(config.codexBinary,account.home,{signal,temporaryRoot:runtime,spawnProcess:spawnFor(account.home,{signal})}),local:['127.0.0.1','::1'].includes(network.listenHost),
       reserveLogin:options.loginStarter?undefined:account=>cliProcesses.reserve(account.home),
       startLogin:(account,{lease})=>{const binary=account.kind==='claude'?(config.claudeBinary||join(root,'runtime','claude-cli','node_modules','@anthropic-ai','claude-code','bin','claude.exe')):config.codexBinary;if(options.loginStarter)return options.loginStarter(account,{binary});let flow;try{flow=account.kind==='codex'?startCodexLogin(binary,account.home,{spawnProcess:lease.spawn}):startLocalLogin(binary,['auth','login'],claudeEnv(account.home),{spawnProcess:lease.spawn});}catch(error){lease.release();throw error;}return {...flow,completed:Promise.resolve(flow.completed).then(async result=>{lease.release();await lease.done;return result;})};},
-      checkApi:(account,{signal})=>apiResponses.models({binary:config.codexBinary,home:account.id,signal,force:true}),
+      checkApi:async(account,{signal})=>{
+        if(accountApiConfiguration(account).official_key){
+          const auth=await readApiCredential(account.id);
+          const res=await (options.messagesFetch??fetch)(auth.baseUrl+'/models',{headers:{'x-api-key':auth.token,'anthropic-version':'2023-06-01'},signal,redirect:'error'});
+          if(!res.ok){await res.body?.cancel().catch(()=>{});throw new AppError(502,'Claude 官方 Key 模型目录检查失败','upstream_protocol');}
+          const raw=await readOutputJson(res,{maxBytes:4194304});return Array.isArray(raw.data)?raw.data.map(row=>({slug:row.id})):[];
+        }
+        return apiResponses.models({binary:config.codexBinary,home:account.id,signal,force:true});},
+      checkExternalResponses:(account,{model,signal})=>externalProtocol(account)==='messages'?messagesTransport.run({home:account.id,signal,payload:{model,messages:[{role:'user',content:'Reply OK.'}],max_tokens:16,stream:true}}):apiResponses.run({binary:config.codexBinary,home:account.id,signal,collectOutput:false,
+        payload:{model,input:'Reply OK.',stream:true,store:false,max_output_tokens:32}}),
       checkSubscription:(account,{signal})=>account.kind==='claude'?(options.claudeChecker||checkClaudeLogin)(config.claudeBinary||join(root,'runtime','claude-cli','node_modules','@anthropic-ai','claude-code','bin','claude.exe'),account.home,{signal,spawnProcess:spawnFor(account.home,{signal})}):(options.checker||checkLogin)(config.codexBinary,account.home,{signal,spawnProcess:spawnFor(account.home,{signal})})});
     await accountAdmin.recover();requireOwnership();
     const extraReader=createPostgresAccountExtraUsage(queryStore,{clock}),extraBatches=createPostgresExtraUsageBatches(store,{readStore:queryStore,service:extraUsage,jobs:createPostgresJobs(store,{departmentActors:departments,scopedKinds:['account.extra.configure']}),clock});extraUsageAdmin=createPostgresExtraUsageAdmin({service:extraUsage,reader:extraReader,policyPreviews:extraBatches.policyPreviews,batches:extraBatches,refreshSubscriptionQuota:(id,options)=>accountAdmin.refreshQuota(id,options),adminAuthenticated:auth.authenticated,adminSession:departmentInstalled?auth.managementSessionReference:auth.sessionReference,...(departmentInstalled?{adminContext:departmentHttp.context,revalidateAdminScope:departmentHttp.revalidate}:{}),acceptsAdminRequest:req=>acceptsRequest(req.headers,network),requestBodies,clock,refreshSupported:typeof options.extraUsage?.readEntitlement==='function'});
     const files=await createStaticCompression(new Map(await Promise.all(['index.html','app.js','style.css'].map(async name=>[name,await readFile(join(root,'public',name))]))),{revalidate:true});
-    handler=createPostgresResponsesHandler({companyMode,companyGlobalRecordingRetention:companyMode&&companyRetentionInstalled&&!!recordKey,companyRecording:recordingPermissions,resetCreditMetadata:resetCredits?.metadata,extraRuntime,runChat:({account,processLease,output,session,messages,model,signal,timeoutMs,onText})=>(account.kind==='claude'?(options.claudeExecutor||runClaude):(options.executor||runCodex))({binary:account.kind==='claude'?(config.claudeBinary||join(root,'runtime','claude-cli','node_modules','@anthropic-ai','claude-code','bin','claude.exe')):config.codexBinary,home:account.home,workspace:join(runtime,'jobs',session.id),messages,model,sessionId:session.upstream_id,previousUsage:{input:session.cum_input,output:session.cum_output,cached:session.cum_cached},signal,timeoutMs,onText,output,spawnProcess:processLease?.spawn||spawnFor(account.home,{kind:'model',signal})}),cliProcesses,outputBudget,requestBodies,stageObserver:options.stageObserver,executionOptions:options.execution,pricingOptions:options.pricing,chatOptions:{reserveTokens:config.reserveTokens??32000,...options.chat},store,queryStore,controlStore,clientQueryStore,adminDepartmentActors:adminDepartments,recordings,recordingReader,pageRecordingReader,buffer:captureBuffer,meteringRecovery,accountAdmin,deviceIssuer:deviceSettings?.issuer,platformTransport,keyEncryptionKey:key,clock,codexBinary:config.codexBinary,
+    handler=createPostgresResponsesHandler({companyMode,readAiWeLinkDay:createAiWeLinkDayReader(readApiCredential,{fetchImpl:options.aiWeLinkUsageFetch,clock}),readExternalApiBalance:externalApiBalances.read,companyGlobalRecordingRetention:companyMode&&companyRetentionInstalled&&!!recordKey,companyRecording:recordingPermissions,resetCreditMetadata:resetCredits?.metadata,extraRuntime,runChat:({account,processLease,output,session,messages,model,signal,timeoutMs,onText})=>(account.kind==='claude'?(options.claudeExecutor||runClaude):(options.executor||runCodex))({binary:account.kind==='claude'?(config.claudeBinary||join(root,'runtime','claude-cli','node_modules','@anthropic-ai','claude-code','bin','claude.exe')):config.codexBinary,home:account.home,workspace:join(runtime,'jobs',session.id),messages,model,sessionId:session.upstream_id,previousUsage:{input:session.cum_input,output:session.cum_output,cached:session.cum_cached},signal,timeoutMs,onText,output,spawnProcess:processLease?.spawn||spawnFor(account.home,{kind:'model',signal})}),cliProcesses,outputBudget,requestBodies,stageObserver:options.stageObserver,executionOptions:options.execution,pricingOptions:options.pricing,chatOptions:{reserveTokens:config.reserveTokens??32000,...options.chat},store,queryStore,controlStore,clientQueryStore,adminDepartmentActors:adminDepartments,recordings,recordingReader,pageRecordingReader,buffer:captureBuffer,meteringRecovery,accountAdmin,deviceIssuer:deviceSettings?.issuer,platformTransport,keyEncryptionKey:key,clock,codexBinary:config.codexBinary,
       maxPendingHandoffs:options.handoffs?.maxPending,recordingEnabled,captureContext,contextReader,contextIndexEnabled:contextSchemaVersion===postgresContextSchemaVersions.index,recordingPolicy:recordingMonitor.snapshot,recordingKey:recordKey,recordingStoragePolicy:recordingMonitor.policy,recordingBackendOptions:{exports:{companyPolicy:()=>recordingPermissions},...options.recording?.backend,inputDiagnosticsStatus:()=>inputDiagnostics.status()},recordingAdminOptions:options.recording?.http,maxConcurrent:options.maxConcurrent??undefined,maxPerMember:options.maxPerMember??8,
       resolveRoute:consumptionRouting.resolve,consumptionRouting,consumptionPolicyReady:consumptionFeatureReady,sourceAccounts:options=>readConsumptionRouting.catalogCandidates(options),onRouteFailure:router.block,checkLimits:(m,p,o)=>limits.check(m.id,p.model,{...o,tools:p.tools}),adminAuthenticated:auth.authenticated,adminActorContext:departmentInstalled?departmentHttp.context:auth.context,adminContext:departmentInstalled?departmentHttp.context:undefined,revalidateAdminScope:departmentInstalled?departmentHttp.revalidate:undefined,departmentActors:departments,
-      transportForAccount:async account=>{if(account.kind!=='codex')throw new AppError(503,'此开发入口尚未接通该平台通道','platform_unavailable');return account.auth_mode==='openai_api'?apiResponses:responses;},
+      messagesTransport,transportForAccount:async account=>{if(account.kind!=='codex')throw new AppError(503,'此开发入口尚未接通该平台通道','platform_unavailable');return account.auth_mode==='openai_api'?apiResponses:responses;},
       adminStateContext:async({scope,view,overviewMeta,signal})=>({
         ...(view==='overview'&&!overviewMeta&&scope?.view==='department'&&readDailyQuota?
           {department_daily_quota:await handler.runManagementCost(()=>readDailyQuota.summary(scope,scope.department_id),{signal})}:{}),
         ...(scope?.view==='department'&&store.companyPoolPolicy&&['overview','accounts-meta','accounts'].includes(view)&&!overviewMeta?
           {company_pool_policy:await store.companyPoolPolicy.summary(scope,scope.department_id)}:{}),
-        endpoint:clientEndpoint(),mode:'PostgreSQL · 开发验证',capabilities:{geminiSubscription:!!platformTransport.prepareGemini&&(scope?.view!=='global'||companyMode&&companyPoolInstalled),platformBackups:!!platformBackups&&scope?.role==='super_admin'&&scope.view==='global',companyPool:companyMode&&companyPoolInstalled,resetCredits:resetCreditsInstalled,departmentDailyQuota:dailyQuotaInstalled,overviewCost:true,accountStateView:true,accountListMetadata:true,apiAccountScope:true,extraUsage:true,accountPackages:true,asyncPlanning:true,pagedHistory:true,sessionHandoffs:true,memberTypes:true,pagedMembers:true,memberConfigView:true,memberTotalLimits:true,memberListMetadata:true,memberListUsageTable:true,keyUsageTable:true,requestFilterOptions:true,requestPageSummary:true,requestCursorPages:true,sessionFilters:true,sessionStateView:true,sessionListCounts:true,sessionListMetadata:true,deviceAccess:true,memberActions:true,typeStatistics:true,recordingHistory:true,consumptionPolicy:consumptionFeatureReady(),recordingContext:contextAvailable,recordingContextSearch:contextSchemaVersion===postgresContextSchemaVersions.index}})});
+        endpoint:clientEndpoint(),mode:'PostgreSQL · 开发验证',capabilities:{externalApi:fileRoutingEnabled,accountProviderGroups:fileRoutingEnabled,geminiSubscription:!!platformTransport.prepareGemini&&(scope?.view!=='global'||companyMode&&companyPoolInstalled),platformBackups:!!platformBackups&&scope?.role==='super_admin'&&scope.view==='global',companyPool:companyMode&&companyPoolInstalled,resetCredits:resetCreditsInstalled,departmentDailyQuota:dailyQuotaInstalled,overviewCost:true,overviewTrends:true,accountStateView:true,accountListMetadata:true,apiAccountScope:true,apiKeyBudgets:await apiKeyBudgetsInstalled(controlStore),extraUsage:true,accountPackages:true,asyncPlanning:true,pagedHistory:true,sessionHandoffs:true,memberTypes:true,pagedMembers:true,memberConfigView:true,memberTotalLimits:true,memberListMetadata:true,memberListUsageTable:true,keyUsageTable:true,requestFilterOptions:true,requestPageSummary:true,requestCursorPages:true,sessionFilters:true,sessionStateView:true,sessionListCounts:true,sessionListMetadata:true,deviceAccess:true,memberActions:true,typeStatistics:true,recordingHistory:true,consumptionPolicy:consumptionFeatureReady(),recordingContext:contextAvailable,recordingContextSearch:contextSchemaVersion===postgresContextSchemaVersions.index}})});
     await handler.recoverHandoffs();requireOwnership();
     nightly=createPostgresNightly(store,{preparation:handler.preparation,sessionHandoffs:handler.sessionHandoffs,handoffAdmin:handler.handoffAdmin,departmentActors:departments,
       departmentScopes:async({includeDisabled=false}={})=>(await store.all('SELECT id FROM harbor.departments'+(includeDisabled?'':' WHERE enabled')+' ORDER BY id')).map(row=>scopeIssuer.system({purpose:'routing.nightly',departmentId:row.id})),
@@ -506,6 +557,12 @@ export async function createPostgresGateway(options={}){
           const platformLogin=platformAccount?.[2].startsWith('login');
           if(platformLogin)res.setHeader('Cache-Control','no-store');
           const payload=['POST','PATCH'].includes(method)?await requestBodies.read(req,{owner:'admin',maxBytes:platformLogin?4096:65536,signal:body.signal}):{};
+          if(path==='/api/admin/company-pool/file-routing'){
+            if(!fileRoutingEnabled)throw new AppError(409,'当前环境尚未启用分流配置','external_api_disabled');
+            if(method==='GET')return json(res,200,await readFilePolicyEditor(store),true);
+            if(method==='PATCH')return json(res,200,await updateFilePolicy(store,payload,revalidateScope),true);
+            throw new AppError(405,'分流配置只支持读取和更新','method_not_allowed');
+          }
           if(!payload||typeof payload!=='object'||Array.isArray(payload))throw new AppError(400,'公共池管理参数无效','invalid_query');
           await revalidateScope();
           if(path==='/api/admin/company-pool/quotas/refresh'){
@@ -547,8 +604,8 @@ export async function createPostgresGateway(options={}){
           }
           const account=path.match(/^\/api\/admin\/company-pool(\/accounts(?:\/[a-zA-Z0-9-]{1,100}(?:\/(?:check|quota|login(?:\/cancel)?|subscription|package))?)?)$/);
           if(account){
-            if(account[1]==='/accounts'&&method==='POST'&&(payload.kind??'codex')!=='codex')
-              throw new AppError(400,'公司公共池目前支持 Codex 账号','unsupported_account_kind');
+            if(account[1]==='/accounts'&&method==='POST'&&!(fileRoutingEnabled?['codex','claude']:['codex']).includes(payload.kind??'codex'))
+              throw new AppError(400,'公司公共池不支持此账号类型','unsupported_account_kind');
             const result=await accountAdmin.handle('/api/admin'+account[1],method,payload,
               {scope,revalidateScope,...(method==='GET'?{signal:body.signal}:{})});
             if(result)return json(res,result.status,result.value,true);
@@ -568,6 +625,11 @@ export async function createPostgresGateway(options={}){
             if(method==='PATCH'&&typeof payload.nightly==='boolean'&&Object.keys(payload).every(key=>['nightly','schedule','weightEdit'].includes(key))&&(payload.weightEdit===undefined||payload.weightEdit?.mode===(payload.nightly?'auto':'manual')))
               return json(res,200,await router.saveSettings({nightly:payload.nightly},{scope,schedule:payload.schedule,weightEdit:payload.weightEdit}),true);
             throw new AppError(400,'请指定公司公共池的定时自动调整开关','invalid_query');
+          }
+          if(path==='/api/admin/company-pool/balancing/api-keys'){
+            if(method==='GET')return json(res,200,await router.readApiKeyAllocation({scope}),true);
+            if(method==='PATCH')return json(res,200,await router.saveApiKeyAllocation(payload,{scope}),true);
+            throw new AppError(405,'此入口不支持该操作','method_not_allowed');
           }
           if(path==='/api/admin/company-pool/balancing/explanation'&&method==='GET')
             return json(res,200,await router.readView({scope,explanation:true,appliedWeights:true}),true);
@@ -604,9 +666,14 @@ export async function createPostgresGateway(options={}){
         const code=known?error.code||'request_failed':databaseUnavailable?'database_unavailable':'internal_error',message=known?sanitizeRecord(error.message,{maxBytes:2048}):databaseUnavailable?'数据库暂不可用':'请求处理失败';
         const status=known?responseErrorStatus(error):databaseUnavailable?503:500;
         noteGatewayError(res,status,code);
-        if(res.headersSent){res.end('event: error\ndata: '+JSON.stringify({type:'error',error:{code,message}})+'\n\n');return;}
+        const publicCode=known?error.officialErrorCode??code:code;
+        const messages=anthropicRoute((req.url??'').split('?',1)[0]);
+        if(res.headersSent){res.end('event: error\ndata: '+JSON.stringify(messages?anthropicError(status,message,error):{type:'error',error:{code:publicCode,message}})+'\n\n');return;}
+        const retryAfter=status===429?upstreamRetryAfter(error.retryAfter):undefined;
+        if(retryAfter)res.setHeader('Retry-After',retryAfter);
+        if(messages){json(res,status,anthropicError(status,message,error));return;}
         const native=nativeGeminiRoute((req.url??'').split('?',1)[0]);
-        json(res,status,native?nativeGeminiError(status,code,message):{error:{code,message}});
+        json(res,status,native?nativeGeminiError(status,code,message):{error:{code:publicCode,message}});
       }finally{res.off('close',closed);requestBodies.release(req);}
     }
     const dispatch=(req,res)=>{diagnostics?.watch(req,res);res.once('finish',()=>{if(closing)setImmediate(()=>{server.closeIdleConnections();deviceTls?.server.closeIdleConnections();});});const task=handle(req,res);inflight.add(task);return task.then(()=>inflight.delete(task),()=>{inflight.delete(task);res.destroy();});};
@@ -614,7 +681,10 @@ export async function createPostgresGateway(options={}){
     if(deviceSettings?.tls)deviceTls=createDeviceTlsServer({...deviceSettings.tls,host:network.listenHost,handler:dispatch});
     if(lostOwnership)throw new AppError(503,'数据库单实例锁已丢失','gateway_ownership_lost');loop.enable();
     pricingTimer=setInterval(()=>{void handler.tickPricing().catch(()=>{});},60000);pricingTimer.unref();
+    const refreshExternalBalances=()=>{void externalApiBalances.refresh().catch(()=>{});};
+    refreshExternalBalances();
     quotaTimer=setInterval(()=>{
+      refreshExternalBalances();
       void Promise.resolve().then(async()=>{
         if(!store.platformAccess||(await store.platformAccess.current()).includes('openai'))await accountAdmin.refreshQuotas();
       }).catch(()=>{});

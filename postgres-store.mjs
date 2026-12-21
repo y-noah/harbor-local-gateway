@@ -1,3 +1,4 @@
+import {reserveApiKeyBudget,settleApiKeyBudget} from './postgres-api-key-budgets.mjs';
 import {beginRoutingTransactionTiming,noteDatabasePoolCheckout} from './request-queue-observation.mjs';
 import {markSettledDeviceVerified} from './postgres-device-access.mjs';
 import {rollingReferenceWindow} from './reference-window.mjs';
@@ -8,10 +9,11 @@ import {verifyDepartmentIsolationAvailability,assertDepartmentIsolationReadiness
 import {canonicalStreamTiming} from './request-stream-timing-facts.mjs';
 import {migrateUsageRollups,tagBoundedRollupSession} from './postgres-usage-rollups.mjs';
 import {migrateRecordingRetention} from './recording-retention.mjs';
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 import {migrateQuotaSubjects,recordQuotaSubjectDenial} from './postgres-quota-subjects.mjs';
 import pg from 'pg';
 import {requestParameters,safeUpstreamRequestId} from './request-parameters.mjs';
+import {upstreamHttpObservations} from './upstream-http.mjs';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {readFile} from 'node:fs/promises';
 import {createHash,randomUUID} from 'node:crypto';
@@ -281,7 +283,7 @@ export class PostgresStore{
     const book=revision?await this.#operationBook(revision,books):null;
     return book?quoteReference(row,book,revision,options):emptyReferenceQuote('unpriced',row.billing_model||row.model,revision);
   }
-  async observe(member,ip,agent,model,{at=Date.now(),channel='responses',device,parameters,scope,departmentTokenBound}={}){
+  async observe(member,ip,agent,model,{at=Date.now(),channel='responses',device,parameters,scope}={}){
     const installed=await this.#departmentReadiness();
     let department=null;if(installed){department=requireDepartmentScope(scope===undefined?this.departmentScope(member):scope,{roles:['employee']});if(department.member_id!==member?.id||department.credential_id!==member?.key_id||department.department_id!==member?.department_id)throw new AppError(403,'请求身份与部门范围不一致','department_forbidden');}
     else if(scope!==undefined)throw new AppError(503,'部门隔离尚未启用','department_unavailable');
@@ -302,10 +304,7 @@ export class PostgresStore{
       const row=await this.get(`INSERT INTO harbor.requests(id,member_id,key_id,started,received_at,status,business_status,ip,agent,model,price_version,tracking_only,predicted,source_channel,recording_state,phase,phase_at,phase_history,usage_type_id,usage_type_code,usage_type_name,usage_type_version,device_id,device_name,device_system,device_generation,device_auth_state,effort,service_tier${department?',department_id':''})
         VALUES($1,$2,$3,$4,$4,'queued','queued',$5,$6,$7,$8,1,0,$9,'disabled','queued',$4,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21${department?',$22':''}) RETURNING *`,request,memberId,keyId,at,ip,agent,model,revision,channel,JSON.stringify([{phase:'queued',at}]),type?.id??null,type?.code??null,type?.name??null,currentMember?.usage_type_version??null,observedDevice?.deviceId??null,observedDevice?.deviceName??null,observedDevice?.deviceSystem??null,observedDevice?.generation??null,observedDevice?.authState??'historical_unknown',observedParameters.effort,observedParameters.service_tier,...(department?[department.department_id]:[]));
       await this.#projectLockedPrice(row,at,books);
-      if(this.departmentDailyQuota){
-        const boundAtoms=this.#priceDepartmentBound(row,departmentTokenBound,books.get(revision));
-        await this.departmentDailyQuota.reserve(request,{boundAtoms});
-      }
+      await this.departmentDailyQuota?.reserve(request);
       return request;
     });
   }
@@ -326,12 +325,18 @@ export class PostgresStore{
     }
     return BigInt(bound.input)*input+BigInt(bound.output)*output;
   }
-  async coverDepartmentFallback(requestId,departmentTokenBound){
-    if(!this.departmentDailyQuota)return;
+  async apiKeySpendBound(model,at,tokenBound){
+    if(!tokenBound)return null;
+    const active=await this.get("SELECT value FROM harbor.gateway_settings WHERE name='pricing.state'");
+    const revision=JSON.parse(active?.value??'{}').active;
+    const book=revision?await this.#operationBook(revision,new Map()):null;
+    return this.#priceDepartmentBound({model,started:at},tokenBound,book);
+  }
+  async reserveApiKeySpend(accountId,requestId,tokenBound){
     const request=await this.get('SELECT model,started,price_version FROM harbor.requests WHERE id=$1',requestId);
-    const book=departmentTokenBound&&request?.price_version?await this.#operationBook(request.price_version,new Map()):null;
-    const boundAtoms=request?this.#priceDepartmentBound(request,departmentTokenBound,book):null;
-    await this.departmentDailyQuota.reserve(requestId,{boundAtoms});
+    const book=tokenBound&&request?.price_version?await this.#operationBook(request.price_version,new Map()):null;
+    const bound=request?this.#priceDepartmentBound(request,tokenBound,book):null;
+    await reserveApiKeyBudget(this,accountId,requestId,bound);
   }
   async projectPrice(row,at=Date.now()){
     if(!this.context.getStore())return this.transaction(()=>this.projectPrice(row,at));
@@ -347,6 +352,7 @@ export class PostgresStore{
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(request_id) DO UPDATE SET state=EXCLUDED.state,model=EXCLUDED.model,model_source=EXCLUDED.model_source,revision=EXCLUDED.revision,
       input_atoms=EXCLUDED.input_atoms,output_atoms=EXCLUDED.output_atoms,cached_atoms=EXCLUDED.cached_atoms,adjustment_atoms=EXCLUDED.adjustment_atoms,total_atoms=EXCLUDED.total_atoms,measured_at=EXCLUDED.measured_at`,
       row.id,quote.state,quote.model,quote.modelSource||null,quote.revision,atoms('input'),atoms('output'),atoms('cached'),atoms('adjustment'),atoms('total'),at);
+    await settleApiKeyBudget(this,row,quote);
     return publicUsage(quote);
   }
   async finish(requestId,result={},at=Date.now()){
@@ -404,7 +410,8 @@ export class PostgresStore{
         const candidate=await this.#operationQuote({...next,price_version:active},books);if(candidate.state==='priced')next.price_version=active;
       }
       const streamTiming=canonicalStreamTiming(result.streamTiming);
-      const terminal={phase:status,at,...(streamTiming?{stream_timing:streamTiming}:{}),...(metering?{metering}:{})};
+      const upstreamHttp=upstreamHttpObservations(result.upstreamHttp);
+      const terminal={phase:status,at,...(streamTiming?{stream_timing:streamTiming}:{}),...(metering?{metering}:{}),...(upstreamHttp.length?{upstream_http:upstreamHttp}:{})};
       const book=books.get(prior.revision);
       if(next.price_version===prior.revision){
         const estimate=prior.state==='unmetered'?usageEstimateFromBook(next,terminal,book):estimatedPriceRange(next,prior,book);
@@ -442,7 +449,10 @@ export class PostgresStore{
       const standard=await this.#projectLockedPrice(settledRow,at,books);
       await savePriceEstimate(this,settledRow,terminal.estimated_price);
       if(observe){
-        const model=referenceModel(standard.model,settledRow.started,books.get(standard.revision))??standard.model;
+        // Match member limits' model attribution. A long-context price tier
+        // changes the quoted amount, not the model that consumes the limit.
+        const chosen=settledRow.billing_model??settledRow.model;
+        const model=referenceModel(chosen,settledRow.started,books.get(standard.revision))??chosen;
         receipt={xid:settledRow.settlement_xid,member:settledRow.member_id,department:settledRow.department_id,started:settledRow.started,ended:at,model,total:standard.total_exact};
       }
       return {settled:true,standard};

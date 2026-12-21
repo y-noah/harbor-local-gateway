@@ -7,7 +7,7 @@ import {createPostgresCompanyPoolAccountGrants,installCustodyGrantCheck} from '.
 import {createPostgresCompanyPoolPolicy} from './postgres-company-pool-policy.mjs';
 import {decorateApiAccountScope} from './postgres-api-account-scope.mjs';
 import {postgresGatewayLock} from './postgres-company-credentials.mjs';
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 import {PostgresStore} from './postgres-store.mjs';
 import {pathToFileURL} from 'node:url';
 

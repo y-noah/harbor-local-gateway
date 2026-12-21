@@ -1,6 +1,10 @@
+import {imageOnlyCatalog,savedChatModels} from './model-catalog-visibility.mjs';
+import {anthropicMessagesRunner,externalProtocol} from './anthropic-messages.mjs';
+import {externalApiEndpoint} from './external-api-endpoint.mjs';
 import {replayableResponsesInput} from './responses-replay-context.mjs';
 import {responseUsageState,transportMeteringDiagnostic} from './request-metering-diagnostic.mjs';
 import {safeUpstreamRequestId} from './request-parameters.mjs';
+import {createOversizedRetryCache,officialErrorFields,readUpstreamErrorPayload,upstreamHttpMetadata,upstreamRetryAfter} from './upstream-http.mjs';
 import {createStreamingStageObserver} from './streaming-stage-observer.mjs';
 import {readFileSync,lstatSync} from 'node:fs';
 import {join} from 'node:path';
@@ -18,21 +22,63 @@ const observeTiming=(timing,method,...args)=>{try{const value=timing?.[method]?.
 const upstreamOrigin='https://chatgpt.com/backend-api/codex';
 const authError=(confirmed=false)=>Object.assign(new AppError(503,'订阅凭据不可用，请检查账号登录','upstream_authentication'),confirmed?{routeFailure:'login_expired'}:{});
 const refreshError=()=>new AppError(503,'订阅凭据刷新暂未完成，请稍后重试','upstream_auth_refresh');
+const spendLimitCode='api_key_spend_limit_exceeded';
 const apiBillingLimitCodes=new Set(['insufficient_quota','credit_balance_exhausted']);
 const apiCreditStreamCode='credit_balance_exhausted';
+function apiBillingDenial(details,official){
+  const code=details?.error?.code;
+  return apiBillingLimitCodes.has(code)||(official&&code===spendLimitCode&&
+    details.usage==null&&details.output==null&&details.response==null);
+}
+// A receipt may repeat the counters on its envelope. Never resolve a
+// contradiction by preferring the first or last copy, or by adding them.
+const invalidReceipt={state:'invalid',usage:null};
+function receiptUsage(details){
+  const response=details?.response;
+  if(response?.response!=null||details?.error?.response!=null||response?.error?.response!=null)
+    return invalidReceipt;
+  const envelopes=[details,response,details?.error,response?.error].filter(Boolean);
+  let usage=null;
+  for(const envelope of envelopes){
+    if(envelope.usage==null)continue;
+    const {usage:counts}=responseUsageState(envelope);
+    if(!counts||!Number.isSafeInteger(counts.input+counts.output)||
+       envelope.usage.total_tokens!==undefined&&envelope.usage.total_tokens!==counts.input+counts.output||
+       usage&&(usage.input!==counts.input||usage.output!==counts.output||usage.cached!==counts.cached))
+      return invalidReceipt;
+    usage=counts;
+  }
+  const hasOutput=envelopes.some(value=>value.output!=null&&(!Array.isArray(value.output)||value.output.length>0)||
+    value.output_text!=null&&value.output_text!=='');
+  if(hasOutput&&usage?.input===0&&usage.output===0)return invalidReceipt;
+  return {state:usage?'valid':'missing',usage,hasOutput};
+}
+// Positive or uncertain execution evidence vetoes fallback independently
+// of the upstream code, HTTP status and any usable billing counters.
+function rejectionFacts(details){
+  const response=details?.response,{usage,state,hasOutput}=receiptUsage(details);
+  const unexecuted=state!=='invalid'&&!hasOutput&&!usage?.input&&!usage?.output&&
+    (response==null||response.status==='failed'&&Array.isArray(response.output))&&
+    (details?.status==null||details.status==='failed');
+  return {unexecuted,state,usage,actualModel:upstreamModel(response?.model)??upstreamModel(details?.model)};
+}
 const maxApiLifecycleBytes=256*1024;
-function apiStreamCredit(event){
+function apiStreamCredit(event,official){
   const error=event.type==='response.failed'?event.response?.error:event.type==='error'?event.error??event:null;
-  return error?.code===apiCreditStreamCode&&error.type==='insufficient_quota';
+  if(official&&error?.code===spendLimitCode)return spendLimitCode;
+  return error?.code===apiCreditStreamCode&&error.type==='insufficient_quota'?apiCreditStreamCode:null;
 }
 function emptyApiResponse(response){
   return typeof response?.id==='string'&&response.id.length>0&&Array.isArray(response.output)&&
     response.output.length===0&&response.usage==null;
 }
 const apiStreamCreditError=()=>new AppError(429,'官方API额度不足，请在官方账单后台核对','upstream_quota_exhausted');
+const rejectedEncryptedContext=value=>(value?.error||value)?.code==='invalid_encrypted_content'?
+  new AppError(400,'上游拒绝了请求中的加密上下文，请用可见对话历史续接','upstream_invalid_encrypted_content'):null;
 const overloadFailure=value=>(value?.error||value)?.code==='server_is_overloaded'?new AppError(503,'上游服务当前过载，请稍后重试','upstream_overloaded'):null;
 export function structuredFailure(value){
   const error=value?.error||value,code=error?.code||error?.type;
+  const encrypted=rejectedEncryptedContext(error);if(encrypted)return encrypted;
   const overloaded=overloadFailure(error);if(overloaded)return overloaded;
   if(code==='usage_limit_reached')return Object.assign(new AppError(429,'上游订阅额度已耗尽','upstream_quota_exhausted'),{routeFailure:'quota_exhausted'});
   if(['refresh_token_expired','refresh_token_revoked','refresh_token_reused','refresh_token_invalidated'].includes(code))return authError(true);
@@ -42,13 +88,7 @@ export function structuredFailure(value){
 export function responseErrorStatus(error){
   return error.status===429&&error.code==='upstream_quota_exhausted'?403:error.status;
 }
-export async function readUpstreamErrorPayload(response){
-  if(!response.body)return null;
-  const reader=response.body.getReader(),chunks=[];let size=0;
-  let timer;const timeout=new Promise(resolve=>{timer=setTimeout(()=>{void reader.cancel().catch(()=>{});resolve(null);},2000);});
-  try{return await Promise.race([timeout,(async()=>{while(true){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>65536)return null;chunks.push(value);}try{return JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{return null;}})()]);}
-  catch{return null;}finally{clearTimeout(timer);void reader.cancel().catch(()=>{});}
-}
+export {readUpstreamErrorPayload} from './upstream-http.mjs';
 const versions=new Map();
 export async function installedVersion(binary,{spawnProcess}={}){
   if(!versions.has(binary)){
@@ -130,6 +170,25 @@ export function validateResponses(value){
 }
 // Only Codex inference/tool routes belong here, never account, chat or memory APIs.
 export const codexJsonRoutes=new Set(['/images/generations','/images/edits']);
+const imageToolModel='gpt-image-2';
+const imageHostModel='gpt-6.2-sol';
+const imageToolOptions=new Set(['quality','size','background','output_format','output_compression','moderation']);
+function imageResponsesEndpoint(baseUrl){
+  try{return new URL(baseUrl).origin==='https://api.aiwelink.cc';}catch{return false;}
+}
+export function supportsResponsesImageAccount(account){
+  if(account?.auth_mode!=='openai_api'||externalProtocol(account)!=='responses'||!imageResponsesEndpoint(account.external_api_base_url))return false;
+  try{
+    const models=JSON.parse(account.platform_models??'[]');
+    return Array.isArray(models)&&models.includes(imageToolModel)&&models.includes(imageHostModel);
+  }catch{return false;}
+}
+export function responsesImagePayload(path,payload){
+  if(path!=='/images/generations'||payload?.model!==imageToolModel||typeof payload.prompt!=='string'||!payload.prompt.trim()||
+     (payload.n??1)!==1||Object.keys(payload).some(key=>!imageToolOptions.has(key)&&!['model','prompt','n','stream','store','background'].includes(key)))return null;
+  const params=Object.fromEntries(Object.entries(payload).filter(([key])=>imageToolOptions.has(key)));
+  return {model:imageHostModel,input:payload.prompt,tools:[{type:'image_generation',model:imageToolModel,...params}],tool_choice:{type:'image_generation'},store:false};
+}
 export function validateCodexJson(value,path){
   if(!codexJsonRoutes.has(path))throw new AppError(404,'接口不存在');
   if(typeof value.model!=='string'||!value.model)throw new AppError(400,'请指定有效模型名称','invalid_model');
@@ -145,7 +204,7 @@ function failure(status){
   if(status===403)return new AppError(403,'上游拒绝访问，不能据此判定登录失效','upstream_forbidden');
   if(status===429)return new AppError(429,'上游请求受到限制，请稍后重试','upstream_rate_limit');
   if(status===400||status===422)return new AppError(400,'上游不接受当前模型参数或工具协议，请检查客户端配置','upstream_invalid_request');
-  if(status===413)return new AppError(413,'官方服务拒绝了过大的请求体','upstream_payload_too_large');
+  if(status===413)return new AppError(413,'当前上游拒绝了过大的请求体','upstream_payload_too_large');
   if(status===404)return new AppError(404,'上游模型或接口不存在','upstream_not_found');
   return new AppError(502,'上游服务暂不可用','upstream_error');
 }
@@ -154,11 +213,36 @@ function upstreamModel(value){
   return typeof value==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$/.test(value)?value:undefined;
 }
 export function responseUsage(response){return responseUsageState(response).usage;}
+const terminalTypes=new Map([['response.completed','completed'],['response.failed','failed'],
+  ['response.incomplete','incomplete'],['error','failed']]);
+// Undefined means no identity seen yet. Null records a conflict and must
+// never be replaced by a later response id.
+function observedResponseId(previous,event){
+  const id=event.response?.id??event.response_id;
+  if(id==null)return previous;
+  if(typeof id!=='string'||!id||id.length>maxApiLifecycleBytes||
+    event.response_id!=null&&event.response_id!==id||previous!==undefined&&previous!==id)return null;
+  return id;
+}
+// Live streams can omit optional fields, but explicit contradictions invalidate
+// the receipt on both the delivery and the buffered recovery paths.
+function conflictingReceipt(event,responseId,terminal){
+  return responseId===null||!!terminal&&(event.response?.status!=null&&event.response.status!==terminal||
+    event.type!=='error'&&event.status!=null&&event.status!==terminal);
+}
+function bufferedTerminal(event,responseId){
+  const observed=receiptUsage(event),terminal=terminalTypes.get(event.type);
+  const conflict=conflictingReceipt(event,responseId,terminal);
+  const confirmed=!conflict&&event.type!=='error'&&event.response?.status===terminal&&
+    (responseId===undefined||event.response.id===responseId);
+  return {terminal,conflict,usageState:observed.state,usage:confirmed?observed.usage:null,
+    actualModel:confirmed?upstreamModel(event.response?.model):undefined};
+}
 // Only inspect complete frames already delivered by the body reader. This is
 // failure-path metadata recovery, never a drain, replay or successful delivery.
-function receivedTerminalFacts(tail,{output,maxBytes,maxFrames}){
-  if(!tail||Buffer.byteLength(tail)>maxBytes)return null;
-  let position=0,frames=0,terminal=null;
+function receivedTerminalFacts(tail,{current,responseId,output,maxBytes,maxFrames}){
+  if((current?Buffer.byteLength(current.frame)+2:0)+Buffer.byteLength(tail)>maxBytes)return null;
+  let position=0,frames=current?1:0,terminal=current?bufferedTerminal(current.event,responseId):null;
   try{
     for(;;){
       const end=tail.indexOf('\n\n',position);if(end<0)break;
@@ -168,14 +252,8 @@ function receivedTerminalFacts(tail,{output,maxBytes,maxFrames}){
       if(!data||data==='[DONE]')continue;if(terminal)return null;
       output?.resize('sse:usage-recovery',frame.length*8+Buffer.byteLength(data));
       const event=JSON.parse(data);if(typeof event?.type!=='string'||!/^[-a-zA-Z0-9_.]+$/.test(event.type))return null;
-      if(['response.completed','response.failed','response.incomplete','error'].includes(event.type)){
-        const observed=responseUsageState(event.response),type=event.type==='response.completed'?'completed':event.type==='response.incomplete'?'incomplete':'failed';
-        // Only a typed terminal whose payload confirms the same final state
-        // supplies authoritative counters. A generic error is not a receipt.
-        const confirmed=event.type!=='error'&&event.response?.status===type;
-        terminal={terminal:type,usageState:observed.state,usage:confirmed?observed.usage:null,
-          actualModel:confirmed?upstreamModel(event.response?.model):undefined};
-      }
+      responseId=observedResponseId(responseId,event);
+      if(terminalTypes.has(event.type))terminal=bufferedTerminal(event,responseId);
     }
     // A trailing partial frame is not a completed upstream terminal, even when
     // it happens to contain parseable JSON. Do not read again to complete it.
@@ -184,6 +262,12 @@ function receivedTerminalFacts(tail,{output,maxBytes,maxFrames}){
 }
 
 const dispatchSources=new WeakMap();
+export function createAnthropicMessagesTransport(options){
+ const run=anthropicMessagesRunner(options);
+ const transport={run,supportsDispatchAuthorization:true};
+ dispatchSources.set(transport,{run,apiKeyMode:true});
+ return transport;
+}
 export function isResponsesDispatchSource(transport){const proof=dispatchSources.get(transport);return !!proof&&transport.supportsDispatchAuthorization===true&&transport.run===proof.run&&transport.runJson===proof.runJson;}
 
 // Published OpenAI API limits for one Responses inference. They do not
@@ -191,28 +275,35 @@ export function isResponsesDispatchSource(transport){const proof=dispatchSources
 // https://developers.openai.com/api/docs/models
 const boundedApiModels=new Set(['gpt-6.1-sol','gpt-6-sol','gpt-6.2-sol','gpt-6.2-astra','gpt-6.1-terra','gpt-6-luna']);
 const boundedApiFields=new Set(['model','input','instructions','stream','store','max_output_tokens','reasoning','tools',
-  'tool_choice','parallel_tool_calls','text','temperature','top_p','metadata','prompt_cache_key','service_tier','truncation']);
-export function officialResponsesTokenBound(transport,payload){
-  const proof=dispatchSources.get(transport);
-  if(!proof?.apiKeyMode||!isResponsesDispatchSource(transport)||!replayableResponsesInput(payload)||
-     !boundedApiModels.has(payload.model)||Object.keys(payload).some(key=>!boundedApiFields.has(key)))return null;
+  'tool_choice','parallel_tool_calls','text','temperature','top_p','metadata','prompt_cache_key','service_tier','truncation','include']);
+export function responsesTokenBound(payload){
+  if(!replayableResponsesInput(payload)||!boundedApiModels.has(payload.model)||
+     Object.keys(payload).some(key=>!boundedApiFields.has(key)))return null;
+  if(payload.include!==undefined&&(!Array.isArray(payload.include)||
+     payload.include.some(value=>value!=='reasoning.encrypted_content')))return null;
   const requested=payload.max_output_tokens;
   if(requested!==undefined&&requested!==null&&(!Number.isSafeInteger(requested)||requested<1))return null;
   return {input:1050000,output:Math.min(requested??128000,128000)};
+}
+
+export function officialResponsesTokenBound(transport,payload){
+  const proof=dispatchSources.get(transport);
+  return proof?.apiKeyMode&&isResponsesDispatchSource(transport)?responsesTokenBound(payload):null;
 }
 
 export function createResponsesTransport({fetchImpl=fetch,credentials=accountCredentials,version=installedVersion,apiKeyMode=false,maxJsonResponseBytes=responseBodyBytes,maxCatalogResponseBytes=4*1024*1024,maxCatalogEntries=8,bufferedUsageMaxBytes=1024*1024,bufferedUsageMaxFrames=256,outputBudget,stageObserver}={}){
   if(!Number.isSafeInteger(bufferedUsageMaxBytes)||bufferedUsageMaxBytes<0||bufferedUsageMaxBytes>512*1024*1024||!Number.isInteger(bufferedUsageMaxFrames)||bufferedUsageMaxFrames<1||bufferedUsageMaxFrames>65536)throw new AppError(503,'已接收用量恢复预算无效','upstream_configuration');
   if(!Number.isSafeInteger(maxJsonResponseBytes)||maxJsonResponseBytes<256||maxJsonResponseBytes>512*1024*1024)throw new AppError(503,'JSON响应读取上限无效','upstream_configuration');
   if(!Number.isSafeInteger(maxCatalogResponseBytes)||maxCatalogResponseBytes<256||maxCatalogResponseBytes>128*1024*1024||!Number.isInteger(maxCatalogEntries)||maxCatalogEntries<1||maxCatalogEntries>256)throw new AppError(503,'模型目录资源配置无效','upstream_configuration');
+  const oversizedRetries=createOversizedRetryCache();
   async function jsonResponse(response,output,onReadFailure){
     if(!response.body)throw new AppError(502,'上游工具响应为空','upstream_protocol');
     try{return await readOutputJson(response,{maxBytes:maxJsonResponseBytes,output,prefix:'json',onReadFailure});}
     catch(error){if(error instanceof AppError)throw error;throw new AppError(502,'上游工具返回了无效或中断的JSON','upstream_protocol');}
   }
   const stages=createStreamingStageObserver(stageObserver);
-  const catalogs=new Map(),activeCatalogReads=new Map();
-  async function request(binary,home,path,{payload,signal,sessionId,protocolHeaders={},accept='text/event-stream',onPhase=()=>{},beforeDispatch=async()=>{},onDispatch=()=>{},stage,timing}={}){
+  const catalogs=new Map(),activeCatalogReads=new Map(),officialResponses=new WeakSet();
+  async function request(binary,home,path,{payload,signal,sessionId,protocolHeaders={},accept='text/event-stream',onPhase=()=>{},beforeDispatch=async()=>{},onDispatch=()=>{},stage,timing,imageFallback=false,onRejection}={}){
     observeTiming(timing,'preDispatch','credentialsStart');
     onPhase('credentials');
     let auth;
@@ -232,41 +323,77 @@ export function createResponsesTransport({fetchImpl=fetch,credentials=accountCre
     }
     let result;
     const body=payload?JSON.stringify(payload):undefined;
-    signal?.throwIfAborted();await beforeDispatch();signal?.throwIfAborted();
+    const retryKey=body!==undefined&&sessionId?JSON.stringify([home,sessionId,path]):null;
+    signal?.throwIfAborted();
+    if(retryKey&&oversizedRetries.matches(retryKey,body))throw Object.assign(failure(413),{usageKnown:true});
+    await beforeDispatch();signal?.throwIfAborted();
     onPhase('upstream');
+    if(imageFallback&&!imageResponsesEndpoint(auth.baseUrl))throw Object.assign(new AppError(503,'图片备用渠道不可用','upstream_configuration'),{usageKnown:true});
     onDispatch();stage?.emit('dispatch');
     // Use the existing serialized payload length without a second encoding pass.
     if(path==='/responses'&&body!==undefined)observeTiming(timing,'outboundJson',body.length);
-    try{result=await fetchImpl((apiKeyMode?'https://api.openai.com/v1':upstreamOrigin)+path,{method:payload?'POST':'GET',headers,body,signal,redirect:'error'});}
+    const apiOrigin=apiKeyMode&&auth.baseUrl!=null?externalApiEndpoint(auth.baseUrl):'https://api.openai.com/v1';
+    const official=!apiKeyMode||apiOrigin==='https://api.openai.com/v1';
+    try{result=await fetchImpl((apiKeyMode?apiOrigin:upstreamOrigin)+path,{method:payload?'POST':'GET',headers,body,signal,redirect:'error'});}
     catch{throw Object.assign(new AppError(502,'连接上游失败或请求已取消','upstream_connection'),{usageKnown:!payload});}
     observeTiming(timing,'headers');
-    if(!result.ok){const details=await readUpstreamErrorPayload(result);const classified=apiKeyMode&&result.status===401?Object.assign(new AppError(503,'官方API Key认证失效，请检查或更换Key','upstream_authentication'),{routeFailure:'login_expired'}):apiKeyMode&&result.status===429&&apiBillingLimitCodes.has(details?.error?.code)?createApiQuotaRejection():[401,403,429].includes(result.status)?structuredFailure(details):result.status>=500?overloadFailure(details):null;throw Object.assign(classified||failure(result.status),{meteringUpstreamRejected:true,upstreamRequestId:safeUpstreamRequestId(result.headers.get('x-request-id')),usageKnown:!payload||(result.status>=400&&result.status<500&&result.status!==408)});}
+    if(result.status===413&&retryKey)oversizedRetries.record(retryKey,body);
+    if(!result.ok){
+      const details=await readUpstreamErrorPayload(result),facts=rejectionFacts(details);
+      const classified=apiKeyMode&&result.status===401
+        ? Object.assign(new AppError(503,'官方API Key认证失效，请检查或更换Key','upstream_authentication'),{routeFailure:'login_expired'})
+        : apiKeyMode&&result.status===429&&apiBillingDenial(details,official)
+          ? facts.unexecuted?createApiQuotaRejection():apiStreamCreditError()
+          : [401,403,429].includes(result.status)?structuredFailure(details)
+          : result.status>=500?overloadFailure(details)
+          : result.status===400?rejectedEncryptedContext(details):null;
+      // A Responses-based image fallback reports host-model usage only.
+      if(!imageFallback&&facts.usage)onRejection?.(facts,upstreamModel(result.headers.get('openai-model')));
+      throw Object.assign(classified||failure(result.status),{
+        meteringUpstreamRejected:facts.unexecuted,...(official?officialErrorFields(details?.error??details):{}),
+        ...upstreamHttpMetadata(result),retryAfter:result.status===429?upstreamRetryAfter(result.headers.get('retry-after')):undefined,
+        usageKnown:!payload||facts.unexecuted&&result.status>=400&&result.status<500&&result.status!==408});
+    }
+    if(official)officialResponses.add(result);
     return result;
   }
   async function runJson({binary,home,path,payload,sessionId,signal,protocolHeaders,output,onPhase=()=>{},beforeDispatch,onDispatch=()=>{},timing}){
-    if(apiKeyMode)throw Object.assign(new AppError(400,'官方Key接入暂仅支持Responses会话','unsupported_api_route'),{usageKnown:true});
+    const imageFallback=apiKeyMode?responsesImagePayload(path,payload):null;
+    if(apiKeyMode&&!imageFallback)throw Object.assign(new AppError(400,'当前 API Key 暂不支持该图片请求','unsupported_api_route'),{usageKnown:true});
     if(!codexJsonRoutes.has(path))throw new AppError(404,'接口不存在');
-    const stage=stages.capture();let usage=null,actualModel,upstreamRequestId,dispatched=false,terminal='none',usageState='missing',bodyReadFailed=false;
+    const stage=stages.capture();let usage=null,actualModel,upstreamRequestId,upstreamHttpStatus,dispatched=false,terminal='none',usageState='missing',bodyReadFailed=false;
     try{
-      const result=await request(binary,home,path,{payload,signal,sessionId,protocolHeaders,accept:'application/json',onPhase,beforeDispatch,stage,timing,onDispatch:()=>{dispatched=true;onDispatch();}});
-      upstreamRequestId=safeUpstreamRequestId(result.headers.get('x-request-id'));
+      const result=await request(binary,home,imageFallback?'/responses':path,{payload:imageFallback??payload,imageFallback:!!imageFallback,signal,sessionId,protocolHeaders,accept:'application/json',onPhase,beforeDispatch,stage,timing,onDispatch:()=>{dispatched=true;onDispatch();},
+        onRejection:(facts,headerModel)=>{usage=facts.usage;usageState=facts.state;actualModel=facts.actualModel??headerModel;}});
+      ({upstreamRequestId,upstreamHttpStatus}=upstreamHttpMetadata(result));
       actualModel=upstreamModel(result.headers.get('openai-model'));
       onPhase('streaming');
-      const response=await jsonResponse(result,output,()=>{bodyReadFailed=true;});
+      let response=await jsonResponse(result,output,()=>{bodyReadFailed=true;});
       if(!response||typeof response!=='object'||Array.isArray(response))throw new AppError(502,'上游工具响应无效','upstream_protocol');
-      terminal='json';({usage,state:usageState}=responseUsageState(response));
-      actualModel=upstreamModel(response.model)??actualModel;
+      terminal='json';
+      if(imageFallback){
+        const image=response.output?.find?.(item=>item.type==='image_generation_call'&&item.status==='completed'&&typeof item.result==='string'&&item.result);
+        actualModel=undefined;
+        const model=Array.isArray(response.tools)?response.tools.find(tool=>tool?.type==='image_generation')?.model:null;
+        if(response.status!=='completed'||!image||!['gpt-image-2','gpt-image-2-codex'].includes(model))throw new AppError(502,'第三方图片工具没有返回图片','upstream_protocol');
+        // Responses usage covers the host model; the provider does not expose image usage.
+        response={created:response.created_at,data:[{b64_json:image.result}]};
+      }else{
+        ({usage,state:usageState}=responseUsageState(response));
+        actualModel=upstreamModel(response.model)??actualModel;
+      }
       if(!Array.isArray(response.data)||!response.data.length||response.data.some(image=>typeof image?.b64_json!=='string'||!image.b64_json))throw new AppError(502,'上游图片响应缺少图片数据','upstream_protocol');
-      return {input:0,output:0,cached:0,...usage,usageKnown:!!usage,meteringDiagnostic:transportMeteringDiagnostic({usageKnown:!!usage,usageState,terminal,dispatched}),...(actualModel?{actualModel}:{}),...(upstreamRequestId?{upstreamRequestId}:{}),response};
+      return {input:0,output:0,cached:0,...usage,usageKnown:!!usage,meteringDiagnostic:transportMeteringDiagnostic({usageKnown:!!usage,usageState,terminal,dispatched}),...(actualModel?{actualModel}:{}),...(upstreamRequestId?{upstreamRequestId}:{}),upstreamHttpStatus,response};
     }catch(error){
       upstreamRequestId??=safeUpstreamRequestId(error.upstreamRequestId);
+      upstreamHttpStatus??=error.upstreamHttpStatus;
       const rejected=error.meteringUpstreamRejected===true,interruption=signal?.aborted?(signal.reason?.code==='service_shutdown'?'gateway_shutdown':'client_cancelled'):bodyReadFailed||error.code==='upstream_connection'?'upstream':'none';
       if(signal?.aborted)error=new AppError(499,'客户端已取消或服务停止','request_cancelled');
       if(!(error instanceof AppError))error=new AppError(502,'上游工具连接中断','upstream_connection');
-      throw Object.assign(error,usage||{},{actualModel,...(upstreamRequestId?{upstreamRequestId}:{}),usageKnown:!!usage||error.usageKnown===true||!dispatched,meteringDiagnostic:transportMeteringDiagnostic({usageKnown:!!usage||error.usageKnown===true||!dispatched,usageState,terminal,dispatched,rejected,interruption})});
+      throw Object.assign(error,usage||{},{actualModel,upstreamHttpStatus,...(upstreamRequestId?{upstreamRequestId}:{}),usageKnown:!!usage||error.usageKnown===true||!dispatched,meteringDiagnostic:transportMeteringDiagnostic({usageKnown:!!usage||error.usageKnown===true||!dispatched,usageState,terminal,dispatched,rejected,interruption})});
     }finally{observeTiming(timing,'transportEnd');stage.emit('transport-end');}
   }
-  async function models({binary,home,signal,force=false,clientVersion,routeEpoch}){
+  async function models({binary,home,signal,force=false,clientVersion,routeEpoch,savedModels}){
     const readSignal=signal??AbortSignal.timeout(15000);
     readSignal.throwIfAborted();
     const catalogVersion=apiKeyMode?null:clientVersion??await awaitSharedLookup(version(binary),readSignal);
@@ -280,9 +407,21 @@ export function createResponsesTransport({fetchImpl=fetch,credentials=accountCre
     try{
       const result=await request(binary,home,apiKeyMode?'/models':'/models?client_version='+encodeURIComponent(catalogVersion),{signal:readSignal,accept:'application/json'});
       let value;try{value=await readOutputJson(result,{maxBytes:maxCatalogResponseBytes,output,prefix:'catalog',allowBom:true});}catch(error){if(error instanceof AppError)throw error;throw new AppError(502,'模型目录响应无效','upstream_protocol');}
-      const models=apiKeyMode&&Array.isArray(value?.data)?value.data.map(m=>({slug:m?.id,display_name:m?.id})):value?.models;
+      let models=apiKeyMode&&Array.isArray(value?.data)?value.data.map(m=>({slug:m?.id,display_name:m?.id})):value?.models;
       if(!Array.isArray(models)||!models.length||models.some(m=>typeof m?.slug!=='string'))throw new AppError(502,'模型目录响应无效','upstream_protocol');
       readSignal.throwIfAborted();
+      if(apiKeyMode&&!officialResponses.has(result)&&imageOnlyCatalog(models)){
+        // A manual account probe must see the unmodified live listing. Never
+        // replace the previous cache entry with a probe from an unknown epoch.
+        if(!Number.isSafeInteger(routeEpoch))return models;
+        const prior=cached?.routeEpoch===routeEpoch?cached.models.map(m=>m.slug):savedModels;
+        const chat=savedChatModels(prior);
+        if(chat.length){
+          models=[...models,...chat.map(slug=>({slug,display_name:slug}))];
+          if(Buffer.byteLength(JSON.stringify(models))>maxCatalogResponseBytes)
+            throw new AppError(503,'恢复后的模型目录超过字节预算','client_catalog_capacity');
+        }
+      }
       if(activeCatalogReads.get(cacheKey)===read){
         catalogs.delete(cacheKey);
         while(catalogs.size>=maxCatalogEntries)catalogs.delete(catalogs.keys().next().value);
@@ -296,17 +435,20 @@ export function createResponsesTransport({fetchImpl=fetch,credentials=accountCre
   }
   async function run({binary,home,payload,sessionId,signal,protocolHeaders,collectOutput=true,output,onEvent=async()=>{},onPhase=()=>{},beforeDispatch,onDispatch=()=>{},timing}){
     const stage=stages.capture(),controller=new AbortController(),abort=()=>controller.abort();signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted)abort();
-    let completed=null,knownUsage=null,dispatched=false,actualModel,upstreamRequestId,timingTerminalObserved=false,timingTerminalToken,deliveryFailed=false,receivedTail='',recoveryDecoder,terminal='none',usageState='missing',readingBody=false,meteringUncertain=false;
-    const finishedItems=new Map();let retainedItems=0;
+    let completed=null,knownUsage=null,dispatched=false,actualModel,upstreamRequestId,upstreamHttpStatus,timingTerminalObserved=false,timingTerminalToken,deliveryFailed=false,receivedTail='',recoveryDecoder,terminal='none',usageState='missing',readingBody=false,meteringUncertain=false;
+    const finishedItems=new Map();let retainedItems=0,apiResponseId,observedId,pendingTerminal;
     try{
-      const response=await request(binary,home,'/responses',{payload,sessionId,protocolHeaders,signal:controller.signal,onPhase,beforeDispatch,stage,timing,onDispatch:()=>{dispatched=true;onDispatch();}});
-      upstreamRequestId=safeUpstreamRequestId(response.headers.get('x-request-id'));
+      const response=await request(binary,home,'/responses',{payload,sessionId,protocolHeaders,signal:controller.signal,onPhase,beforeDispatch,stage,timing,onDispatch:()=>{dispatched=true;onDispatch();},
+        onRejection:(facts,headerModel)=>{knownUsage=facts.usage;usageState=facts.state;actualModel=facts.actualModel??headerModel;}});
+      ({upstreamRequestId,upstreamHttpStatus}=upstreamHttpMetadata(response));
+      const official=officialResponses.has(response);
+      const creditError=(code=creditSignal)=>Object.assign(apiStreamCreditError(),official?officialErrorFields({code}):{});
       actualModel=upstreamModel(response.headers.get('openai-model'));
       // Some Codex subscription responses omit Content-Type; validate their SSE frames below.
       const contentType=response.headers.get('content-type');
       if(contentType&&!contentType.includes('text/event-stream')){await response.body?.cancel();throw new AppError(502,'上游未返回 Responses 事件流','upstream_protocol');}
       const decoder=recoveryDecoder=new TextDecoder();let buffer='';
-      let apiLifecycleOpen=apiKeyMode,apiLifecycleBytes=0,apiResponseId,creditSignal=false;
+      let apiLifecycleOpen=apiKeyMode,apiLifecycleBytes=0,creditSignal=null;
       const lifecycle=[];
       const deliver=async event=>{
         try{await onEvent(event,controller.signal);}catch(error){deliveryFailed=true;throw error;}
@@ -316,7 +458,7 @@ export function createResponsesTransport({fetchImpl=fetch,credentials=accountCre
         for(const event of lifecycle)await deliver(event);
         lifecycle.length=0;output?.resize('sse:api-lifecycle',0);
       };
-      const consume=async frame=>{
+      const consume=async(frame,complete=true)=>{
         output?.resize('sse:parse',frame.length*8);const data=frame.split('\n').filter(l=>l.startsWith('data:')).map(l=>l.slice(5).trimStart()).join('\n');if(!data||data==='[DONE]'){output?.resize('sse:parse',0);return;}
         const eventBytes=Buffer.byteLength(data);output?.resize('sse:event',eventBytes);
         let event;try{event=JSON.parse(data);}catch{throw new AppError(502,'上游事件格式无效','upstream_protocol');}
@@ -324,40 +466,74 @@ export function createResponsesTransport({fetchImpl=fetch,credentials=accountCre
         // Reject any data after the first parsed terminal before it can replace
         // the confirmed billable model, token counts or account health.
         if(completed)throw new AppError(502,'上游结束后仍返回事件','upstream_protocol');
-        if(event.response?.model!==undefined)actualModel=upstreamModel(event.response.model)??actualModel;
+        observedId=observedResponseId(observedId,event);
+        const eventTerminal=terminalTypes.get(event.type),creditCode=apiKeyMode&&apiStreamCredit(event,official);
+        if(conflictingReceipt(event,observedId,eventTerminal)||
+          creditCode&&apiResponseId&&event.response!=null&&event.response.id!==apiResponseId){
+          terminal=eventTerminal??'none';meteringUncertain=true;
+          throw creditCode?creditError(creditCode):new AppError(502,'上游响应标识或终态不一致','upstream_protocol');
+        }
+        const eventModel=upstreamModel(event.response?.model);
         observeTiming(timing,'decodedEvent');
         if(event.type==='response.completed'){
           try{if(typeof timing?.upstreamEvent==='function'){timingTerminalToken=timing.upstreamEvent(event);if(timingTerminalToken&&typeof timingTerminalToken.then==='function'){void Promise.resolve(timingTerminalToken).catch(()=>{});timingTerminalToken=null;}else timingTerminalObserved=true;}}catch{}
         }
         stage.content(event);
         if(apiLifecycleOpen&&['response.created','response.in_progress'].includes(event.type)&&
-          !creditSignal&&emptyApiResponse(event.response)&&event.response.status==='in_progress'&&
+          !creditSignal&&event.error==null&&event.usage==null&&event.output==null&&event.output_text==null&&
+          emptyApiResponse(event.response)&&event.response.error==null&&event.response.response==null&&
+          event.response.output_text==null&&event.response.status==='in_progress'&&
           (!apiResponseId||event.response.id===apiResponseId)&&!lifecycle.some(value=>value.type===event.type)&&
           apiLifecycleBytes+eventBytes<=maxApiLifecycleBytes){
+          actualModel=eventModel??actualModel;
           apiResponseId=event.response.id;apiLifecycleBytes+=eventBytes;lifecycle.push(event);
           output?.move('sse:event','sse:api-lifecycle');output?.resize('sse:parse',0);return;
         }
-        if(apiKeyMode&&apiStreamCredit(event)){
-          if(apiLifecycleOpen&&apiResponseId&&event.type==='error'&&!creditSignal){
-            creditSignal=true;output?.resize('sse:event',0);output?.resize('sse:parse',0);return;
+        if(creditCode){
+          const facts=rejectionFacts(event);
+          actualModel=facts.actualModel??actualModel;
+          if(apiLifecycleOpen&&apiResponseId&&event.type==='error'&&!creditSignal&&
+            event.response==null&&event.usage==null&&event.output==null&&facts.unexecuted){
+            creditSignal=creditCode;output?.resize('sse:event',0);output?.resize('sse:parse',0);return;
           }
-          terminal='failed';({usage:knownUsage,state:usageState}=responseUsageState(event.response));
-          // The official API can report an exhausted balance inside HTTP 200.
-          // Require its matching failed receipt and no work or output before permitting fallback.
-          if(apiLifecycleOpen&&creditSignal&&event.type==='response.failed'&&event.response?.status==='failed'&&
-            emptyApiResponse(event.response)&&event.response.id===apiResponseId){
-            throw Object.assign(createApiQuotaRejection(),{meteringUpstreamRejected:true});
+          terminal='failed';({usage:knownUsage,state:usageState}=facts);
+          // Spend caps can arrive as a direct failed receipt without a separate error frame.
+          // An error frame alone never establishes that the API rejected before execution.
+          const confirmed=creditCode===spendLimitCode
+            ? (!creditSignal||creditSignal===creditCode)&&lifecycle[0]?.type==='response.created'&&
+              event.response?.usage===null&&event.usage==null&&event.output==null
+            : creditSignal===creditCode;
+          if(apiLifecycleOpen&&confirmed&&facts.unexecuted&&event.type==='response.failed'&&event.response?.status==='failed'&&
+            emptyApiResponse(event.response)&&event.response.id===apiResponseId&&
+            receivedTerminalFacts(receivedTail+decoder.decode(),{current:{frame,event},responseId:apiResponseId,
+              output,maxBytes:maxApiLifecycleBytes,maxFrames:bufferedUsageMaxFrames})){
+            throw Object.assign(createApiQuotaRejection(),{meteringUpstreamRejected:true},official?officialErrorFields({code:creditCode}):{});
           }
-          throw apiStreamCreditError();
+          throw creditError(creditCode);
         }
-        if(creditSignal)throw apiStreamCreditError();
-        if(apiLifecycleOpen)await flushLifecycle();
+        if(creditSignal)throw creditError();
+        if(apiLifecycleOpen){
+          // onEvent may fail while flushing a held creation frame. Include
+          // the already parsed receipt in the same bounded check as the tail.
+          if(lifecycle.length&&complete&&eventTerminal)
+            pendingTerminal={frame,event};
+          await flushLifecycle();
+          pendingTerminal=undefined;
+        }
+        actualModel=eventModel??actualModel;
         if(event.type==='response.completed'){
-          terminal='completed';({usage:knownUsage,state:usageState}=responseUsageState(event.response));
+          terminal='completed';({usage:knownUsage,state:usageState}=receiptUsage(event));
           completed=event;output?.move('sse:event','sse:terminal');output?.resize('sse:parse',0);return;
         }
-        if(['response.failed','response.incomplete','error'].includes(event.type)){
-          terminal=event.type==='response.incomplete'?'incomplete':'failed';({usage:knownUsage,state:usageState}=responseUsageState(event.response));throw structuredFailure(event.response?.error||event.error||event)||new AppError(502,'上游响应失败或未完整结束','upstream_incomplete');
+        if(eventTerminal){
+          terminal=eventTerminal;({usage:knownUsage,state:usageState}=receiptUsage(event));
+          const detail=event.response?.error??event.error??event;
+          const outputLimit=terminal==='incomplete'&&event.response?.incomplete_details?.reason==='max_output_tokens';
+          const failure=structuredFailure(detail)||(outputLimit
+            ?new AppError(422,'模型已达到本次请求的输出 Token 上限，请提高 max_output_tokens 或拆分任务','max_output_tokens')
+            :new AppError(502,'上游响应失败或未完整结束','upstream_incomplete'));
+          throw Object.assign(failure,
+            official?officialErrorFields(detail):{});
         }
         if(collectOutput&&event.type==='response.output_item.done'&&Number.isSafeInteger(event.output_index)&&event.output_index>=0&&event.item){const previous=finishedItems.get(event.output_index)?.bytes||0;const next=retainedItems-previous+eventBytes;output?.resize('sse:items',next);retainedItems=next;finishedItems.set(event.output_index,{item:event.item,bytes:eventBytes});}
         await deliver(event);output?.resize('sse:event',0);output?.resize('sse:parse',0);
@@ -370,28 +546,29 @@ export function createResponsesTransport({fetchImpl=fetch,credentials=accountCre
         output?.resize('sse:chunk',chunk.byteLength);output?.resize('sse:scratch',chunk.byteLength*2+(buffer.length+chunk.byteLength)*4);buffer=(buffer+decoder.decode(chunk,{stream:true})).replaceAll('\r\n','\n');output?.resize('sse:buffer',buffer.length*2);output?.resize('sse:scratch',0);
         let at;while((at=buffer.indexOf('\n\n'))!==-1){receivedTail=buffer.slice(at+2);await consume(buffer.slice(0,at));output?.resize('sse:scratch',(buffer.length-at-2)*2);buffer=receivedTail;receivedTail='';output?.resize('sse:buffer',buffer.length*2);output?.resize('sse:scratch',0);}output?.resize('sse:chunk',0);readingBody=true;
       }readingBody=false;
-      output?.resize('sse:scratch',buffer.length*2+8);buffer+=decoder.decode();output?.resize('sse:buffer',buffer.length*2);output?.resize('sse:scratch',0);if(buffer.trim())await consume(buffer);buffer='';output?.resize('sse:buffer',0);
-      if(!completed){if(creditSignal)throw apiStreamCreditError();throw new AppError(502,'上游连接提前结束，本次用量可能未计入累计','upstream_incomplete');}
+      output?.resize('sse:scratch',buffer.length*2+8);buffer+=decoder.decode();output?.resize('sse:buffer',buffer.length*2);output?.resize('sse:scratch',0);if(buffer.trim())await consume(buffer,false);buffer='';output?.resize('sse:buffer',0);
+      if(!completed){if(creditSignal)throw creditError();throw new AppError(502,'上游连接提前结束，本次用量可能未计入累计','upstream_incomplete');}
       // Keep streamed events intact; non-streaming clients also need items from done events.
       const responseBody=(!completed.response?.output?.length&&finishedItems.size)
         ?{...completed.response,output:[...finishedItems].sort(([a],[b])=>a-b).map(([,entry])=>entry.item)}:completed.response;
       if(completed.response?.output?.length){finishedItems.clear();output?.resize('sse:items',0);}
-      return {input:0,output:0,cached:0,...knownUsage,usageKnown:!!knownUsage,meteringDiagnostic:transportMeteringDiagnostic({usageKnown:!!knownUsage,usageState,terminal,dispatched}),...(actualModel?{actualModel}:{}),...(upstreamRequestId?{upstreamRequestId}:{}),terminal:completed,response:responseBody,...(timingTerminalObserved?{timingTerminalObserved:true,timingTerminalToken}: {})};
+      return {input:0,output:0,cached:0,...knownUsage,usageKnown:!!knownUsage,meteringDiagnostic:transportMeteringDiagnostic({usageKnown:!!knownUsage,usageState,terminal,dispatched}),...(actualModel?{actualModel}:{}),...(upstreamRequestId?{upstreamRequestId}:{}),upstreamHttpStatus,terminal:completed,response:responseBody,...(timingTerminalObserved?{timingTerminalObserved:true,timingTerminalToken}: {})};
     }catch(error){
       if(deliveryFailed&&!knownUsage&&bufferedUsageMaxBytes){
-        const recovered=receivedTerminalFacts(receivedTail+recoveryDecoder.decode(),{output,maxBytes:Math.min(bufferedUsageMaxBytes,maxJsonResponseBytes),maxFrames:bufferedUsageMaxFrames});
+        const recovered=receivedTerminalFacts(receivedTail+recoveryDecoder.decode(),{current:pendingTerminal,responseId:observedId,output,maxBytes:Math.min(bufferedUsageMaxBytes,maxJsonResponseBytes),maxFrames:bufferedUsageMaxFrames});
         if(recovered){
           terminal=recovered.terminal;usageState=recovered.usageState;
-          meteringUncertain=usageState==='valid'&&!recovered.usage;
+          meteringUncertain=recovered.conflict||usageState==='valid'&&!recovered.usage;
           if(recovered.usage)knownUsage=recovered.usage;
           actualModel=recovered.actualModel??actualModel;
         }
       }
       upstreamRequestId??=safeUpstreamRequestId(error.upstreamRequestId);
+      upstreamHttpStatus??=error.upstreamHttpStatus;
       const rejected=error.meteringUpstreamRejected===true,interruption=signal?.aborted?(signal.reason?.code==='service_shutdown'?'gateway_shutdown':'client_cancelled'):error.code==='request_cancelled'?'client_cancelled':readingBody||['upstream_connection','upstream_incomplete'].includes(error.code)&&terminal==='none'?'upstream':'none';
       if(controller.signal.aborted)error=signal?.aborted?new AppError(499,'客户端已取消或服务停止','request_cancelled'):controller.signal.reason;
       if(!(error instanceof AppError))error=new AppError(502,'上游连接中断','upstream_connection');
-      throw Object.assign(error,knownUsage||{},{actualModel,...(upstreamRequestId?{upstreamRequestId}:{}),usageKnown:!!knownUsage||error.usageKnown===true||!dispatched,meteringDiagnostic:{...transportMeteringDiagnostic({usageKnown:!!knownUsage||error.usageKnown===true||!dispatched,usageState,terminal,dispatched,rejected,interruption}),...(meteringUncertain?{reason:'settlement_uncertain'}:{})}});
+      throw Object.assign(error,knownUsage||{},{actualModel,upstreamHttpStatus,...(upstreamRequestId?{upstreamRequestId}:{}),usageKnown:!!knownUsage||error.usageKnown===true||!dispatched,meteringDiagnostic:{...transportMeteringDiagnostic({usageKnown:!!knownUsage||error.usageKnown===true||!dispatched,usageState,terminal,dispatched,rejected,interruption}),...(meteringUncertain?{reason:'settlement_uncertain'}:{})}});
     }finally{
       try{output?.resize('sse:api-lifecycle',0);}catch{}
       observeTiming(timing,'transportEnd');stage.emit('transport-end');signal?.removeEventListener('abort',abort);

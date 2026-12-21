@@ -1,3 +1,4 @@
+import {enableFixtureApiPool} from './enabled-api-pool-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -37,7 +38,8 @@ async function fixture(t,{second=false,initial=0,api=false,recording=false,admin
  let lab,store,root,upstream,server,handler,buffer,metering,memberAdmin;const key=randomBytes(32),accountId=randomUUID(),otherId=second?randomUUID():null,apiId=api?randomUUID():null,calls=[],gates=[],state={credentialGate:null,sourceGate:null,disconnect:false};
  t.after(async()=>{try{for(const gate of gates)gate.resolve();handler?.abort();await until(()=>!handler||handler.status().active===0).catch(()=>{});server?.closeAllConnections();upstream?.closeAllConnections();if(server)await new Promise(resolve=>server.close(resolve));if(upstream)await new Promise(resolve=>upstream.close(resolve));await handler?.closeQueries();await metering?.close();await buffer?.close();await memberAdmin?.close();}finally{try{await store?.close();}finally{try{await lab?.close();}finally{if(root)await rm(root,{recursive:true,force:true});}}}});
  lab=await createDatabaseLab();store=new PostgresStore({connection:lab.connection,allowPlaintextLocalNetwork:!!databaseUrl});root=await mkdtemp(join(tmpdir(),'harbor-extra-http-'));
- await store.migrate();await store.initializePricing();memberAdmin=createPostgresMemberAdmin(store,{encryptionKey:key});const member=(await memberAdmin.handle('/api/admin/members','POST',{name:'合成HTTP额度员工',quota:null,expires:null,allowed_models:[model]})).value;await store.run("INSERT INTO harbor.accounts(id,name,home,state,quota_json) VALUES($1,'合成耗尽账号',$1,'ready',$2)",accountId,quota(initial));if(otherId)await store.run("INSERT INTO harbor.accounts(id,name,home,state,quota_json) VALUES($1,'合成包内账号',$1,'ready',$2)",otherId,quota(50));if(apiId)await store.run("INSERT INTO harbor.accounts(id,name,home,state,auth_mode,api_weight) VALUES($1,'合成API账号',$1,'ready','openai_api',20)",apiId);
+ await store.migrate();await store.initializePricing();if(api)await enableFixtureApiPool(store);
+ memberAdmin=createPostgresMemberAdmin(store,{encryptionKey:key});const member=(await memberAdmin.handle('/api/admin/members','POST',{name:'合成HTTP额度员工',quota:null,expires:null,allowed_models:[model]})).value;await store.run("INSERT INTO harbor.accounts(id,name,home,state,quota_json) VALUES($1,'合成耗尽账号',$1,'ready',$2)",accountId,quota(initial));if(otherId)await store.run("INSERT INTO harbor.accounts(id,name,home,state,quota_json) VALUES($1,'合成包内账号',$1,'ready',$2)",otherId,quota(50));if(apiId)await store.run("INSERT INTO harbor.accounts(id,name,home,state,auth_mode,api_weight) VALUES($1,'合成API账号',$1,'ready','openai_api',20)",apiId);
  const service=createPostgresAccountExtraUsage(store,{readEntitlement:async owner=>({capability:{supported:true,platform:owner.kind,auth_mode:owner.auth_mode},entitlement:{state:'verified',source:'official',remaining_atoms:'1000',unit:'credits',models:[model],protocols:['responses','images'],verified_at:Date.now(),valid_until:Date.now()+60000,expires_at:null}})}),extraRuntime=createPostgresExtraRuntime(store,{service,clock}),router=createPostgresRouter(store,{extraRuntime,clock}),limits=createPostgresMemberLimits(store);
  upstream=http.createServer((req,res)=>{void(async()=>{const chunks=[];for await(const chunk of req)chunks.push(chunk);state.lastPayload=JSON.parse(Buffer.concat(chunks));calls.push({account_id:req.headers['chatgpt-account-id']||(req.headers.authorization==='Bearer synthetic-api'?apiId:'unknown'),path:req.url});if(state.reply)return state.reply(state.lastPayload,calls.at(-1).account_id,res);if(state.sourceGate)await state.sourceGate.promise;if(state.disconnect){res.writeHead(200,{'Content-Type':'text/event-stream'});res.write('data: '+JSON.stringify({type:'response.output_text.delta',item_id:'message',output_index:0,delta:'合成片段'})+'\n\n');setImmediate(()=>res.destroy());return;}if(req.url.includes('images')){res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({model,data:[{b64_json:'c3ludGhldGlj'}],usage:{input_tokens:1000,output_tokens:200,input_tokens_details:{cached_tokens:100}}}));return;}const response={id:'synthetic-response',status:'completed',model,output:[{id:'message',type:'message',content:state.emptyFinal?[]:[{type:'output_text',text:state.finalText??'合成完成'}]}],usage:{input_tokens:1000,output_tokens:200,input_tokens_details:{cached_tokens:100}}};response.output.push(...(state.extraOutput??[]));res.writeHead(200,{'Content-Type':'text/event-stream'});res.end((state.terminalOnly?'':(state.deltaParts??['合成完成']).map(delta=>'data: '+JSON.stringify({type:'response.output_text.delta',item_id:'message',output_index:0,delta})+'\n\n').join(''))+'data: '+JSON.stringify({type:'response.completed',response})+'\n\n');})().catch(()=>res.destroy());});await new Promise(resolve=>upstream.listen(0,'127.0.0.1',resolve));const upstreamOrigin='http://127.0.0.1:'+upstream.address().port;
  const transport=apiMode=>createResponsesTransport({apiKeyMode:apiMode,credentials:async(_binary,home)=>{if(state.credentialGate)await state.credentialGate.promise;return {token:apiMode?'synthetic-api':'synthetic-subscription',accountId:home};},version:async()=>'0.160.1',fetchImpl:(url,options)=>fetch(upstreamOrigin+new URL(url).pathname,options)}),subscription=transport(false),apiTransport=transport(true);
@@ -91,7 +93,7 @@ test('全部耗尽时只在已开启额外额度的账号中均分，包内恢�
  const restored=await weights();assert.deepEqual([restored.get(f.accountId),restored.get(f.otherId)],[0,100]);
  assert.equal((await f.send()).status,200);assert.equal(f.calls.at(-1).account_id,f.otherId);
 });
-test('恢复订阅接收当前请求，无须历史可重放，固定绑定仍受约束',integration,async t=>{
+test('恢复订阅重放已核验历史，固定绑定仍受约束',integration,async t=>{
  const f=await fixture(t,{second:true});await f.store.run('UPDATE harbor.accounts SET enabled=0 WHERE id=$1',f.otherId);
  await f.store.run("INSERT INTO harbor.gateway_settings(name,value) VALUES($1,'true')",'account_auto_extra:'+f.accountId);
  const first=await f.send(),opaque=await f.send();assert.equal(first.status,200);assert.equal(opaque.status,200);
@@ -102,9 +104,12 @@ test('恢复订阅接收当前请求，无须历史可重放，固定绑定仍�
  const opaqueInput=[{type:'reasoning',encrypted_content:'synthetic-opaque-current-turn'}];
  const continued=await f.send({thread:opaque.thread,input:opaqueInput});assert.equal(continued.status,200,JSON.stringify(continued.data));
  assert.deepEqual(f.state.lastPayload.input,opaqueInput);
- assert.equal((await f.send({thread:first.thread})).status,200);assert.deepEqual(f.calls.map(c=>c.account_id),[f.accountId,f.accountId,f.otherId,f.otherId]);
+ assert.equal((await f.send({thread:first.thread,input:'接着回答'})).status,200);assert.deepEqual(f.calls.map(c=>c.account_id),[f.accountId,f.accountId,f.otherId,f.otherId]);
+ assert.deepEqual(f.state.lastPayload.input.map(item=>item.role),['user','assistant','user']);
+ assert.equal(f.state.lastPayload.input[0].content,'合成预算测试');
+ assert.equal(f.state.lastPayload.input.at(-1).content,'接着回答');
  const next=await f.store.get('SELECT account_id,handoff_requires_replay FROM harbor.sessions WHERE id=$1',rows[0].session_id);
- assert.equal(next.account_id,f.otherId);assert.equal(next.handoff_requires_replay,1);
+ assert.equal(next.account_id,f.otherId);assert.equal(next.handoff_requires_replay,0);
 });
 test('Responses 迁移后隔离旧账号推理并保留同一会话代际的已验证推理',integration,async t=>{
  const f=await fixture(t,{second:true});

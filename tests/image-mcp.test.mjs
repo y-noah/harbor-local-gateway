@@ -58,3 +58,10 @@ test('MCP refuses to send a local device token to a remote host, hostname, crede
  const root=await mkdtemp(join(tmpdir(),'harbor-image-device-invalid-'));t.after(()=>rm(root,{recursive:true,force:true}));let calls=0;const token='synthetic_device_local_token_12345678901234567890';
  for(const baseUrl of ['https://example.invalid/v1','http://example.invalid/v1','http://localhost:43128/v1','http://user:password@127.0.0.1:43128/v1','https://127.0.0.1/v1'])await assert.rejects(createImageTool({root,baseUrl,key:'synthetic-key',localToken:token,fetchImpl:async()=>{calls++;}}));for(const localToken of ['',123,'short',token+'\r\nInjected: yes'])await assert.rejects(createImageTool({root,baseUrl:'http://127.0.0.1:43128/v1',key:'synthetic-key',localToken}));assert.equal(calls,0);assert.deepEqual(await readdir(root),[]);
 });
+
+test('图片权限拒绝与连接中断分别提示',async t=>{
+ const denied=await setup(t,async()=>Response.json({error:{code:'department_model_not_allowed',message:'private'}},{status:403}));
+ await assert.rejects(denied.generate({prompt:'fixture',output_path:'denied.png'}),/HTTP 403.*团队未开放图片模型/);
+ const disconnected=await setup(t,async()=>{throw Error('private');});
+ await assert.rejects(disconnected.generate({prompt:'fixture',output_path:'offline.png'}),/图片连接中断/);
+});

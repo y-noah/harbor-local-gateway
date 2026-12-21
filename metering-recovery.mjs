@@ -1,6 +1,7 @@
 import {canonicalStreamTiming} from './request-stream-timing-facts.mjs';
 import {normalizeSettlementUsage} from './request-metering-diagnostic.mjs';
 import {safeUpstreamRequestId} from './request-parameters.mjs';
+import {upstreamHttpObservations} from './upstream-http.mjs';
 import {createCipheriv,createDecipheriv,randomBytes,hkdfSync} from 'node:crypto';
 import {realpath} from 'node:fs/promises';
 import {canonicalChatFacts} from './chat-facts.mjs';
@@ -17,14 +18,14 @@ function facts(command){
   const handoffContext=result.handoffContext;
   if(handoffContext!==undefined&&!['unknown','opaque','replayable'].includes(handoffContext))throw new AppError(503,'续接恢复事实无效','metering_recovery_invalid');
   if(result.handoffTranscriptAccepted!==undefined&&typeof result.handoffTranscriptAccepted!=='boolean')throw new AppError(503,'续接恢复事实无效','metering_recovery_invalid');
-  const upstreamRequestId=safeUpstreamRequestId(result.upstreamRequestId);
+  const upstreamRequestId=safeUpstreamRequestId(result.upstreamRequestId),upstreamHttp=upstreamHttpObservations(result.upstreamHttp);
   const streamTiming=canonicalStreamTiming(result.streamTiming);
   if(result.quotaSubjectDenial!==undefined&&typeof result.quotaSubjectDenial!=='boolean')throw new AppError(503,'供应方拒绝恢复事实无效','metering_recovery_invalid');
   const chat=canonicalChatFacts(result.chat);if(command.type==='settle-chat'&&chat===undefined)throw new AppError(503,'文本会话恢复游标缺失','metering_recovery_invalid');
   const consumptionAttempts=result.consumptionAttempts===undefined?undefined:normalizeConsumptionAttempts(result.consumptionAttempts);
   const consumptionSelection=canonicalConsumptionSelection(result.consumptionSelection,consumptionAttempts);if(consumptionSelection)assertConsumptionSelectionUsage(result);
   const {input,output,cached,usageKnown,meteringDiagnostic}=normalizeSettlementUsage(result);
-  return {type:'settle',requestId:command.requestId,at:command.at,result:{status,input,output,cached,usageKnown,...(handoffContext===undefined?{}:{handoffContext}),...(result.handoffTranscriptAccepted===true?{handoffTranscriptAccepted:true}:{}),...(meteringDiagnostic?{meteringDiagnostic}:{}),...(result.quotaSubjectDenial===true?{quotaSubjectDenial:true}:{}),...(streamTiming?{streamTiming}:{}),...(actualModel===undefined?{}:{actualModel}),...(upstreamRequestId?{upstreamRequestId}:{}),...(chat===undefined?{}:{chat}),...(consumptionAttempts===undefined?{}:{consumptionAttempts}),...(consumptionSelection===undefined?{}:{consumptionSelection})}};
+  return {type:'settle',requestId:command.requestId,at:command.at,result:{status,input,output,cached,usageKnown,...(handoffContext===undefined?{}:{handoffContext}),...(result.handoffTranscriptAccepted===true?{handoffTranscriptAccepted:true}:{}),...(meteringDiagnostic?{meteringDiagnostic}:{}),...(result.quotaSubjectDenial===true?{quotaSubjectDenial:true}:{}),...(streamTiming?{streamTiming}:{}),...(actualModel===undefined?{}:{actualModel}),...(upstreamRequestId?{upstreamRequestId}:{}),...(upstreamHttp.length?{upstreamHttp}:{}),...(chat===undefined?{}:{chat}),...(consumptionAttempts===undefined?{}:{consumptionAttempts}),...(consumptionSelection===undefined?{}:{consumptionSelection})}};
 }
 
 // Same bounded, fsynced spool mechanism, but a separate directory, encryption

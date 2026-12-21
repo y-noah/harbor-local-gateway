@@ -1,3 +1,4 @@
+import {enableFixtureApiPool} from './enabled-api-pool-fixture.mjs';
 import test from 'node:test';
 import {createPostgresCompanyPoolPolicy} from '../postgres-company-pool-policy.mjs';
 import {createUsageRollupRuntime} from './usage-rollup-fixture.mjs';
@@ -60,5 +61,6 @@ for(const departmental of [false,true])test('轻量配置备份恢复专用API�
  const ordinary=decorateApiAccountScope(restored,{configuration,policy:'inherit',allocation:true}),dedicated=decorateApiAccountScope(restored,{configuration,policy:'api_only',allocation:true});assert.equal(ordinary.find(row=>row.id===explicit).api_weight,0);assert.equal(apiAccountScopeAllowed(ordinary.find(row=>row.id===explicit),'inherit'),false);assert.equal(dedicated.find(row=>row.id===explicit).api_weight,100);assert.equal(apiAccountScopeAllowed(dedicated.find(row=>row.id===explicit),'api_only'),true);assert.equal((await target.get('SELECT count(*)::int n FROM harbor.requests')).n,0);
  // Restore deliberately marks upstream state unknown. Simulate an independent successful
  // credential check only after asserting the restored configuration itself.
+ await enableFixtureApiPool(target,...(departmental?['department-default']:[]));
  await target.run("UPDATE harbor.accounts SET state='ready'");const scope=departmental?createDepartmentScopeIssuer().superAdmin({departmentId:'department-default',credentialId:'synthetic-backup-admin',credentialVersion:0}):undefined,router=createPostgresRouter(target);const inherited=await router.catalogCandidates({policy:'inherit',scope}),explicitPool=await router.catalogCandidates({policy:'api_only',scope});assert.deepEqual(inherited.candidates.map(row=>row.account.id),[shared]);assert.deepEqual(new Set(explicitPool.candidates.map(row=>row.account.id)),new Set([shared,explicit]));
 });

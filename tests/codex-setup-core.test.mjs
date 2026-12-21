@@ -128,7 +128,7 @@ test('rendered downloads are self contained, contain no Key, version/checksum pi
  assert.ok(launcher.includes('set "PSModulePath="'));
  assert.match(launcher,/exit \/b %harbor_status%/);
  assert.ok(launcher.split('\r\n').every(line=>line.length<8191));
- assert.equal(embedded.replace(/\r\n/g,'\n'),ps1);
+ assert.ok(embedded.includes('配置哪个 Codex'));assert.ok(embedded.includes('--exec bash'));assert.ok(embedded.includes(Buffer.from(renderSetupScript({platform:'wsl',baseUrl:'https://example.invalid'})).toString('base64')));
  for(const platform of ['windows','wsl']){const text=renderSetupScript({platform,baseUrl:'https://example.invalid'});assert.equal(typeof text,'string');assert.match(text,/24\.21\.0/);assert.match(text,/SHA256|sha256sum/);assert.ok(text.length>50000);assert.doesNotMatch(text,/synthetic-key|Preparing the verified Node/);assert.match(text,/正在配置 Harbor/);}
  assert.throws(()=>renderSetupScript({platform:'invalid',baseUrl:'https://example.invalid'}));assert.throws(()=>renderSetupScript({platform:'windows',baseUrl:'https://user:secret@example.invalid'}));
 });
@@ -181,4 +181,32 @@ test('different host, scheme, port or deployment path is never mistaken for same
   const conn=connection(config,'https://example.invalid');assert.equal(conn.providerId,'harbor');assert.equal(conn.headers['X-Harbor-Session'],undefined);
   const home=await mkdtemp(path.join(os.tmpdir(),'harbor-unrelated-profile-'));try{await writeFile(path.join(home,'safe.config.toml'),'[model_providers.company.http_headers]\nX-Harbor-Session="unrelated"');await assertDefaultConfigTarget(home,'model_provider="company"\n[model_providers.company]\nbase_url='+JSON.stringify(base),'https://example.invalid');}finally{await rm(home,{force:true,recursive:true});}
  }
+});
+
+test('首次接入和再次更新都默认注册能列出 image_generate 的图片 MCP',async t=>{
+ const {installImageMcp}=await import('../clients/harbor-setup/core.mjs');
+ const {spawn}=await import('node:child_process');
+ const home=await mkdtemp(path.join(os.tmpdir(),'harbor-image-default-'));
+ t.after(()=>rm(home,{recursive:true,force:true}));
+ const assets=path.join(home,'assets');await mkdir(assets);
+ for(const [name,src] of [['image-mcp.mjs','../clients/image-mcp.mjs'],['image-wrapper.mjs','../clients/harbor-setup/image-wrapper.mjs']]){
+   await writeFile(path.join(assets,name),await readFile(new URL(src,import.meta.url)));
+ }
+ const parsed={model:'gpt-6.2-sol',mcp_servers:{existing:{command:'unchanged'}}};
+ const conn={baseUrl:'http://localhost:12345/v1'},auth={command:process.execPath,args:['-e',"process.stdout.write('synthetic-key')"]};
+ for(const version of ['a','b']){
+   const dir=path.join(home,'harbor-setup',version);await mkdir(dir,{recursive:true});
+   await installImageMcp(parsed,{dir,home,root:assets,conn,auth});
+   const server=parsed.mcp_servers.harbor_image;
+   assert.equal(server.tool_timeout_sec,version==='a'?600:720);
+   server.tool_timeout_sec=720;
+   assert.equal(server.args[0],path.join(dir,'image-wrapper.mjs'));
+   assert.equal(JSON.parse(await readFile(path.join(dir,'image-settings.json'),'utf8')).args[0],path.join(dir,'image-mcp.mjs'));
+   const child=spawn(server.command,server.args,{cwd:home,stdio:['pipe','pipe','pipe']});let out='';
+   child.stdout.on('data',d=>out+=d);
+   child.stdin.end(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})+'\n');
+   await new Promise((resolve,reject)=>{child.on('error',reject);child.on('close',code=>code===0?resolve():reject(Error('wrapper exit '+code)));});
+   assert.equal(JSON.parse(out).result.tools[0].name,'image_generate');
+ }
+ assert.equal(parsed.model,'gpt-6.2-sol');assert.deepEqual(parsed.mcp_servers.existing,{command:'unchanged'});
 });

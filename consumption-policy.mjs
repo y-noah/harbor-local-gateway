@@ -1,7 +1,10 @@
 import {AppError} from './store.mjs';
 import {replayableResponsesInput} from './responses-replay-context.mjs';
 
-export const consumptionPolicies=Object.freeze(['inherit','api_only','subscription_only','api_first']);
+export const consumptionPolicies=Object.freeze(['inherit','api_only','subscription_only','api_first','department_api_first']);
+export const storedConsumptionPolicy=policy=>policy==='department_api_first'?'api_first':policy;
+export const isApiFirstPolicy=policy=>policy==='api_first'||policy==='department_api_first';
+export const usesAutomaticApi=policy=>policy==='api_only'||isApiFirstPolicy(policy);
 export const maxConsumptionAttempts=16;
 const apiQuotaRejections=new WeakSet();
 const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
@@ -43,7 +46,7 @@ export function consumptionSource(account){
 export function assertConsumptionSource(policy,account){
   policy=normalizeConsumptionPolicy(policy,{defaultValue:null});
   const source=consumptionSource(account);
-  if(policy==='inherit'||policy==='api_first'&&source!==null||policy==='api_only'&&source==='api'||policy==='subscription_only'&&source==='subscription')return source;
+  if(policy==='inherit'||isApiFirstPolicy(policy)&&source!==null||policy==='api_only'&&source==='api'||policy==='subscription_only'&&source==='subscription')return source;
   throw new AppError(409,'会话绑定来源不符合当前Key配置','consumption_source_conflict');
 }
 // Input must already be admitted by the existing model/health/weight rules.
@@ -76,7 +79,7 @@ export function isTrustedApiQuotaRejection(error){
 export function subscriptionFallbackDecision({policy,account,error,payload,attempts,outputStarted,contextReplayable,apiRotation=false}={}){
   policy=normalizeConsumptionPolicy(policy,{defaultValue:null});
   const denied=reason=>({allowed:false,reason});
-  if(policy!=='api_first'&&!(apiRotation&&policy==='api_only'))return denied('policy_disallows_fallback');
+  if(!isApiFirstPolicy(policy)&&!(apiRotation&&policy==='api_only'))return denied('policy_disallows_fallback');
   if(consumptionSource(account)!=='api')return denied('not_api_source');
   if(apiRotation?(!Number.isSafeInteger(attempts)||attempts<0||attempts>=maxConsumptionAttempts-1):attempts!==0)return denied('fallback_already_used_or_unknown');
   if(outputStarted!==false)return denied('output_started_or_unknown');

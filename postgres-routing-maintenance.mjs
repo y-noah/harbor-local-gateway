@@ -2,7 +2,7 @@ import {createRoutingDepartments} from './postgres-routing-departments.mjs';
 import {departmentPlanningJobId} from './postgres-planning-jobs.mjs';
 import {AppError} from './store.mjs';
 import {scheduledRouting} from './postgres-nightly-schedule.mjs';
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 import {createPostgresAudit} from './postgres-audit.mjs';
 
 // A separate process restores expired temporary settings. It never calls an

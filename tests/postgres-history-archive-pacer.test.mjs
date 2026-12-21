@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setImmediate as drain} from 'node:timers/promises';
-import {createHistoryArchivePacer} from '../postgres-history-archive-pacer.mjs';
+import {archivePoolAvailable,createHistoryArchivePacer} from '../postgres-history-archive-pacer.mjs';
+import {createArchiveWorkerStatus,readArchiveExecution} from '../postgres-history-archive-status.mjs';
 
 test('历史迁移按进展提速，退让或异常后恢复慢速，并在关闭时等当前记录收尾',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
@@ -102,4 +103,54 @@ test('迁移仅在北京时间 21:00 至次日 07:00 缩短进展轮询，前台
   assert.equal(calls,33);
   await bump(1);
   assert.equal(calls,34);
+});
+
+test('归档可使用未打开的连接，保留心跳容量并始终让路给排队任务',()=>{
+  const pool={options:{max:16},totalCount:1,idleCount:0,waitingCount:0};
+  assert.equal(archivePoolAvailable(pool,8),true);
+  pool.totalCount=8;
+  assert.equal(archivePoolAvailable(pool,8),false);
+  pool.totalCount=16;
+  assert.equal(archivePoolAvailable(pool,8),false);
+  pool.idleCount=1;
+  assert.equal(archivePoolAvailable(pool,8),true);
+  pool.waitingCount=1;
+  assert.equal(archivePoolAvailable(pool,8),false);
+  pool.totalCount=1;
+  pool.idleCount=0;
+  assert.equal(archivePoolAvailable(pool,8),false);
+});
+
+test('归档心跳让路、不并发写入且失败后恢复，按任务类型区分调度状态',async t=>{
+  t.mock.timers.enable({apis:['setInterval']});
+  let writes=0,release,row;
+  const store={historyArchiveControl:true,historyArchiveConfigured:true,historyArchiveActivatedAt:1,
+    pool:{waitingCount:1,idleCount:1},transaction:run=>run(),query:async()=>{},
+    async get(sql,key,raw){
+      if(!raw)return row;
+      if(++writes===1){
+        await new Promise(resolve=>{release=resolve;});
+        throw new Error('synthetic timeout');
+      }
+      row={value:JSON.stringify({...JSON.parse(raw),reported_at:10}),at:11};
+      return row;
+    },
+    async run(){row=null;}
+  };
+  const pacer={status:()=>({started:true,running:false,error:null})};
+  const reporter=createArchiveWorkerStatus(store,{pacer,recordingEnabled:true,concurrency:1});
+  const tick=async ms=>{t.mock.timers.tick(ms);await drain();};
+  reporter.start();reporter.start();
+  await tick(30000);assert.equal(writes,0);
+  store.pool.waitingCount=0;
+  await tick(30000);assert.equal(writes,1);
+  await tick(90000);assert.equal(writes,1);
+  release();await drain();
+  assert.equal((await readArchiveExecution(store,'body')).worker.started,null);
+  await tick(30000);assert.equal(writes,2);
+  assert.deepEqual((await readArchiveExecution(store,'body')).worker,{started:true,reason:null,reported_at:10});
+  assert.deepEqual((await readArchiveExecution(store,'usage')).worker,{started:false,reason:'usage_storage_missing',reported_at:10});
+  await reporter.close();
+  await tick(60000);assert.equal(writes,2);
+  assert.equal((await readArchiveExecution(store,'body')).worker.started,null);
 });

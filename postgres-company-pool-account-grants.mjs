@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import {AppError} from './store.mjs';
 import {companyPoolDepartmentId,requireDepartmentScope} from './department-access.mjs';
 import {createPostgresAudit} from './postgres-audit.mjs';
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 import {postgresGatewayLock} from './postgres-company-credentials.mjs';
 import {verifyCompanyPoolSchema} from './postgres-company-pool-schema.mjs';
 

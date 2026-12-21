@@ -8,7 +8,7 @@ import {authenticatePeriodicApplicationBackup,periodicApplicationBackupSource} f
 import {periodicApplicationCaptureSource} from './postgres-periodic-application-materials.mjs';
 import {postgresBackupRecoveryPointSource} from './postgres-backup-recovery-point.mjs';
 import {periodicApplicationKey,periodicApplicationKeyBinding} from './postgres-periodic-application-key.mjs';
-import {backupMachineIdentity,validHandoffPath,copyBackupCipher,handoffControlEntries} from './postgres-backup-handoff.mjs';
+import {backupMachineIdentity,validHandoffPath,copyBackupCipher,handoffControlEntries} from './postgres-backup-handoff-files.mjs';
 import {readWalCheckpointSegments} from './postgres-backup-wal-catalog.mjs';
 import {readWalManifest} from './postgres-recovery.mjs';
 import {acquireInstance} from './instance.mjs';

@@ -1,8 +1,14 @@
 import {AppError} from './store.mjs';
 import {archiveUsageCutoff} from './postgres-history-archive-schedule.mjs';
+import {archivePriceEligibility} from './postgres-history-usage-transfer.mjs';
 
 const hour=3600000;
-const pricingStates="('priced','unpriced','expired','unmetered')";
+// The same predicate selects a candidate and rechecks it under the row lock.
+export const usageArchiveCandidates=`FROM harbor.requests r LEFT JOIN harbor.request_prices p ON p.request_id=r.id
+  WHERE r.usage_at<$1 AND r.ended<$1
+  AND r.status NOT IN ('queued','running') AND r.business_status NOT IN ('queued','running','pending_settlement')
+  AND ${archivePriceEligibility}
+  AND NOT EXISTS(SELECT 1 FROM harbor.history_archive_usage_requests a WHERE a.request_id=r.id)`;
 const ready=store=>store.historyArchive===true;
 export const historyRequestsSource=(store,historical)=>ready(store)&&historical?'harbor.read_archive_usage_requests':'harbor.requests';
 export const historyPricesSource=(store,historical)=>ready(store)&&historical?'harbor.read_archive_request_prices':'harbor.request_prices';
@@ -42,12 +48,8 @@ export async function archiveUsageRequest(store,id,{cutoff,now=Date.now()}={}){
   if(!Number.isSafeInteger(cutoff)||cutoff<0||cutoff>archiveUsageCutoff(now,now))
     throw new AppError(400,'历史用量迁移超出在线保护窗口','history_archive_boundary');
   return store.transaction(async()=>{
-    const row=await store.get(`SELECT id,usage_at FROM harbor.requests r
-      WHERE id=$1 AND r.ended<$2 AND r.status NOT IN ('queued','running')
-      AND r.business_status NOT IN ('queued','running','pending_settlement')
-      AND NOT EXISTS(SELECT 1 FROM harbor.request_prices p WHERE p.request_id=r.id AND p.state NOT IN ${pricingStates})
-      AND NOT EXISTS(SELECT 1 FROM harbor.history_archive_usage_requests a WHERE a.request_id=r.id)
-      FOR UPDATE OF r SKIP LOCKED`,id,cutoff);
+    const row=await store.get(`SELECT r.id,r.usage_at ${usageArchiveCandidates} AND r.id=$2
+      FOR UPDATE OF r SKIP LOCKED`,cutoff,id);
     if(!row)return null;
     await store.query("SET LOCAL synchronous_commit='on'");
     await store.query('LOCK TABLE harbor.archive_usage_requests,harbor.archive_request_prices IN ROW EXCLUSIVE MODE');

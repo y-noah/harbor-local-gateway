@@ -8,7 +8,7 @@ import {postgresGatewayLock} from './postgres-company-credentials.mjs';
 import {verifyDepartmentIsolationAvailability} from './postgres-departments.mjs';
 import {createAdminDepartments} from './postgres-admin-departments.mjs';
 import {createPostgresAudit} from './postgres-audit.mjs';
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 
 const migration=new URL('./migrations/account-reset-credits.sql',import.meta.url);
 const marker='schema.account-reset-credits';

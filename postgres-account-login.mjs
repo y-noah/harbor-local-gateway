@@ -3,7 +3,7 @@ import {createDepartmentScopeIssuer} from './department-access.mjs';
 import {createAccountDepartments} from './postgres-account-departments.mjs';
 import {AppError} from './store.mjs';
 import {sanitizeRecord} from './record-redaction.mjs';
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 import {invalidateQuotaSubjectIdentity} from './postgres-quota-subjects.mjs';
 
 // One official login at a time. No transaction is held while the CLI or the

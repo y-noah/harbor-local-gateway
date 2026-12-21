@@ -23,6 +23,7 @@ export async function openExternalHistoryArchive(stores,{database,connectionStri
       const transfer=await createHistoryArchiveTransfer(store,archive??disconnected,{clock});
       store.historySearchTransfer=transfer;
       store.historyArchiveControl=true;
+      store.historyArchiveConfigured=archive!==null;
       store.historyArchiveActivatedAt=activated??undefined;
       store.historyContextLocations=true;
       store.historyContextBoundaryRevision=await verifyContextBoundaryRevision(store);

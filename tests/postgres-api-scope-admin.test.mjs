@@ -53,3 +53,30 @@ test('HTTP专用范围按团队隔离，其他团队及员工Key不能管理',in
 });
 
 test('HTTP显式null范围及权重不是省略字段',integration,async t=>{const f=await fixture(t),id=await create(f,'a',{api_usage_scope:'explicit_api',api_weight:100});for(const payload of [{api_usage_scope:null},{api_weight:null}])await t.test(JSON.stringify(payload),async()=>{assert.equal((await f.call('a',path(id),'PATCH',payload)).status,400);});});
+
+test('耗尽的官方 Key 必须通过实际调用才能恢复，实时比例只计算同池同平台可用 Key',integration,async t=>{
+ const {readApiLoad}=await import('../postgres-state-query.mjs');
+ const {createApiQuotaRejection}=await import('../consumption-policy.mjs');
+ let exhausted=true,calls=0;
+ const f=await fixture(t,{checkExternalResponses:async(_account,{model})=>{
+   assert.equal(model,'gpt-6.1-sol');calls++;
+   if(exhausted)throw createApiQuotaRejection();
+ }});
+ const id=await create(f),owner=f.rows.a.id;
+ await f.store.run("UPDATE harbor.accounts SET state='ready',route_block='quota_exhausted',route_blocked_at=123 WHERE id=$1",id);
+ const get=()=>f.store.get('SELECT id,department_id,auth_mode,enabled,state,route_block,route_blocked_at FROM harbor.accounts WHERE id=$1',id);
+ const check=()=>f.call('a',path(id)+'/check','POST',{});
+ assert.equal((await check()).status,429);
+ const blocked=await get();assert.equal(blocked.route_block,'quota_exhausted');
+ const other={...blocked,id:'other',state:'ready',route_block:null};
+ const load=async()=>readApiLoad(f.store,[await get(),other,{...other,id:'second'},
+  {...other,id:'disabled',enabled:0},{...other,id:'claude',access_method:'external_api',platform_config:'{"provider_family":"claude"}'},
+  {...other,id:'foreign',department_id:f.rows.b.id}]);
+ assert.equal((await load()).get('other'),0);
+ await f.store.run("INSERT INTO harbor.department_settings(department_id,name,value,version) VALUES($1,'api_key_allocation',$2::jsonb,1) ON CONFLICT(department_id,name) DO UPDATE SET value=EXCLUDED.value",owner,JSON.stringify({enabled:true,version:1,weights:{[id]:100}}));
+ assert.deepEqual([...(await load()).values()],[0,50,50,0,100,0]);
+ exhausted=false;assert.equal((await check()).status,200);
+ const recovered=await get();assert.equal(recovered.route_block,null);assert.equal(recovered.route_blocked_at,null);
+ assert.equal((await load()).get(id),100/3);
+ assert.equal((await check()).status,200);assert.equal(calls,2);
+});

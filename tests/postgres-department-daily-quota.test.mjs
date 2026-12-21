@@ -1,3 +1,4 @@
+import {createPostgresStateQueries,stateQuery} from '../postgres-state-query.mjs';
 import {createAdmissionUsageCache} from '../admission-usage-cache.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -42,6 +43,32 @@ test('department reserves before dispatch, preserves unknown usage and enforces 
     });
     await insert('prior-company');await project('prior-company',60);
     await insert('prior-department');await project('prior-department',35);
+    store.overviewQuota=quota;
+    const reader=createPostgresStateQueries(store,{clock:()=>at});
+    try{
+      const query=stateQuery(new URLSearchParams('view=overview-trends&people=none'));
+      const trends=()=>reader.read(query,{scope:department});
+      const otherId='other-trends';
+      await insert(otherId,other.id);await project(otherId,17);
+      const now=at;
+      const current=await trends();
+      assert.equal(current.totals.requests,2);
+      assert.equal(current.totals.usd,'95');
+      assert.equal(current.quota.used_usd,current.totals.usd);
+      assert.equal(current.halfHourly.length,48);
+      assert.equal(current.hourly[23].usd,'95');
+      assert.equal(current.daily[7].usd,'95');
+      at+=1000;
+      const midnight=await trends();
+      assert.equal(midnight.hourly.length,1);
+      assert.equal(midnight.daily[6].usd,'95');
+      assert.equal(midnight.daily[7].requests,0);
+      at=now+7*86400000-1;
+      assert.equal((await trends()).daily[0].usd,'95');
+      at++;
+      assert.equal((await trends()).totals.usd,'0');
+      at=now;
+    }finally{reader.close();}
     const originalAll=store.all.bind(store);
     let historyScans=0;
     store.all=async(sql,...args)=>{
@@ -144,6 +171,21 @@ test('department reserves before dispatch, preserves unknown usage and enforces 
     await project('backup-attempt',2);
     const settled=await quota.summary(company,defaultDepartmentId);
     assert.deepEqual([settled.used_usd,settled.reserved_usd,settled.available_usd],['0','95','100']);
+    at=Date.parse('2026-12-08T18:00:00+08:00');
+    for(const id of ['dashboard-test','ordinary-test']){
+      await store.run('INSERT INTO harbor.members(id,name,created,department_id) VALUES($1,$1,$2,$3)',id,at,other.id);
+    }
+    const put=async(id,member)=>{await insert(id,other.id);await store.run('UPDATE harbor.requests SET member_id=$1 WHERE id=$2',member,id);};
+    const rule={member_id:'dashboard-test',percent:20,day:2,start:1080,end:1110};
+    await quota.update(company,other.id,{limit_usd:'100',expected_version:0});
+    await store.run('INSERT INTO harbor.department_settings(department_id,name,value,version) VALUES($1,$2,$3::jsonb,1)',
+      other.id,'quota.employee-reserve',JSON.stringify({reserve:rule}));
+    await put('former-reserve-prior','ordinary-test');await project('former-reserve-prior',80);
+    await put('former-reserve-other','ordinary-test');
+    await store.transaction(()=>quota.reserve('former-reserve-other'));
+    await project('former-reserve-other',20);
+    await put('former-reserve-at-limit','ordinary-test');
+    await assert.rejects(store.transaction(()=>quota.reserve('former-reserve-at-limit')),{code:'department_daily_quota_exhausted'});
 
   }finally{await store?.close();if(created)await admin.query('DROP DATABASE '+database);await admin.close();}
 });

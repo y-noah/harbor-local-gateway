@@ -64,8 +64,15 @@ export function replayableResponsesInput(payload,{allowNewHostedTools=false}={})
   }
   return ![...calls.values()].includes(false);
 }
-// A switch can use the current client-visible input, including a single new
-// message. Provider-owned references still need the original upstream.
+// Native subscription continuations can be forwarded intact to the same
+// provider. Only that provider can resolve these references.
+export function nativeSubscriptionContinuation(payload){
+  return Boolean(payload.previous_response_id||payload.conversation||
+    Array.isArray(payload.input)&&payload.input.some(item=>item?.type==='item_reference'||
+      item?.type==='compaction'&&typeof item.encrypted_content==='string'&&item.encrypted_content.length>0));
+}
+// A single message can be replayed for the current request. It does not
+// establish that the client included history for an existing conversation.
 export function clientVisibleTranscript(payload,{retainedReasoning}={}){
   if(!object(payload)||payload.tool_resources)return null;
   const options={allowNewHostedTools:true};

@@ -2,7 +2,7 @@
 
 `render.mjs` 的同步函数 `renderSetupScript({platform, baseUrl})` 生成不含员工 Key 的单文件脚本。`platform` 支持 `bat`、`windows` 和 `wsl`。服务器返回独立 PowerShell 文件时加 UTF-8 BOM。员工在交互终端输入 Key，不能通过参数或脚本包提供 Key。
 
-Windows x64 默认从团队的「系统管理 → 接入说明 → 下载脚本」下载并双击 `harbor-codex-setup.bat`。脚本使用同一套 PowerShell 配置程序，结束后保留窗口供员工查看结果。恢复及旧目录兼容通过以下 PowerShell 版命令执行。
+Windows x64 默认从团队的「系统管理 → 接入说明 → 下载脚本」下载并双击 `harbor-codex-setup.bat`。运行时选 Windows 或 WSL。选 WSL 时在所选发行版内配置当前 Linux 用户的 Codex CLI；有多个发行版时按编号选择。恢复及旧目录兼容通过以下 PowerShell 版命令执行。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\harbor-codex-setup.ps1
@@ -22,7 +22,7 @@ bash ./harbor-codex-setup.sh
 
 如果已选 provider 与组织发布的完整 Harbor 地址一致，或存在 Harbor 本机设备令牌映射，则沿用该 provider（包括 `company` 等非默认名称）、其 URL、固定会话范围、环境请求头和既有登记；目录和模型调用共用该入口。不同主机、协议、端口或部署路径不会误认为同一地址。本机令牌只发往固定回环地址。不自动登记设备、不创建代理、不改为直连绕过设备策略。必须从已有设备辅助启动链运行脚本和 Codex，以获得本机令牌。缺失时保留配置并提示。普通 Linux 无 DPAPI 互通暂不支持。
 
-`runtime.mjs` 隐藏输入、确认目录完整、保留获准默认模型和兼容推理档位。凭据用 Windows CurrentUser DPAPI 加密，`config.toml` 仅保存 command helper 和加密文件路径。每次更换 Key 创建不可变的凭据代次，验证通过后以配置原子替换作为生效点；写入失败不切换身份。已有 Harbor 图片 MCP 使用同一代凭据的子进程启动包装，并将设备入口实际使用的本机令牌变量名去重加入 `env_vars`，不将令牌值写入 TOML；其他 MCP 保持原配置。重复运行先还原原始图片启动命令，避免套用旧凭据包装。
+`runtime.mjs` 隐藏输入、确认目录完整、保留获准默认模型和兼容推理档位。凭据用 Windows CurrentUser DPAPI 加密，`config.toml` 仅保存 command helper 和加密文件路径。每次更换 Key 创建不可变的凭据代次，验证通过后以配置原子替换作为生效点；写入失败不切换身份。接入脚本默认注册 Harbor 图片工具，调用模型为 `gpt-image-2`，默认等待时间为 600 秒。图片 MCP 使用同一代凭据的子进程启动包装，并将设备入口实际使用的本机令牌变量名去重加入 `env_vars`，不将令牌值写入 TOML；其他 MCP 保持原配置。重复运行先还原原始图片启动命令，避免套用旧凭据包装。
 
 原始 TOML 完整备份到 `CODEX_HOME/harbor-setup/<随机代次>`。Windows 使用仅当前用户的 ACL；WSL 使用 0700/0600。新配置合并采用完整 TOML 1.0 解析，保留其他 provider、MCP、Skill、profile 和自定义字段的语义；注释与排版可能变化。恢复只覆盖仍与本次写入内容摘要一致的配置，人工改动后拒绝覆盖。默认解除顶层 `model_catalog_json`，旧文件保留在原处且配置备份可恢复；只有显式兼容模式写入本地完整目录。
 

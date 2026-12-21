@@ -1,4 +1,4 @@
-import {authenticatePeriodicBaseRetention,periodicBaseRetentionReferences} from './postgres-periodic-base-verification.mjs';
+import {authenticatePeriodicBaseRetention,periodicBaseRetentionReferences} from './postgres-periodic-base-receipts.mjs';
 import {mkdir,open,lstat,readdir,readFile,rename,rm,rmdir,chown,realpath} from 'node:fs/promises';
 import {constants} from 'node:fs';
 import {join,resolve,dirname,relative} from 'node:path';
@@ -132,7 +132,7 @@ async function authenticateGroup(record,path,keyName,{signal,now}={}){
  if((await readdir(path)).includes('handoff')){
   const bundle=join(path,'handoff'),handoff=await readManifest(join(bundle,'handoff.enc'),record.key,{signal});
   if(handoff.version!==1||handoff.backupId!==id||handoff.configurationDigest!==metadata.configurationDigest||handoff.keyVersion!==metadata.keyVersion||!same(handoff.checkpointDigest,cpDigest))fail('backup_retention_handoff_binding');
-  const {handoffFiles}=await import('./postgres-backup-handoff.mjs');for await(const entry of handoffFiles({directory:bundle,key:record.key,manifest:handoff,signal,maxFiles:100000,maxBytes:record.profile.maxBackupBytes*2}))allowed.add('handoff/'+entry.path);allowed.add('handoff/handoff.enc');for(const part of handoff.parts)allowed.add('handoff/'+part.name);
+  const {handoffFiles}=await import('./postgres-backup-handoff-files.mjs');for await(const entry of handoffFiles({directory:bundle,key:record.key,manifest:handoff,signal,maxFiles:100000,maxBytes:record.profile.maxBackupBytes*2}))allowed.add('handoff/'+entry.path);allowed.add('handoff/handoff.enc');for(const part of handoff.parts)allowed.add('handoff/'+part.name);
  }
  for(const file of await authenticatePeriodicBaseRetention(record,path,{signal}))allowed.add(file);
  const periodic=await authenticatePeriodicApplicationRetentionGroup(record,path,metadata,{signal,now});for(const file of periodic.allowed)allowed.add(file);for(const segment of periodic.segments)segments.push(segment);

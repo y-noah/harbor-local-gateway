@@ -249,6 +249,7 @@ class Tests(unittest.TestCase):
    with self.assertRaisesRegex(RuntimeError,'planned operation result remains protected'):wrapper.storage_deployment({},'image',None,'deploy-entry-postgres',12)
  def test_begin_and_failed_finish_share_owned_deploy_lock_and_reload_state(self):
   fixture=Harness();fixture.host.config={'postgres_storage_startup_guard':True};fixture.host.plan={'runId':'a'*32};fixture.host.reload_locked_state=lambda:fixture.calls.append(('reload',));fixture.host.verify_runtime_facts=fixture.effect('facts');before=fixture.host.upgrade.digest(fixture.host.upgrade.active_identity(fixture.active));ticket={'from':{'activeIdentityDigest':before},'to':{'image':'new-image'}};fixture.host.upgrade.TICKET='TICKET';fixture.host.upgrade.private_json=lambda _:copy.deepcopy(ticket);fixture.host.upgrade.validate_ticket=lambda value,*args:value;fixture.host.upgrade.approval=lambda value:{'id':'next'};fixture.host.upgrade.approval_binding=lambda value:value
+  fixture.host.entry.process_ticks=lambda _: '42';fixture.host.state_unit=lambda _: {'LoadState':'loaded','ActiveState':'inactive','MainPID':'0'};fixture.host.pause_deployment_backups=fixture.effect('pause_deployment_backups');fixture.host.restore_deployment_backups=fixture.effect('restore_deployment_backups')
   @contextlib.contextmanager
   def locked(host,fd):
    self.assertEqual(fd,45);fixture.calls.append(('locked',));yield

@@ -117,7 +117,15 @@ export function createPlatformService({store,runtime,body,json,employee,transpor
         store.run("UPDATE requests SET status='running' WHERE id=?",requestId);store.phase(requestId,current.kind==='qoder'?'cli':'upstream');store.run('UPDATE accounts SET last_used=? WHERE id=?',now(),row.id);dispatched=true;
         const result=await transport.run(current,value,payload,controller.signal);
         store.finish(requestId,result,()=>{store.run("UPDATE sessions SET state='active',updated=? WHERE id=? AND account_id=? AND route_version=?",now(),session.id,row.id,session.route_version);});return result;
-      }catch(error){store.finish(requestId,{status:dispatched?'unknown':'rejected',usageKnown:!dispatched,error:error instanceof AppError?error.message:'平台请求失败；用量需核对'});throw error;}
+      }catch(error){
+        const measured=dispatched&&error.usageKnown===true&&['input','output','cached'].every(key=>Number.isSafeInteger(error[key])&&error[key]>=0)&&error.cached<=error.input;
+        store.finish(requestId,{
+          ...(measured?{input:error.input,output:error.output,cached:error.cached,actualModel:error.actualModel}:{}),
+          status:!dispatched?'rejected':!measured?'unknown':controller.signal.aborted?'cancelled':'failed',
+          usageKnown:!dispatched||measured,error:error instanceof AppError?error.message:'平台请求失败；用量需核对'
+        });
+        throw error;
+      }
       finally{controllers.delete(controller);const left=busy.get(row.id)-1;if(left)busy.set(row.id,left);else busy.delete(row.id);}})();
       tasks.add(task);let result;try{result=await task;}finally{tasks.delete(task);}
       if(res.destroyed)return true;

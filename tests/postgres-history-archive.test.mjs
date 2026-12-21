@@ -279,7 +279,13 @@ for(const external of [false,true])test(
   const run=await response.json();
   assert.equal(run.cutoff_at,now);
   assert.equal(run.effective_cutoff_at,archiveUsageCutoff(now,now));
+  assert.equal(run.reused,false);
+  assert.equal(run.requested_effective_cutoff_at,run.effective_cutoff_at);
+  const reused=await (await call(endpoint+'usage/run',company,'POST',{cutoff:null})).json();
+  assert.deepEqual(reused,{...run,reused:true});
   const savedUsage=await (await call(endpoint+'usage',company)).json();
+  assert.deepEqual(savedUsage.execution,{mode:external?'external':'legacy',paired:external,
+    activated:true,gateway_configured:external,worker:{started:null,reason:'worker_unknown',reported_at:null}});
   assert.equal(savedUsage.settings.enabled,false);
   assert.deepEqual(savedUsage.preview,{at:now,protected_from:run.effective_cutoff_at});
   assert.equal(savedUsage.runs[0].protected_from,run.effective_cutoff_at);

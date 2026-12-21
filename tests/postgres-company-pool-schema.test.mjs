@@ -10,7 +10,7 @@ import {postgresCliTlsFixture} from './postgres-cli-tls-fixture.mjs';
 import {PostgresStore} from '../postgres-store.mjs';
 import {companyPoolDepartmentId,createDepartmentScopeIssuer,defaultDepartmentId} from '../department-access.mjs';
 import {createPostgresDepartments,migrateDepartmentIsolation,verifyDepartmentIsolationAvailability} from '../postgres-departments.mjs';
-import {migrateCompanyPoolSchema,verifyCompanyPoolSchema} from '../postgres-company-pool-schema.mjs';
+import {migrateCompanyPoolPriorAttempts,migrateCompanyPoolSchema,verifyCompanyPoolSchema} from '../postgres-company-pool-schema.mjs';
 import {passwordHash} from '../auth.mjs';
 import {loadCompanyManagement,postgresGatewayLock} from '../postgres-company-credentials.mjs';
 import {maskCompanyPoolAccount} from '../postgres-reference-query.mjs';
@@ -50,6 +50,25 @@ test('deferred company pool preserves consumer history and rejects private cross
     assert.ok((await departments.listDepartments(owner)).rows.every(row=>row.id!==companyPoolDepartmentId));
     await assert.rejects(departments.issueManagementKey(owner,companyPoolDepartmentId,{label:'不可签发'}),{code:'department_forbidden'});
     assert.deepEqual(await store.all("SELECT id,xmin::text tuple_version FROM harbor.requests ORDER BY id"),historicBefore);
+    // Simulate an already deployed company pool with a legacy local archive.
+    await store.query(`DROP TRIGGER record_prior_attempt_pool ON harbor.requests;
+      DROP FUNCTION harbor.record_prior_attempt_pool();
+      ALTER TABLE harbor.requests DROP COLUMN prior_attempt_pools;
+      DELETE FROM harbor.gateway_settings WHERE name='schema.company-pool-prior-attempts';
+      CREATE TABLE harbor.archive_usage_requests AS SELECT * FROM harbor.requests WHERE id='historic';
+      CREATE TABLE harbor.history_archive_usage_requests AS SELECT id request_id FROM harbor.archive_usage_requests;
+      CREATE VIEW harbor.read_archive_usage_requests AS
+        SELECT r.* FROM harbor.requests r WHERE NOT EXISTS(
+          SELECT 1 FROM harbor.history_archive_usage_requests a WHERE a.request_id=r.id)
+        UNION ALL SELECT * FROM harbor.archive_usage_requests`);
+    assert.deepEqual(await migrateCompanyPoolPriorAttempts(store),{installed:true,changed:true});
+    assert.deepEqual(await migrateCompanyPoolPriorAttempts(store),{installed:true,changed:false});
+    assert.deepEqual(await store.all("SELECT id,xmin::text tuple_version FROM harbor.requests ORDER BY id"),historicBefore);
+    assert.deepEqual(await store.get("SELECT id,prior_attempt_pools FROM harbor.read_archive_usage_requests WHERE id='historic'"),
+      {id:'historic',prior_attempt_pools:null});
+    await store.query(`DROP VIEW harbor.read_archive_usage_requests;
+      DROP TABLE harbor.history_archive_usage_requests;
+      DROP TABLE harbor.archive_usage_requests`);
     const legacy=await store.get("SELECT department_id,account_id,account_pool_department_id FROM harbor.requests WHERE id='historic-b'");
     assert.deepEqual(legacy,{department_id:other,account_id:'private-b',account_pool_department_id:null});
     assert.equal(maskCompanyPoolAccount(legacy,{role:'department_admin'}).consumption_pool,'department');
@@ -147,6 +166,7 @@ test('company management CLI replays a pre-company database and leaves runtime p
   assert.equal(first.credentials.applied,true);
   for(const feature of ['companyPool','companyPoolAccountGrants','dailyQuota','resetCredits','companyRecordingRetention'])assert.equal(first[feature].changed,true,feature);
   assert.deepEqual(await cli('--check'),Object.fromEntries(Object.keys(expected).map(key=>[key,true])));
+  assert.deepEqual(await cli('--apply-prior-attempt-pools'),{installed:true,changed:false});
   const second=await cli(...apply);
   assert.equal(second.credentials.keyId,first.credentials.keyId);
   assert.equal(second.credentials.applied,false);

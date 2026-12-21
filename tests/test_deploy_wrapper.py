@@ -224,13 +224,13 @@ class DeploymentGuardTests(unittest.TestCase):
             self.assertEqual(result['entry']['slot'],'candidate');self.assertIn(('probe',8092,'/ready',None),context.events)
 
     def test_main_root_wire_mapping_still_calls_full_entry_gate_and_cannot_fall_back(self):
-        from unittest.mock import mock_open
+        from contextlib import nullcontext
         cases=[('deploy',{'entry_deployment_enabled':True}),('deploy-entry-postgres',{'entry_installed_release':True,'image_transport':'ssh_archive'})]
         for wire,extra in cases:
             config={**CONFIG,'port':8092,'storage_engine':'postgres',**extra}
             with self.subTest(wire=wire),tempfile.TemporaryDirectory() as directory:
                 target=Path(directory)/'config';target.write_text(json.dumps(config));stdin=Mock(buffer=io.BytesIO((json.dumps({'action':wire,'image':IMAGE})+'\n').encode()))
-                with patch.object(guard,'CONFIG',str(target)),patch.object(guard.sys,'stdin',stdin),patch.object(guard.Path,'lstat',return_value=Mock(st_mode=stat.S_IFREG|0o600,st_uid=0)),patch.object(guard,'open',mock_open(),create=True),patch.object(guard.fcntl,'flock'),patch.object(guard,'receive_archive') as receive,patch.object(guard,'deploy_entry_postgres',side_effect=RuntimeError('controller gate refused')) as entry,patch.object(guard,'deploy') as legacy:
+                with patch.object(guard,'CONFIG',str(target)),patch.object(guard.sys,'stdin',stdin),patch.object(guard.Path,'lstat',return_value=Mock(st_mode=stat.S_IFREG|0o600,st_uid=0)),patch.object(guard,'image_stage_lock',return_value=nullcontext(7)),patch.object(guard,'receive_archive') as receive,patch.object(guard,'deploy_entry_postgres',side_effect=RuntimeError('controller gate refused')) as entry,patch.object(guard,'deploy') as legacy:
                     with self.assertRaisesRegex(RuntimeError,'controller gate refused'):guard.main()
                     entry.assert_called_once_with(IMAGE,config,None);legacy.assert_not_called();receive.assert_not_called()
 

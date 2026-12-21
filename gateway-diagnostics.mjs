@@ -5,6 +5,12 @@ const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const errorCode=/^[a-z][a-z0-9_]{0,79}$/;
 const managementWrites=/^\/api\/admin\/(accounts|members|departments|company-pool|platform|device-invitations|devices|pricing|recording|sessions|backup|backups|key|keys|account-packages|storage|history-archive|retention|credentials)(?:[/?]|$)/;
 
+const channelFields=['before','eligible','after','disabled','quota_exhausted','quota_unverified','reserve_reached','other'];
+function channelSummary(counts){
+  if(!counts||!channelFields.every(field=>Number.isSafeInteger(counts[field])&&counts[field]>=0))return {};
+  return {channel_candidates:Object.fromEntries(channelFields.map(field=>[field,counts[field]]))};
+}
+
 function fingerprint(value){
   if(typeof value!=='string'||value.length!==36||!uuid.test(value))return null;
   return createHash('sha256').update(value.toLowerCase()).digest('hex');
@@ -45,6 +51,8 @@ export function createGatewayDiagnostics({component,emit,clock=Date.now}){
           code:error??'http_error',diagnostic_id:res.getHeader('X-Harbor-Diagnostic-Id')??null,
           request_fingerprint:fingerprint(context?.requestId??res.getHeader('X-Harbor-Request-Id')??res.getHeader('X-Harbor-Request')),
           session_fingerprint:fingerprint(sessionId),
+          ...(error==='channel_unavailable'?channelSummary(context?.channelCandidates):{}),
+          ...(context?.memberId?{member_fingerprint:fingerprint(context.memberId)}:{}),
           ...(context?{request_id_assigned:context.requestIdAssigned,upstream_dispatched:context.upstreamDispatched,
             source:context.source,gateway_active:context.gatewayActive,gateway_limit:context.gatewayLimit,
             member_active:context.memberActive,member_limit:context.memberLimit}:{}),

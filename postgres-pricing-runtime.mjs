@@ -10,6 +10,8 @@ import {postgresPricingStatus} from './postgres-observability.mjs';
 import {createPostgresAudit} from './postgres-audit.mjs';
 import {fetchModelReleaseDates,mergeModelReleaseDates,modelReleaseRegistry,modelReleaseSetting} from './model-release-dates.mjs';
 
+import {claudeReferenceRates} from './claude-reference-prices.mjs';
+
 const defaults=()=>({enabled:true,refreshHours:24,version:0,manualRates:{},aliases:[]});
 // No process cache owns the active book: publications and repairs share this
 // transaction lock, and configuration always reloads the latest committed state.
@@ -24,7 +26,7 @@ export function createPostgresPricingRuntime(store,{clock=Date.now,fetchImpl=fet
   const saved=Object.fromEntries((await store.all("SELECT name,value FROM harbor.gateway_settings WHERE name IN ('pricing.settings','pricing.state','pricing.official','model.release_dates')")).map(r=>[r.name,JSON.parse(r.value)]));
   const state=saved['pricing.state']||{},book=state.active&&await store.pricingBook(state.active);
   if(!book?.rates)throw new AppError(503,'计价版本尚未准备好','pricing_unavailable');
-  return {book,settings:{...defaults(),...saved['pricing.settings']},state,official:{...geminiReferenceRates,...codex62ReferenceRates,...(saved['pricing.official']||seed.rates)},releases:saved[modelReleaseSetting]};
+  return {book,settings:{...defaults(),...saved['pricing.settings']},state,official:{...geminiReferenceRates,...codex62ReferenceRates,...claudeReferenceRates,...(saved['pricing.official']||seed.rates)},releases:saved[modelReleaseSetting]};
  }
  const locked=operation=>store.transaction(async()=>{
   await store.query("SELECT pg_advisory_xact_lock(hashtextextended('harbor-pricing-state',0))");assertOpen();
@@ -64,7 +66,12 @@ export function createPostgresPricingRuntime(store,{clock=Date.now,fetchImpl=fet
  function refresh({force=false}={}){
   assertOpen();if(pending)return pending;
   pending=track(async()=>{
-   const initial=await read();
+   let initial=await read();
+   const missingClaudeRate=book=>Object.keys(claudeReferenceRates).some(model=>!Object.hasOwn(book.rates,model));
+   if(missingClaudeRate(initial.book)){
+    await locked(async current=>{if(missingClaudeRate(current.book))await publish(current);});
+    initial=await read();
+   }
    if(!force&&(!initial.settings.enabled||initial.state.checkedAt&&initial.state.checkedAt>clock()-initial.settings.refreshHours*3600000))return;
    const [pricingResult,releaseResult]=await Promise.allSettled([fetchOfficialPricing({fetchImpl,signal:abort.signal}),fetchModelReleaseDates({fetchImpl,signal:abort.signal,at:clock()})]);if(closed)return;
    try{

@@ -1,3 +1,4 @@
+import {planCoefficient} from './codex-plan-coefficients.mjs';
 import {AppError,id,participatesNightly,usageWindow} from './store.mjs';
 import {transferSchedule,transferWindow,nextTransferReset} from './transfer-schedule.mjs';
 import {companyWeightGroups} from './company-subscription-weights.mjs';
@@ -27,29 +28,52 @@ export function quotaSnapshot(account,at){
 }
 const isApi=a=>a?.auth_mode==='openai_api';
 const available=a=>a.enabled&&!a.removed_at&&a.kind==='codex'&&['ready','degraded'].includes(a.state)&&(!a.route_block||a.route_block==='quota_exhausted');
-function legacyAutomaticWeights(accounts,at){
+function codexCapacityWeights(accounts,eligible,snapshots,weightAt){
+  if(!eligible.length||!eligible.every(a=>a.kind==='codex'&&a.auth_mode==='subscription'&&snapshots.get(a.id)))return null;
+  const windows=eligible.flatMap(a=>snapshots.get(a.id).windows);
+  const unit=windows[0].absolute?.unit;
+  const official=typeof unit==='string'&&unit.length>0&&windows.every(w=>w.absolute?.source==='official'&&w.absolute.unit===unit&&Number.isFinite(w.absolute.remaining)&&w.absolute.remaining>=0);
+  if(!official&&!eligible.every(a=>planCoefficient(a)!==null))return null;
+  const rows=eligible.map(account=>{
+    const quota=snapshots.get(account.id);
+    const score=Math.min(...quota.windows.map(w=>{
+      const exhausted=w.absolute?.source==='official'&&w.absolute.remaining===0;
+      const remaining=official?w.absolute.remaining:exhausted?0:(100-w.used)*planCoefficient(account);
+      return remaining/Math.max((w.reset-weightAt)/3600000,24);
+    }));
+    return {id:account.id,score,monthly_usd:account.subscription_monthly_usd??null,coefficient:official?null:planCoefficient(account)};
+  });
+  const total=rows.reduce((sum,row)=>sum+row.score,0);
+  const weights=new Map(accounts.map(account=>[account.id,0]));
+  for(const row of rows)weights.set(row.id,total?100*row.score/total:0);
+  return {eligible:eligible.filter(a=>weights.get(a.id)>0),weights,snapshots,reason:null,
+    basis:{at:weightAt,formula:official?'official_remaining_per_hour':'monthly_price_weighted_remaining_per_hour',unit:official?unit:null,accounts:rows}};
+}
+function legacyAutomaticWeights(accounts,at,weightAt=at){
   const snapshots=new Map(accounts.map(a=>[a.id,quotaSnapshot(a,at)]));
   const eligible=accounts.filter(a=>!isApi(a)&&available(a)&&a.route_block!=='quota_exhausted'&&!(snapshots.get(a.id)?.limitReached||snapshots.get(a.id)?.remaining===0));
+  const capacity=codexCapacityWeights(accounts,eligible,snapshots,weightAt);
+  if(capacity)return capacity;
   let reason=null;
   if(eligible.some(a=>!snapshots.get(a.id)))reason='quota_unavailable';
   else if(new Set(eligible.map(a=>snapshots.get(a.id).group)).size>1||eligible.some(a=>snapshots.get(a.id).windows.length!==1))reason='incomparable_quota';
-  const scores=new Map(eligible.map(a=>{const q=snapshots.get(a.id);return [a.id,reason?0:q.remaining/Math.max((q.windows[0].reset-at)/3600000,24)];}));
+  const scores=new Map(eligible.map(a=>{const q=snapshots.get(a.id);return [a.id,reason?0:q.remaining/Math.max((q.windows[0].reset-weightAt)/3600000,24)];}));
   const total=[...scores.values()].reduce((n,v)=>n+v,0);
   const weights=new Map(accounts.map(a=>[a.id,eligible.includes(a)?reason?null:scores.get(a.id)/total*100:0]));
-  const basis={at,formula:'remaining / max(hours_to_reset, 24)',accounts:accounts.map(a=>{
-    const q=snapshots.get(a.id),hours=q?.windows.length===1?(q.windows[0].reset-at)/3600000:null;
+  const basis={at:weightAt,formula:'remaining / max(hours_to_reset, 24)',accounts:accounts.map(a=>{
+    const q=snapshots.get(a.id),hours=q?.windows.length===1?(q.windows[0].reset-weightAt)/3600000:null;
     return {id:a.id,remaining:q?.remaining??null,checked:q?.checked??null,reset:hours!==null?q.windows[0].reset:null,hours,denominator:hours!==null?Math.max(hours,24):null,score:reason?null:scores.get(a.id)??0,weight:weights.get(a.id)};
   })};
   return {eligible,snapshots,reason,weights,basis};
 }
 // Capacity and compatibility modes share this source in routing and planning.
 export function automaticWeights(accounts,at,options={}){
-  if(!options.packagePolicy?.enabled)return legacyAutomaticWeights(accounts,at);
-  const assessment=packageBudget(accounts,{at,enabled:true,protocol:options.protocol,model:options.model}),byId=new Map(assessment.items.map(row=>[row.id,row])),usable=accounts.filter(a=>!isApi(a)&&available(a)),legacy=usable.filter(a=>byId.get(a.id).mode==='legacy'),capacity=usable.filter(a=>byId.get(a.id).eligible),mixed=legacy.length&&capacity.length;
-  if(legacy.length&&!capacity.length){const old=legacyAutomaticWeights(legacy,at);return {...old,packageEnabled:true,legacyCompatibility:true,weights:new Map(accounts.map(a=>[a.id,old.weights.get(a.id)??0])),packages:assessment,strict:false,basis:{...old.basis,package_policy:options.packagePolicy,compatibility:'legacy'}};}
+  if(!options.packagePolicy?.enabled)return legacyAutomaticWeights(accounts,at,options.weightAt);
+  const assessment=packageBudget(accounts,{at,weightAt:options.weightAt,enabled:true,protocol:options.protocol,model:options.model}),byId=new Map(assessment.items.map(row=>[row.id,row])),usable=accounts.filter(a=>!isApi(a)&&available(a)),legacy=usable.filter(a=>byId.get(a.id).mode==='legacy'),capacity=usable.filter(a=>byId.get(a.id).eligible),mixed=legacy.length&&capacity.length;
+  if(legacy.length&&!capacity.length){const old=legacyAutomaticWeights(legacy,at,options.weightAt);return {...old,packageEnabled:true,legacyCompatibility:true,weights:new Map(accounts.map(a=>[a.id,old.weights.get(a.id)??0])),packages:assessment,strict:false,basis:{...old.basis,package_policy:options.packagePolicy,compatibility:'legacy'}};}
   const comparable=!mixed&&assessment.groups.length===1,eligible=comparable?capacity:[],group=comparable?assessment.groups[0]:null,reason=mixed||assessment.groups.length>1?'incomparable_package_budget':!capacity.length?'package_budget_unavailable':null;
   const weights=new Map(accounts.map(a=>[a.id,eligible.includes(a)?group.weights[a.id]:byId.get(a.id)?.mode==='excluded'?0:null]));
-  return {eligible,weights,reason,packageEnabled:true,legacyCompatibility:false,strict:true,packages:assessment,snapshots:new Map(accounts.map(a=>[a.id,quotaSnapshot(a,at)])),basis:{at,formula:'converted_remaining_capacity / max(hours_to_reset, 24); min(converted_window_budgets)',package_policy:options.packagePolicy,accounts:assessment.items}};
+  return {eligible,weights,reason,packageEnabled:true,legacyCompatibility:false,strict:true,packages:assessment,snapshots:new Map(accounts.map(a=>[a.id,quotaSnapshot(a,at)])),basis:{at:options.weightAt??at,formula:'converted_remaining_capacity / max(hours_to_reset, 24); min(converted_window_budgets)',package_policy:options.packagePolicy,accounts:assessment.items}};
 }
 export const nextWeightReset=(at,settings={nightly:true},schedule={})=>nextTransferReset(at,settings,schedule);
 const median=values=>{if(!values.length)return null;const sorted=[...values].sort((a,b)=>a-b),n=sorted.length;return n%2?sorted[(n-1)/2]:(sorted[n/2-1]+sorted[n/2])/2;};
@@ -93,11 +117,17 @@ export function planBalance({accounts,sessions,requests,at,quietMinutes=30,prepa
 export function planningAccountGroup(account,{at,packagePolicy={enabled:false}}={}){
  const item=packagePolicy.enabled?accountPackageBudget(account,{at,enabled:true,protocol:'responses'}):null;
  if(packagePolicy.enabled&&item.mode!=='legacy')return item.eligible||item.reason==='quota_exhausted'&&item.comparison_key?{key:'capacity:'+item.comparison_key,reason:null}:{key:null,reason:item.reason};
- const snapshot=quotaSnapshot(account,at);return snapshot?{key:'legacy:'+snapshot.group,reason:null}:{key:null,reason:'quota_unavailable'};
+ const snapshot=quotaSnapshot(account,at);
+ if(snapshot&&account.kind==='codex'&&account.auth_mode==='subscription'){
+   const unit=snapshot.windows[0].absolute?.unit;
+   if(unit&&snapshot.windows.every(w=>w.absolute?.source==='official'&&w.absolute.unit===unit&&Number.isFinite(w.absolute.remaining)&&w.absolute.remaining>=0))return {key:'official:'+unit,reason:null};
+   if(planCoefficient(account)!==null)return {key:'codex-monthly-price',reason:null};
+ }
+ return snapshot?{key:'legacy:'+snapshot.group,reason:null}:{key:null,reason:'quota_unavailable'};
 }
 
 // Both the legacy reader and PostgreSQL aggregates feed this unchanged policy.
-export function planBalanceWorkloads({accounts,workloads,at,quietMinutes=30,preparing=new Set(),weighted=false,packagePolicy={enabled:false},configuredWeights=null,priceRevisions=[],window=nightlyWindow(at),requestBoundary=false,includeIdleGroups=false}){
+export function planBalanceWorkloads({accounts,workloads,at,weightAt=at,quietMinutes=30,preparing=new Set(),weighted=false,packagePolicy={enabled:false},configuredWeights=null,priceRevisions=[],window=nightlyWindow(at),requestBoundary=false,includeIdleGroups=false}){
   if(typeof requestBoundary!=='boolean')throw new AppError(503,'请求边界规划模式无效','planning_configuration');
   if(configuredWeights?.mode==='manual')return {metric:referenceMetric,priceRevisions,window,moves:[],skipped:[{reason:'manual_weights_active',accounts:accounts.filter(a=>!isApi(a)).map(a=>a.id),version:configuredWeights.version,expires:configuredWeights.expires}],summaries:[]};
   const candidates=accounts.filter(a=>available(a)&&!isApi(a));
@@ -135,7 +165,7 @@ export function planBalanceWorkloads({accounts,workloads,at,quietMinutes=30,prep
     if(dispatchAware)for(const account of pool)if(!targetIds.has(account.id))skipped.push({account_id:account.id,reason:account.dispatch_planning.reason??'extra_package_tier_preferred',target_only:true});
     if(!targets.length){skipped.push({reason:'no_dispatchable_planning_target',accounts:pool.map(account=>account.id)});continue;}
     if(extraMode&&targets.length>1&&targets.some(account=>{const value=account.dispatch_planning.allocation;return value?.basis!=='reference_estimate'||value.unit!=='reference_usd_atoms';})){skipped.push({reason:'extra_budget_incomparable',accounts:pool.map(account=>account.id)});continue;}
-    const capacityMode=packagePolicy.enabled&&packageItems.get(pool[0].id)?.mode!=='legacy',calculated=!extraMode&&(weighted||capacityMode)?automaticWeights(pool,at,{packagePolicy:capacityMode?packagePolicy:{enabled:false},protocol:'responses'}):null;
+    const capacityMode=packagePolicy.enabled&&packageItems.get(pool[0].id)?.mode!=='legacy',calculated=!extraMode&&(weighted||capacityMode)?automaticWeights(pool,at,{weightAt,packagePolicy:capacityMode?packagePolicy:{enabled:false},protocol:'responses'}):null;
     if(calculated?.reason){skipped.push({reason:calculated.reason,accounts:pool.map(a=>a.id)});continue;}
     const total=work.reduce((n,s)=>n+s.weight,0),desired=account=>!targetIds.has(account.id)?0:extraMode?Number(account.dispatch_planning.allocation.available_atoms):weighted||capacityMode?calculated.weights.get(account.id):snapshots.get(account.id).remaining,remaining=pool.reduce((sum,account)=>sum+desired(account),0);
     if(!remaining||!total&&!includeIdleGroups)continue;
@@ -157,7 +187,7 @@ export function planBalanceWorkloads({accounts,workloads,at,quietMinutes=30,prep
 export function routingAutoState(accounts,at,previous=null,force=false,options={}){
   accounts=accounts.filter(a=>!isApi(a));
   const cycle=previous?.cycle??0;
-  const snapshots=new Map(accounts.map(a=>[a.id,quotaSnapshot(a,at)])),assessment=packageBudget(accounts,{at,enabled:!!options.packagePolicy?.enabled,protocol:options.protocol,model:options.model}),identities=Object.fromEntries(assessment.items.map(row=>[row.id,packageFingerprint({identity:row.identity,available:available(accounts.find(account=>account.id===row.id))})])),scope=packageFingerprint({policy:{enabled:!!options.packagePolicy?.enabled,version:options.packagePolicy?.enabled?options.packagePolicy.version??0:0,smoothing_hours:24},compatibility:assessment.items.map(row=>[row.id,row.reason==='package_scope_mismatch'?'incompatible':'compatible'])}),identityChanged=!previous||previous.scope!==scope||JSON.stringify(previous.identities)!==JSON.stringify(identities);
+  const snapshots=new Map(accounts.map(a=>[a.id,quotaSnapshot(a,at)])),assessment=packageBudget(accounts,{at,enabled:!!options.packagePolicy?.enabled,protocol:options.protocol,model:options.model}),identities=Object.fromEntries(assessment.items.map(row=>[row.id,packageFingerprint({identity:row.identity,coefficient:planCoefficient(accounts.find(account=>account.id===row.id)),monthly:accounts.find(account=>account.id===row.id)?.subscription_monthly_usd??null,available:available(accounts.find(account=>account.id===row.id))})])),scope=packageFingerprint({policy:{enabled:!!options.packagePolicy?.enabled,version:options.packagePolicy?.enabled?options.packagePolicy.version??0:0,smoothing_hours:24},compatibility:assessment.items.map(row=>[row.id,row.reason==='package_scope_mismatch'?'incompatible':'compatible'])}),identityChanged=!previous||previous.scope!==scope||JSON.stringify(previous.identities)!==JSON.stringify(identities);
   const assessed=new Map(assessment.items.map(item=>[item.id,item])),states=Object.fromEntries(accounts.map(a=>{const item=assessed.get(a.id),capacity=options.packagePolicy?.enabled&&item.mode!=='legacy';return [a.id,a.route_block==='quota_exhausted'||item.exhausted?0:capacity?item.eligible?1:previous?.states[a.id]??null:snapshots.get(a.id)?snapshots.get(a.id).remaining>0?1:0:previous?.states[a.id]??null];}));
   const changed=!previous||identityChanged||accounts.some(a=>states[a.id]!==null&&states[a.id]!==previous.states[a.id]);
   const calculated=force||changed||previous?.pending?automaticWeights(accounts.map(a=>states[a.id]===0?{...a,route_block:'quota_exhausted'}:a),at,options):null;
@@ -229,7 +259,7 @@ export function createBalancer({store,preparing,refreshQuota,readQuota=async()=>
         const ids=new Set(store.all("SELECT id FROM accounts WHERE kind='codex' AND auth_mode='subscription' AND removed_at IS NULL").map(a=>a.id));
         if(!weights||typeof weights!=='object'||Array.isArray(weights)||!Object.keys(weights).length||Object.entries(weights).some(([key,v])=>!ids.has(key)||!Number.isFinite(v)||v<0||v>100||Math.abs(v*100-Math.round(v*100))>1e-8)||Math.abs(Object.values(weights).reduce((n,v)=>n+v,0)-100)>1e-8)throw new AppError(400,'请填写有效账号权重，最多两位小数且总和必须为100%');
       }else if(value.weights!==undefined)throw new AppError(400,'自动模式无需填写权重');
-      const next={mode:value.mode,weights,expires:value.mode==='manual'?nextReset():null,version:current.version+1};
+      const next={mode:value.mode,weights,expires:value.mode==='manual'?nextReset():null,version:current.version+1,...(value.mode==='manual'?{applied_at:clock()}:{})};
       writeSetting('routing_weights',next);if(value.mode==='auto')syncWeights(undefined,clock(),'manual');store.audit('balancing.weights',JSON.stringify({...next,previous:current}));return next;
     });
   }

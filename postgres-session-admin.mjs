@@ -4,7 +4,8 @@ import {AppError,id} from './store.mjs';
 import {createRoutingDepartments} from './postgres-routing-departments.mjs';
 import {companyPoolDepartmentId} from './department-access.mjs';
 import {bool} from './admin-input.mjs';
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {apiVerificationSessionId} from './postgres-api-verification.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 
 export function createPostgresSessionAdmin(store,{clock=Date.now,isPreparing=()=>false,isStopping=()=>false,preparation}={}){
   if(preparation&&typeof preparation.reserve!=='function')throw new AppError(503,'会话交接保护未配置','postgres_configuration');
@@ -26,7 +27,7 @@ export function createPostgresSessionAdmin(store,{clock=Date.now,isPreparing=()=
       const account=await store.get("SELECT * FROM harbor.accounts WHERE id=$1 AND auth_mode='openai_api' AND enabled=1 AND state='ready' AND route_block IS NULL AND removed_at IS NULL FOR SHARE",payload.account_id);
       if(account)await fixedTarget(scope,account);
       if(!owner.enabled||!account)throw new AppError(400,'请选择有效员工及已启用、检查通过的API账号');
-      const sessionId=id(),at=clock();await store.run("INSERT INTO harbor.sessions(id,member_id,account_id,protocol,nightly_enabled,created,updated"+(scope?',department_id':'')+") VALUES($1,$2,$3,'responses',0,$4,$4"+(scope?',$5':'')+")",sessionId,owner.id,account.id,at,...(scope?[scope.department_id]:[]));
+      const sessionId=apiVerificationSessionId(),at=clock();await store.run("INSERT INTO harbor.sessions(id,member_id,account_id,protocol,nightly_enabled,created,updated"+(scope?',department_id':'')+") VALUES($1,$2,$3,'responses',0,$4,$4"+(scope?',$5':'')+")",sessionId,owner.id,account.id,at,...(scope?[scope.department_id]:[]));
       await audit(scope,'session.route',{sessionId,from:null,to:account.id,reason:'manual'},sessionId);return {session_id:sessionId,header:'X-Harbor-Session'};
     })};
     const match=path.match(/^\/api\/admin\/sessions\/([a-zA-Z0-9-]+)$/);if(!match||method!=='PATCH')return null;

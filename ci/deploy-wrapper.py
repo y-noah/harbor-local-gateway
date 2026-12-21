@@ -495,7 +495,12 @@ def deployment_progress(phase,state):
     _DEPLOYMENT_PHASE=phase
     if _STRUCTURED_DEPLOYMENT_ERRORS:print(json.dumps({'event':'harbor_deployment_phase','phase':phase,'state':state,'elapsedMs':max(0,int((time.monotonic()-_DEPLOYMENT_PHASE_STARTED)*1000))}),file=sys.stderr,flush=True)
 
+class DeploymentLockBusy(TimeoutError):
+    pass
+
 def deployment_error(error):
+    if isinstance(error,DeploymentLockBusy):
+        return {'event':'harbor_deployment_failure','phase':'request','code':'deployment_lock_busy','exceptionType':'TimeoutError'}
     value=getattr(error,'deployment_diagnostic',None)
     phase=getattr(error,'host_failure_phase',_DEPLOYMENT_PHASE)
     if phase not in ['request','host_prepare','host_deploy','host_finish','receive_image']:phase=_DEPLOYMENT_PHASE
@@ -518,7 +523,7 @@ IMAGE_STAGE_LOCK_PATH=Path('/run/harbor-gateway-deploy.lock')
 
 @contextlib.contextmanager
 def image_stage_lock():
-    """Wait only before receiving an image; never retry an import operation."""
+    """Wait before image receipt only. Never repeat an import or a deployment."""
     path=IMAGE_STAGE_LOCK_PATH
     for parent in path.parents:
         info=parent.lstat()
@@ -533,17 +538,22 @@ def image_stage_lock():
         deadline=time.monotonic()+IMAGE_STAGE_LOCK_WAIT_SECONDS
         while True:
             unchanged()
-            if time.monotonic()>=deadline:raise TimeoutError('Image stage deployment lock wait expired')
+            if time.monotonic()>=deadline:raise DeploymentLockBusy('Deployment lock wait expired')
             try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:
                 remaining=deadline-time.monotonic()
-                if remaining<=0:raise TimeoutError('Image stage deployment lock wait expired')
+                if remaining<=0:raise DeploymentLockBusy('Deployment lock wait expired')
                 time.sleep(min(.1,remaining))
                 continue
             unchanged()
-            yield
+            yield fd
             break
     finally:os.close(fd)
+
+def deployment_config():
+    info=Path(CONFIG).lstat()
+    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_uid!=0 or stat.S_IMODE(info.st_mode)!=0o600:raise ValueError('Deployment configuration must be root-owned 0600')
+    return json.loads(Path(CONFIG).read_text())
 
 def main():
     global _STRUCTURED_DEPLOYMENT_ERRORS
@@ -552,9 +562,7 @@ def main():
     request=sys.stdin.buffer.readline(4097)
     if len(request)>4096:raise ValueError('Deployment request is too large')
     payload=json.loads(request)
-    info=Path(CONFIG).lstat()
-    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_uid!=0 or stat.S_IMODE(info.st_mode)!=0o600:raise ValueError('Deployment configuration must be root-owned 0600')
-    config=json.loads(Path(CONFIG).read_text())
+    config=deployment_config()
     if not isinstance(payload,dict):raise ValueError('Only a deployment request is allowed')
     # Image staging and legacy deployment retain their existing CLI contract.
     # Structured progress/errors belong only to the explicit installed release.
@@ -597,14 +605,17 @@ def main():
             module.deploy(payload,sys.stdin.buffer,{**globals(),'static_port':config['port']})
         return
     image=validate(payload,config)
-    with open('/run/harbor-gateway-deploy.lock','w') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    with image_stage_lock() as lock_fd:
+        # Recheck root policy after waiting. The storage gate verifies the active
+        # source and its approval ticket under this same descriptor.
+        if json.dumps(deployment_config(),sort_keys=True)!=json.dumps(config,sort_keys=True):
+            raise ValueError('Deployment configuration changed while waiting')
         archive=None
         try:
             deployment_progress('receive_image','started')
             archive,transport=receive_deployment_image(sys.stdin.buffer,payload,config,action)
             deployment_progress('receive_image','completed')
-            result=storage_deployment(config,image,archive,action,lock.fileno())
+            result=storage_deployment(config,image,archive,action,lock_fd)
             if action=='deploy-entry-postgres':result={**result,'wireAction':payload['action'],'effectiveAction':action,'imageTransport':transport}
             if config.get('storage_engine')=='postgres':print(json.dumps({'postgres_deployment':result},sort_keys=True))
         finally:

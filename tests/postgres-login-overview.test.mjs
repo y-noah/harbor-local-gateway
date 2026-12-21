@@ -47,6 +47,7 @@ test('成功登录可复用同份轻量总览，默认和关闭选项保持旧�
  const result=await call('/api/auth/login',{body:{password,includeOverview:true}});assert.equal(result.response.status,200);assert.match(result.response.headers.get('set-cookie'),/HttpOnly/);
  const cookie=result.response.headers.get('set-cookie').split(';')[0],normal=await call('/api/admin/state?view=overview&people=none',{cookie});
  assert.equal(normal.response.status,200);assert.deepEqual(result.value.initialState,normal.value);assert.equal(result.value.initialState.view,'overview');assert.equal(result.value.initialState.memberCount,1);
+ const trends=await call("/api/admin/state?view=overview-trends&people=none",{cookie});assert.equal(trends.response.status,200);assert.equal(trends.value.view,"overview-trends");assert.equal(trends.value.daily.length,8);assert.equal(trends.value.end-trends.value.start,604800000);
  for(const field of ['members','keys','sessions','requests','audit'])assert.deepEqual(result.value.initialState[field],[]);
  assert.equal(JSON.stringify(result.value).includes('不能出现在首屏的员工'),false);
 }));

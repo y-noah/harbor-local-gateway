@@ -8,6 +8,7 @@ import {migrateDepartmentIsolation,createPostgresDepartments} from '../postgres-
 import {createDepartmentScopeIssuer} from '../department-access.mjs';
 import {createPostgresMemberAdmin} from '../postgres-member-admin.mjs';
 import {createPostgresAccountAdmin} from '../postgres-account-admin.mjs';
+import {apiVerificationSessionId} from '../postgres-api-verification.mjs';
 import {createPostgresSessionAdmin} from '../postgres-session-admin.mjs';
 import {createPostgresRouter} from '../postgres-routing.mjs';
 import {createPostgresConsumptionRouting} from '../postgres-consumption-routing.mjs';
@@ -25,6 +26,8 @@ async function fixture(t,{installed=true}={}){
  async function employeeScope(identity=member){if(!installed)return undefined;const key=await store.get('SELECT access_version FROM harbor.keys WHERE id=$1',identity.key_id),owner=await store.get('SELECT access_version FROM harbor.members WHERE id=$1',identity.id),department=await store.get('SELECT version FROM harbor.departments WHERE id=$1',identity.department_id);return issuer.employee({departmentId:identity.department_id,memberId:identity.id,credentialId:identity.key_id,credentialVersion:key.access_version,memberVersion:owner.access_version,departmentVersion:department.version});}
  async function account(source,department=a?.id,patch={}){const id=randomUUID(),quota=JSON.stringify({checked:at,remaining:50,plan:'pro',windows:[{used:50,minutes:10080,reset:at+86400000}]});await store.run("INSERT INTO harbor.accounts(id,name,home,state,auth_mode,api_weight,quota_json"+(installed?',department_id':'')+") VALUES($1,'合成来源账号','synthetic','ready',$2,$3,$4"+(installed?',$5':'')+")",id,source==='api'?'openai_api':'subscription',patch.api_weight??20,quota,...(installed?[department]:[]));return id;}
  const api=await account('api'),subscription=await account('subscription'),otherApi=installed?await account('api',b.id,{api_weight:100}):null,otherSubscription=installed?await account('subscription',b.id):null,router=createPostgresRouter(store,{clock}),consumption=createPostgresConsumptionRouting(store,{router,clock}),policy=createPostgresConsumptionPolicy(store,{clock}),employee=await employeeScope(),payload={model:'gpt-6.1-sol',input:'完整合成上下文'},headers={'thread-id':'same-client-thread'};
+ // The API pool is opt-in. Explicitly enable only the fixture's test pools.
+ for(const scope of installed?[scopeA,scopeB]:[undefined])await router.saveApiKeyAllocation({enabled:true,expected_version:0},{scope});
  const set=async value=>{const prior=await policy.read(member.key_id);return policy.set(member.key_id,{consumption_policy:value,expected_consumption_policy_version:prior.consumption_policy_version},{scope:scopeA});};
  const resolve=(scope=employee,identity=member,head=headers)=>store.transaction(()=>consumption.resolve(identity,payload,head,{scope}));
  return {database,store,issuer,departments,superAdmin,a,b,scopeA,scopeB,member,memberB,created,createdB,employeeScope,employee,api,subscription,otherApi,otherSubscription,router,consumption,set,resolve,payload,headers,at,clock};
@@ -43,19 +46,39 @@ test('候选、会话与部门设置隔离，拒伪造scope和错员工Key及glo
  const view=await router.catalogCandidates({scope:f.employee,policy:'api_only'});assert.deepEqual(view.sources.api.accountIds,[f.api]);
  await f.store.run('UPDATE harbor.accounts SET enabled=0 WHERE id=$1',f.api);await assert.rejects(f.resolve(f.employee,f.member,{'thread-id':'no-local-api'}),{code:'no_account'});
 });
+test('停用 API 时整页都是固定验证会话，下一页的普通会话仍迁移一次', {...optionsTest,timeout:20000},async t=>{
+ const f=await fixture(t),ids=Array.from({length:256},()=>apiVerificationSessionId());
+ const ordinary='zz-last-ordinary';
+ await f.store.run(`INSERT INTO harbor.sessions(id,member_id,account_id,protocol,nightly_enabled,created,updated,department_id)
+   SELECT sid,$2,$3,'responses',0,$4,$4,$5 FROM unnest($1::text[]) sid`,[...ids,ordinary],f.member.id,f.api,f.at,f.a.id);
+ assert.equal((await f.router.disableAccount(f.api,{scope:f.scopeA})).moved,1);
+ const fixed=await f.store.get('SELECT count(*) n FROM harbor.sessions WHERE account_id=$1 AND id=ANY($2::text[]) AND route_version=0',f.api,ids);
+ assert.equal(Number(fixed.n),ids.length);
+ assert.deepEqual(await f.store.get('SELECT account_id,route_version FROM harbor.sessions WHERE id=$1',ordinary),{account_id:f.subscription,route_version:1});
+});
 test('固定API绑定与账号停用迁移只用同部门对象且事务失败不污染其他部门',optionsTest,async t=>{
  const f=await fixture(t),sessions=createPostgresSessionAdmin(f.store,{clock:f.clock}),create=(account,member=f.member,scope=f.scopeA)=>sessions.handle('/api/admin/sessions','POST',{member_id:member.id,account_id:account},{scope});
  await assert.rejects(create(f.otherApi),{code:'department_object_not_found'});await assert.rejects(create(f.api,f.memberB),{code:'department_object_not_found'});
  const fixed=(await create(f.api)).value.session_id;await assert.rejects(sessions.handle('/api/admin/sessions/'+fixed,'PATCH',{account_id:f.otherApi,expected_route_version:0},{scope:f.scopeA}),{code:'department_object_not_found'});
  const replacement=await f.store.get('SELECT * FROM harbor.sessions WHERE id=$1',fixed);assert.equal(replacement.account_id,f.api);
- const accountAdmin=createPostgresAccountAdmin(f.store,{runtime:'/synthetic-no-io',router:f.router,checkApi:async()=>[],checkSubscription:async()=>true,clock:f.clock});t.after(()=>accountAdmin.close());const migrated=await accountAdmin.handle('/api/admin/accounts/'+f.api,'PATCH',{enabled:false},{scope:f.scopeA});assert.equal(migrated.value.moved,1);assert.equal((await f.store.get('SELECT account_id FROM harbor.sessions WHERE id=$1',fixed)).account_id,f.subscription);assert.equal((await f.store.get('SELECT enabled FROM harbor.accounts WHERE id=$1',f.otherApi)).enabled,1);
+ // Ordinary conversations still migrate inside their department. A manual API
+ // verification must not silently count a subscription response as a success.
+ await f.set('api_first');
+ const ordinary=await f.resolve();
+ assert.equal(ordinary.account.id,f.api);
+ const accountAdmin=createPostgresAccountAdmin(f.store,{runtime:'/synthetic-no-io',router:f.router,checkApi:async()=>[],checkSubscription:async()=>true,clock:f.clock});t.after(()=>accountAdmin.close());const migrated=await accountAdmin.handle('/api/admin/accounts/'+f.api,'PATCH',{enabled:false},{scope:f.scopeA});assert.equal(migrated.value.moved,1);
+ assert.equal((await f.store.get('SELECT account_id FROM harbor.sessions WHERE id=$1',ordinary.session.id)).account_id,f.subscription);
+ assert.equal((await f.store.get('SELECT account_id FROM harbor.sessions WHERE id=$1',fixed)).account_id,f.api);
+ assert.equal((await f.store.get('SELECT enabled FROM harbor.accounts WHERE id=$1',f.otherApi)).enabled,1);
  await assert.rejects(f.router.disableAccount(f.subscription,{scope:f.scopeA}),{code:'disable_no_target'});assert.equal((await f.store.get('SELECT enabled FROM harbor.accounts WHERE id=$1',f.subscription)).enabled,1);
 });
 test('真实耗尽备用保持原请求归属且不借其他部门订阅，旧三版本scope恢复后不可派发',optionsTest,async t=>{
  const f=await fixture(t);await f.set('api_first');const route=await f.resolve(),requestId=randomUUID(),attempt={source:'api',account_id:f.api,state:'rejected',usage_known:true,started:f.at,ended:f.at,input:0,output:0,cached:0,error_code:'upstream_quota_exhausted'};
  await f.store.run("INSERT INTO harbor.requests(id,department_id,member_id,key_id,account_id,session_id,route_version,started,status,ip,model,handoff_input,consumption_policy,consumption_policy_version,consumption_source,consumption_fallback,consumption_attempts) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'running','synthetic',$9,'replayable',$10,$11,'api',false,$12::jsonb)",requestId,f.a.id,f.member.id,f.member.key_id,f.api,route.session.id,route.session.route_version,f.at,f.payload.model,route.consumption.consumption_policy,route.consumption.consumption_policy_version,JSON.stringify([attempt]));
  const fallback=()=>f.store.transaction(()=>f.consumption.fallback({member:f.member,payload:f.payload,headers:f.headers,options:{scope:f.employee},requestId,route,error:createApiQuotaRejection(),attempts:0,outputStarted:false,contextReplayable:true}));
- await f.store.run('UPDATE harbor.accounts SET enabled=0 WHERE id=$1',f.subscription);await assert.rejects(fallback(),{code:'no_account'});await f.store.run('UPDATE harbor.accounts SET enabled=1 WHERE id=$1',f.subscription);assert.equal((await fallback()).account.id,f.subscription);assert.equal((await f.store.get('SELECT account_id FROM harbor.requests WHERE id=$1',requestId)).account_id,f.api);
+ await f.store.run('UPDATE harbor.accounts SET enabled=0 WHERE id=$1',f.subscription);await assert.rejects(fallback(),{code:'upstream_quota_exhausted'});
+ assert.equal((await f.store.get('SELECT account_id FROM harbor.sessions WHERE id=$1',route.session.id)).account_id,f.api);
+ await f.store.run('UPDATE harbor.accounts SET enabled=1 WHERE id=$1',f.subscription);assert.equal((await fallback()).account.id,f.subscription);assert.equal((await f.store.get('SELECT account_id FROM harbor.requests WHERE id=$1',requestId)).account_id,f.api);
  await f.store.run('UPDATE harbor.members SET enabled=0 WHERE id=$1',f.member.id);await f.store.run('UPDATE harbor.members SET enabled=1 WHERE id=$1',f.member.id);await assert.rejects(f.resolve(),{code:'department_forbidden'});const fresh=await f.employeeScope();await f.resolve(fresh,f.member,{'thread-id':'fresh'});
  await f.departments.updateDepartment(f.superAdmin,f.a.id,{enabled:false,expected_version:0});await f.departments.updateDepartment(f.superAdmin,f.a.id,{enabled:true,expected_version:1});await assert.rejects(f.resolve(fresh),{code:'department_forbidden'});
  const newest=await f.employeeScope();await f.store.run('UPDATE harbor.keys SET enabled=0 WHERE id=$1',f.member.key_id);await f.store.run('UPDATE harbor.keys SET enabled=1 WHERE id=$1',f.member.key_id);await assert.rejects(f.resolve(newest),{code:'department_forbidden'});

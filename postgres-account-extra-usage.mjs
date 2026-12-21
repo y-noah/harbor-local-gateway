@@ -1,5 +1,5 @@
 import {readExecutionAccount} from './postgres-execution-account.mjs';
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 import {createExtraUsageDepartments} from './postgres-extra-departments.mjs';
 import {codexQuotaDenials} from './codex-entitlements.mjs';
 import {isDeepStrictEqual as equal} from 'node:util';
@@ -39,7 +39,7 @@ export function createPostgresAccountExtraUsage(store,{clock=Date.now,readEntitl
  const audit=async(action,detail)=>createPostgresAudit(store,{clock}).write(await departments.current({lock:true}),{action,detail,at:at(),...(detail.account_id?{subject:{kind:'account',id:detail.account_id}}:detail.request_id?{subject:{kind:'request',id:detail.request_id}}:{})});
  const top=(operation,options)=>{if(store.context.getStore())fail(409,'extra_settlement_requires_top_transaction');return store.transaction(operation,options);};
  const policy=async(lock=false)=>departments.policy({lock});
- async function account(accountId,lock=false,request,executionAccount=false){if(!identifier(accountId))fail(404,'extra_account_not_found');await departments.account(accountId,{lock,request});const row=executionAccount&&store.verifiedExecutionAccounts?await readExecutionAccount(store,accountId,{dispatch:true}):await store.get(accountSql+(lock?' FOR UPDATE':''),accountId);if(!row)fail(404,'extra_account_not_found');return row;}
+ async function account(accountId,lock=false,request,executionAccount=false){if(!identifier(accountId))fail(404,'extra_account_not_found');await departments.account(accountId,{lock,request});const row=executionAccount?await readExecutionAccount(store,accountId,{dispatch:true}):await store.get(accountSql+(lock?' FOR UPDATE':''),accountId);if(!row)fail(404,'extra_account_not_found');return row;}
  async function ledger(accountId){await store.run('INSERT INTO harbor.account_extra_usage(account_id,updated) VALUES($1,$2) ON CONFLICT DO NOTHING',accountId,at());return store.get('SELECT '+columns+' FROM harbor.account_extra_usage WHERE account_id=$1 FOR UPDATE',accountId);}
  const entitlement=accountId=>store.get('SELECT * FROM harbor.account_extra_entitlements WHERE account_id=$1',accountId);
  async function locked(accountId,fn){return store.transaction(async()=>{const global=await policy(true),owner=await account(accountId,true),row=await ledger(accountId),snapshot=await entitlement(accountId);return fn({global,owner,row,snapshot});});}
@@ -125,8 +125,13 @@ export function createPostgresAccountExtraUsage(store,{clock=Date.now,readEntitl
  async function authorizeRequestDispatch(requestId,{prepare,assess,candidateAccountIds,allowExtraLedger=true}={}){
   validateDispatchConfiguration(requestId,{prepare,assess});let callbackCompleted=false;
   try{
-   const grant=await top(async()=>{
-    await lockPostgresRouting(store);
+   const authorize=()=>top(async()=>{
+    try{await lockPostgresRouting(store);}catch(error){
+     if(error.code==='55P03'||error.code==='57014'&&error.message==='canceling statement due to statement timeout'){
+      throw new AppError(503,'Harbor 正在处理其他路由请求，本次尚未发送给模型，请稍后重试','dispatch_routing_busy');
+     }
+     throw error;
+    }
     let request=await store.get('SELECT * FROM harbor.requests WHERE id=$1 FOR NO KEY UPDATE',requestId);if(!request||request.ended!==null||request.status!=='queued')fail(409,'extra_request_no_longer_dispatchable');
     const finalCheck=await prepare(request);request=await store.get('SELECT * FROM harbor.requests WHERE id=$1',requestId);if(!request||request.ended!==null||!['queued','running'].includes(request.status))fail(409,'extra_request_no_longer_dispatchable');
     const global=allowExtraLedger||candidateAccountIds?await policy(true):null;let candidates=[];
@@ -166,10 +171,16 @@ export function createPostgresAccountExtraUsage(store,{clock=Date.now,readEntitl
       await store.run("UPDATE harbor.account_extra_holds SET state='released',settled_at=$1,settlement_source='confirmed_not_dispatched' WHERE request_id=$2",at(),requestId);
      }result={allowed:true,mode:selected.mode,estimated:false};
     }
-    await store.departmentDailyQuota?.reserve(requestId);
     if(typeof finalCheck==='function')finalCheck();await store.run("UPDATE harbor.requests SET status='running',business_status='running' WHERE id=$1",requestId);if(typeof finalCheck==='function')finalCheck();callbackCompleted=true;
     return {...result,mode:selected.mode,account_id:owner.id,identity_epoch:owner.route_epoch,request_id:requestId};
    },{routingTimingStage:'dispatch'});
+   // Only a timeout on the first statement is retryable. The transaction has
+   // rolled back before the second attempt, and no permit has been issued.
+   let grant;
+   try{grant=await authorize();}catch(error){
+    if(error.code!=='dispatch_routing_busy')throw error;
+    grant=await authorize();
+   }
    const permit=Object.freeze(Object.create(null));dispatchPermits.set(permit,{requestId,accountId:grant.account_id,epoch:grant.identity_epoch,extra:grant.mode==='extra',sent:false,consumed:false});return {...grant,permit};
   }catch(error){if(callbackCompleted){const uncertain=new AppError(503,'派发授权提交未能确认，保留预算等待核对','extra_dispatch_commit_unconfirmed');uncertain.dispatchUncertain=true;throw uncertain;}throw error;}
  }

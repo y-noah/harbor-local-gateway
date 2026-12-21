@@ -4,7 +4,7 @@ import {constants} from 'node:fs';
 import {verifyReceiverProtectedRecoveryDirectory} from './storage-receiver-candidate-files.mjs';
 import {join,resolve,dirname} from 'node:path';
 import {randomBytes,createHash} from 'node:crypto';
-import {backupMachineIdentity,copyBackupCipher,digestBackupCipher,handoffFiles,validHandoffPath} from './postgres-backup-handoff.mjs';
+import {backupMachineIdentity,copyBackupCipher,digestBackupCipher,handoffFiles,validHandoffPath} from './postgres-backup-handoff-files.mjs';
 import {artifactKey,readManifest,digestFile,canonical,transferError} from './migration-artifacts.mjs';
 const receivers=new WeakMap(),fail=code=>{throw transferError(code);},same=(a,b)=>canonical(a)===canonical(b);
 function freeze(value){if(value&&typeof value==='object'&&!Buffer.isBuffer(value)){for(const child of Object.values(value))freeze(child);Object.freeze(value);}return value;}

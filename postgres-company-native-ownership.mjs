@@ -4,7 +4,7 @@ import {companyAccountCustody,companyAccountCustodySetting} from './postgres-com
 import {switchCustodyGrantContract} from './postgres-company-custody-transition.mjs';
 import {installCompanyAccountOwnershipHistory,verifyCompanyPoolSchema} from './postgres-company-pool-schema.mjs';
 import {postgresGatewayLock} from './postgres-company-credentials.mjs';
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 import {PostgresStore} from './postgres-store.mjs';
 
 const receiptSetting='operator.company-native-accounts';

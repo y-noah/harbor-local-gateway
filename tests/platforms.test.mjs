@@ -145,6 +145,7 @@ test('R1 Qoder normalized total already includes cache reads and writes',()=>{
   assert.deepEqual(qoderCounts({input_tokens:60,output_tokens:5,cache_read_input_tokens:20,cache_creation_input_tokens:30}),{input:60,output:5,cached:20,usageKnown:true});
   assert.equal(qoderCounts({input_tokens:10,output_tokens:5,cache_read_input_tokens:20,cache_creation_input_tokens:30}).usageKnown,false);
   assert.equal(qoderCounts({input_tokens:10,output_tokens:5,cache_read_input_tokens:-1}).usageKnown,false);
+  assert.equal(qoderCounts({input_tokens:10,output_tokens:5,total_tokens:99}).usageKnown,false);
 });
 test('R1 official normalized Qoder counters preserve exact USD and do not reject below the ceiling',async t=>{
   const root=mkdtempSync(join(tmpdir(),'harbor-qoder-inclusive-'));t.after(()=>rmSync(root,{recursive:true,force:true}));const binary=join(root,'qoder');
@@ -209,4 +210,75 @@ test('WorkBuddy refresh is single-flight and revoked Key is rechecked before dis
 
 test('WorkBuddy incremental text observation preserves Unicode across byte splits and observer failures do not affect usage',async()=>{
  const frame=value=>'data: '+JSON.stringify(value)+'\r\n\r\n',raw=Buffer.from(frame({choices:[{index:0,delta:{content:'中文 🍋'}}]})+frame({model:'example-model',choices:[{index:0,finish_reason:'stop'}],usage:{prompt_tokens:100,completion_tokens:20}})+'data: [DONE]\r\n\r\n'),seen=[],transport=createPlatformTransport({fetchImpl:async()=>new Response(new ReadableStream({start(controller){for(let at=0;at<raw.length;at+=2)controller.enqueue(raw.subarray(at,at+2));controller.close();}}))});const result=await transport.run({kind:'workbuddy'},{accessToken:'synthetic'},{model:'workbuddy/example-model',messages:payload.messages},undefined,{onText:text=>{seen.push(text);throw Error('synthetic observer failure');}});assert.deepEqual(seen,['中文 🍋']);assert.equal(result.text,'中文 🍋');assert.equal(result.input,100);assert.equal(result.usageKnown,true);
+});
+
+for(const kind of ['qwen','deepseek'])test(kind+' 非文本异常保留合法用量和实际模型，未确认计量保持未知',async t=>{
+ const usage={prompt_tokens:10,completion_tokens:3,prompt_tokens_details:{cached_tokens:2}},model=kind+'/actual-model';
+ let reply;
+ const app=await fixture(t,{upstream:(req,res)=>req.url.endsWith('/models')?compatible(req,res):send(res,reply)}),id=await app.create(kind);
+ assert.equal((await app.check(id)).status,200);
+ for(const [choice,reported,known] of [
+  [{message:{content:null},finish_reason:'stop'},usage,true],
+  [{message:{content:'',tool_calls:[{type:'function'}]},finish_reason:'tool_calls'},usage,true],
+  [{message:{content:'partial'}},usage,true],
+  [{message:{content:null},finish_reason:'stop'},{...usage,prompt_tokens_details:{cached_tokens:11}},false],
+  [{message:{content:null},finish_reason:'stop'},{...usage,total_tokens:111},false],
+  [{message:{content:null},finish_reason:'stop'},undefined,false]
+ ]){
+  reply={model:'actual-model',choices:[choice],usage:reported};
+  const result=await app.chat({model:kind+'/example-model'});
+  assert.equal(result.status,502);assert.doesNotMatch(JSON.stringify(result.body),/actual-model|partial/);
+  const row=app.store.get('SELECT status,usage_unknown,billing_model,input,output,cached FROM requests ORDER BY rowid DESC LIMIT 1');
+  assert.deepEqual([row.status,row.usage_unknown,row.input,row.output,row.cached],known?['failed',0,10,3,2]:['unknown',1,0,0,0]);
+  if(known)assert.equal(row.billing_model,model);
+ }
+ assert.equal(app.store.get('SELECT used FROM keys WHERE id=?',app.member.keyId).used,39);
+});
+
+test('WorkBuddy 成功和异常都只保留最后输出之后有完成标记的计量',async()=>{
+ const usage={prompt_tokens:10,completion_tokens:3},meter={usage,choices:[]};
+ const delta={model:'actual',choices:[{index:0,delta:{content:'合成文本'}}]};
+ const end={choices:[{index:0,finish_reason:'stop'}]};
+ for(const [events,known] of [
+  [[delta,meter,delta,end],false],[[delta,{...end,usage}],true],[[delta,end,meter,meter],true],
+  [[delta,end,meter,delta,end],false],[[delta,end,meter,delta,end,meter],true],
+  [[delta,end,meter,{usage:{...usage,prompt_tokens:-1}}],false]
+ ]){
+  for(const done of [true,false]){
+   const stream=events.map(event=>'data: '+JSON.stringify(event)+'\n\n').join('')+(done?'data: [DONE]\n\n':'');
+   const transport=createPlatformTransport({fetchImpl:async()=>new Response(stream)});
+   const call=transport.run({kind:'workbuddy'},{accessToken:'synthetic'},{...payload,model:'workbuddy/example-model'});
+   const result=await call.catch(error=>error);
+   assert.equal(result instanceof Error,!done);assert.equal(result.usageKnown===true,known);
+   if(known)assert.deepEqual([result.input,result.output,result.cached,result.actualModel],[10,3,0,'workbuddy/actual']);
+  }
+ }
+});
+
+test('Qoder 非文本 CLI 回执只保留已确认计量，掩码零值仍未知',{skip:process.platform==='win32'},async t=>{
+ const root=mkdtempSync(join(tmpdir(),'harbor-qoder-nontext-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+ const binary=join(root,'qoder'),transport=createPlatformTransport({qoderBinary:binary});
+ for(const known of [true,false]){
+  const reply={is_error:true,model:'actual',usage:{input_tokens:known?10:0,output_tokens:known?3:0}};
+  writeFileSync(binary,'#!/usr/bin/env node\nprocess.stdin.resume();process.stdin.on("end",()=>console.log(JSON.stringify('+JSON.stringify(reply)+')));\n',{mode:0o700});
+  await assert.rejects(transport.run({kind:'qoder'},{token:'synthetic'},{...payload,model:'qoder/name-'+Buffer.from('Performance').toString('base64url')}),error=>{
+   assert.equal(error.status,502);assert.equal(error.usageKnown===true,known);
+   if(known)assert.deepEqual([error.input,error.output,error.cached,error.actualModel],[10,3,0,'qoder/actual']);
+   return true;
+  });
+ }
+});
+
+test('WorkBuddy 结束标记后的额外计数不能覆盖已确认计量',async()=>{
+ const frame=value=>'data: '+JSON.stringify(value)+'\n\n';
+ const usage={prompt_tokens:10,completion_tokens:3,total_tokens:13};
+ const stream=frame({model:'actual',choices:[{index:0,finish_reason:'stop'}],usage})+'data: [DONE]\n\n'+
+  frame({model:'other',choices:[],usage:{prompt_tokens:90,completion_tokens:91}});
+ const transport=createPlatformTransport({fetchImpl:async()=>new Response(stream)});
+ const call=client=>client.run({kind:'workbuddy'},{accessToken:'synthetic'},{...payload,model:'workbuddy/example-model'});
+ const result=await call(transport);
+ assert.deepEqual([result.input,result.output,result.actualModel],[10,3,'workbuddy/actual']);
+ const interrupted=stream.split('data: [DONE]')[0]+frame({error:{code:'synthetic'},usage:{prompt_tokens:99,completion_tokens:99}});
+ await assert.rejects(call(createPlatformTransport({fetchImpl:async()=>new Response(interrupted)})),
+  {usageKnown:true,input:10,output:3,actualModel:'workbuddy/actual'});
 });

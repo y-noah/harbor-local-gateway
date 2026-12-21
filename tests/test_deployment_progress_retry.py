@@ -108,6 +108,30 @@ class DeploymentProgressRetryTests(unittest.TestCase):
     fixed.touch();self.assertEqual(u.supervised_upgrade(entry,{'deploymentId':IDENTIFIER},operation,resume_source=lambda _: {'source':'same'}),registry.PROOF)
     self.assertEqual(json.loads(statefile.read_text()),{});self.assertEqual(len(list((Path(directory)/'registered').glob('*-failed-*.json'))),1)
 
+ def test_installed_release_retries_only_exact_legacy_prelock_refusal(self):
+  with tempfile.TemporaryDirectory() as directory:
+   root=Path(directory);ssh=root/'ssh';calls=root/'calls'
+   ssh.write_text("""#!/bin/sh
+cat >> "$CALLS"
+if [ "$VARIANT" = short ] && [ "$(wc -l < "$CALLS")" -gt 1 ]; then exit 0; fi
+if [ "$VARIANT" = started ]; then echo '{"event":"harbor_deployment_phase","phase":"receive_image","state":"started"}' >&2; fi
+if [ "$VARIANT" = stdout ]; then echo 'partial result'; fi
+echo "$ERROR" >&2
+exit "$STATUS"
+""");ssh.chmod(0o700)
+   (root/'sleep').write_text('#!/bin/sh\nexit 0\n');(root/'sleep').chmod(0o700)
+   image='registry.test/harbor/harbor-local-gateway:'+'a'*40
+   busy=w.deployment_error(BlockingIOError());busy['phase']='request'
+   for variant,diagnostic,rc,n in [
+    ('short',busy,0,2),('long',busy,1,3),('started',busy,1,1),('stdout',busy,1,1),
+    ('lost',busy,255,1),('other',{**busy,'phase':'host_prepare'},1,1),
+    ('timeout',w.deployment_error(w.DeploymentLockBusy()),1,1),('gate',{**busy,'exceptionType':'ValueError'},1,1)]:
+    with self.subTest(variant=variant):
+     calls.write_text('')
+     result=subprocess.run(['bash',str(ROOT/'ci/deploy-entry-installed.sh')],env={**os.environ,'PATH':directory+':'+os.environ['PATH'],'CALLS':str(calls),'VARIANT':variant,'STATUS':str(rc or 1),'ERROR':json.dumps(diagnostic,sort_keys=True),'HARBOR_ENTRY_INSTALLED_RELEASE':'1','DEPLOY_HOST':'gateway.test','ENTRY_INSTALLED_IMAGE':image,'HARBOR_REGISTRY_HOST':'registry.test','HARBOR_PROJECT':'harbor','CI_PROJECT_NAME':'harbor-local-gateway'},text=True,capture_output=True,timeout=5)
+     self.assertEqual(result.returncode,rc,result.stderr)
+     self.assertEqual([json.loads(line) for line in calls.read_text().splitlines()],[{'action':'deploy-entry-postgres','image':image}]*n)
+     if variant=='long':self.assertIn('deployment_lock_busy',result.stderr)
  def test_final_installed_ssh_payload_is_executed_and_exact(self):
   with tempfile.TemporaryDirectory() as directory:
    root=Path(directory);ssh=root/'ssh';ssh.write_text('#!/bin/sh\ncat > "$PAYLOAD"\n');ssh.chmod(0o700)

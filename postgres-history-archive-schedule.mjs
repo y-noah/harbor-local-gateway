@@ -1,5 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {AppError} from './store.mjs';
+import {readArchiveExecution} from './postgres-history-archive-status.mjs';
 
 const dayMs=86400000;
 const minuteMs=60000;
@@ -47,7 +48,7 @@ export function createHistoryArchiveSchedule(store,{clock=Date.now}={}){
     const at=clock();
     const next=settings.enabled?lastArchiveSlot(at,settings)+7*dayMs:null;
     return {settings:{...settings,cutoff_days:await relativeDays(kind,settings)},runs:runs.map(run=>({...run,protected_from:archiveUsageCutoff(run.scheduled_at??run.created_at,run.scheduled_at??run.created_at)})),
-      next,preview:{at,protected_from:archiveUsageCutoff(at,at)}};
+      next,preview:{at,protected_from:archiveUsageCutoff(at,at)},execution:await readArchiveExecution(store,kind)};
   }
   async function save(kind,input){
     ready();validKind(kind);writable(kind);
@@ -82,7 +83,8 @@ export function createHistoryArchiveSchedule(store,{clock=Date.now}={}){
       const existing=await store.get(`SELECT * FROM harbor.history_archive_runs
         WHERE kind=$1 AND status IN ('pending','running') AND ($2::bigint IS NULL OR cutoff_at=$2)
         ORDER BY created_at DESC LIMIT 1`,kind,validCutoff(cutoff,now));
-      return existing??create(kind,{mode:'manual',cutoff:cutoff??now,scheduledAt:null,now});
+      const run=existing??await create(kind,{mode:'manual',cutoff:cutoff??now,scheduledAt:null,now});
+      return {...run,reused:!!existing,requested_effective_cutoff_at:archiveUsageCutoff(cutoff??now,now)};
     });
   }
   async function due(kind){

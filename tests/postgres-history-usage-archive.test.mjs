@@ -10,6 +10,9 @@ import {migrateDepartmentDailyQuota} from '../postgres-department-daily-quota.mj
 import {migrateDepartmentIsolation} from '../postgres-departments.mjs';
 import {installHistoryArchive,verifyHistoryArchive} from '../postgres-history-archive.mjs';
 import {archiveUsageRequest} from '../postgres-history-usage-archive.mjs';
+import {createHistoryArchiveWorker} from '../postgres-history-archive-worker.mjs';
+import {createHistoryArchiveSchedule} from '../postgres-history-archive-schedule.mjs';
+import {migrateUsageRollups,reconcileUsageRollups} from '../postgres-usage-rollups.mjs';
 import {transferMemberDepartment} from '../postgres-member-department-transfer.mjs';
 import {PostgresStore} from '../postgres-store.mjs';
 import {createPrivatePostgres} from '../tools/capacity/owned-runtime.mjs';
@@ -120,4 +123,55 @@ for(const oldLayout of [true,false])test(
   assert.deepEqual(await store.get("SELECT input,synthetic_future_fact FROM harbor.requests WHERE id='unknown'"),
    {input:19,synthetic_future_fact:'must survive'});
   assert.equal((await store.get("SELECT total_atoms::text total FROM harbor.request_prices WHERE request_id='unknown'")).total,amount);
+ });
+
+test('同库归档保留两类人工核价和后续正常价格，遇到行锁重试后封存整小时',
+ {skip:!binDirectory?'需独立 PostgreSQL 18':false,timeout:30000},async t=>{
+  const lab=await createPrivatePostgres({binDirectory,libraryDirectory});
+  const store=new PostgresStore({connection:lab.connection}),runtime=new PostgresStore({connection:lab.connection});
+  t.after(async()=>{await Promise.all([store.close(),runtime.close()]);await lab.close();});
+  const tablespace=join(lab.directory,'archive');
+  await mkdir(tablespace,{mode:0o700});
+  await store.query("CREATE TABLESPACE harbor_history_hdd LOCATION '"+tablespace.replaceAll("'","''")+"'");
+  await store.migrate({recordingContextIndex:true});
+  const runtimeRole=await createUsageRollupRuntime(store);
+  await migrateUsageRollups(store,{apply:true,runtimeRole});
+  await installHistoryArchive(store,{runtimeRole});
+  runtime.historyArchive=await verifyHistoryArchive(store);
+  let now=Date.parse('2026-12-13T12:00:00Z');
+  const clock=()=>now,hour=now-10*86400000;
+  await store.run("INSERT INTO harbor.members(id,name,created) VALUES('member','synthetic',$1)",hour);
+  await store.run("INSERT INTO harbor.pricing_versions VALUES('price',$1,'{}')",hour);
+  for(const [state,ended,amount] of [['missing',hour-3,null],['pending',hour-2,null],['unknown_state',hour-1,null],
+    ['manual',hour+1,'900719925474099312345'],['legacy_manual',hour+2,null],['priced',hour+3,'12345']]){
+   const manual=state==='manual'||state==='legacy_manual';
+   await store.run(`INSERT INTO harbor.requests(id,member_id,started,ended,status,ip,price_version,manual_cost_atoms)
+    VALUES($1,'member',$2,$2,$3,'synthetic','price',$4)`,state,ended,manual?'reconciled':'ok',manual?amount:null);
+   if(state==='missing')continue;
+   await store.run(`INSERT INTO harbor.request_prices(request_id,state,revision,total_atoms,adjustment_atoms,measured_at)
+    VALUES($1,$1,'price',$2,$3,$4)`,state,amount,manual?amount:null,ended);
+  }
+  assert.equal(await archiveUsageRequest(runtime,'missing',{cutoff:hour,now}),null);
+  const original=await store.all('SELECT * FROM harbor.usage_hour_buckets WHERE hour_at=$1 ORDER BY bucket_key',hour);
+  const prices=await store.all('SELECT * FROM harbor.request_prices WHERE measured_at>=$1 ORDER BY request_id',hour);
+  const run=await createHistoryArchiveSchedule(runtime,{clock}).manual('usage');
+  const worker=createHistoryArchiveWorker(runtime,{clock});
+  const step=()=>runtime.transaction(async()=>{
+   await runtime.query('SET LOCAL ROLE '+runtimeRole);
+   return worker.step();
+  });
+  const progress=()=>store.get('SELECT status,usage_rows,summary_rows,error_code FROM harbor.history_archive_runs WHERE id=$1',run.id);
+  await store.transaction(async()=>{
+   await store.query("SELECT id FROM harbor.requests WHERE id='manual' FOR UPDATE");
+   assert.equal((await step()).state,'deferred');
+   assert.equal((await progress()).error_code,'archive_temporarily_busy');
+  });
+  now+=31000;
+  for(let i=0;i<8;i++)if((await step()).state==='completed')break;
+  assert.deepEqual(await progress(),{status:'completed',usage_rows:3,summary_rows:original.length,error_code:null});
+  assert.equal(original.length,3);
+  assert.deepEqual(await store.all('SELECT * FROM harbor.archive_request_prices ORDER BY request_id'),prices);
+  assert.deepEqual(await store.all('SELECT * FROM harbor.archive_usage_hour_buckets ORDER BY bucket_key'),original);
+  assert.deepEqual(await store.all('SELECT state FROM harbor.request_prices ORDER BY state'),[{state:'pending'},{state:'unknown_state'}]);
+  assert.equal((await reconcileUsageRollups(store)).valid,true);
  });

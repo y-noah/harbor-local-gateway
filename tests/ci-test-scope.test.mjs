@@ -112,18 +112,18 @@ test('partition and PG runners propagate failing suites and termination signals'
  }
 });
 
-test('CI keeps five hard image prerequisites, candidate verification and manual release while receipts follow successful scripts',()=>{
+test('CI requires test evidence on normal releases and permits authorized image-only staging',()=>{
  const text=readFileSync(new URL('../.gitlab-ci.yml',import.meta.url),'utf8');
  const job = name => text.slice(text.indexOf('\n'+name+':')+1).split(/\n(?=[a-zA-Z_][\w]*:)/)[0];
  const image = job('image_gateway');
  for (const prerequisite of [...jobs, 'verify_test_scope']) {
-  assert.match(image, new RegExp('^    - '+prerequisite+'$', 'm'));
+  assert.ok(image.includes('    - job: '+prerequisite+'\n      optional: true\n'));
  }
- assert.match(image,/^  needs:\n(?:    - [a-z_]+\n){6}  before_script:/m);
+ assert.ok(image.includes('test -s .ci-test-scope/verification.json'));
  assert.match(image,/CI_COMMIT_REF_PROTECTED == "true"'\n      needs: \[\]/);
  assert.match(job('deploy_gateway_testing'),/needs: \[image_gateway, verify_postgres_candidate\]/);
  const staging = job('prepare_gateway_image_testing');
- assert.match(staging,/^  needs:\n    - job: image_gateway\n      artifacts: true\n    - job: verify_postgres_candidate\n      artifacts: false\n  rules:/m);
+ assert.match(staging,/^  needs:\n    - job: image_gateway\n      artifacts: true\n    - job: verify_postgres_candidate\n      artifacts: false\n      optional: true\n  rules:/m);
  assert.match(staging,/CI_COMMIT_REF_PROTECTED == "true"'\n      when: manual\n      needs:\n        - job: image_gateway\n          artifacts: true/);
  assert.match(text,/GIT_DEPTH: "0"/);
  for(const name of jobs){const block=text.slice(text.indexOf('\n'+name+':')+1).split(/\n(?=[a-zA-Z_][\w]*:)/)[0];assert.match(block,/test-scope\.mjs (?:guard-)?executed/);assert.match(block,new RegExp('\\.ci-test-scope/'+name+'\\.json'));}

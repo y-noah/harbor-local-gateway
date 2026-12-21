@@ -288,7 +288,11 @@ test('两套 PostgreSQL 独立提交，归档写入成功后可从主库回滚�
   const schedules=createHistoryArchiveSchedule(primary,{clock});
   const run=await schedules.manual('body',bodyCutoff);
   workerNow++;
-  assert.equal((await schedules.manual('body')).id,run.id);
+  const reused=await schedules.manual('body');
+  assert.equal(reused.id,run.id);
+  assert.equal(reused.reused,true);
+  assert.equal(reused.requested_effective_cutoff_at,workerNow-7*86400000);
+  assert.equal(reused.effective_cutoff_at,bodyCutoff);
   assert.equal(run.cutoff_at,bodyCutoff);
   assert.equal((await schedules.read('usage')).settings.enabled,false);
   const worker=createHistoryArchiveWorker(primary,{clock});
@@ -331,16 +335,18 @@ test('两套 PostgreSQL 独立提交，归档写入成功后可从主库回滚�
     assert.equal(options.cutoff,bodyCutoff);
     if(interrupt)assert.deepEqual(await worker.step(),{state:'busy'});
     const response=await realMove(candidate,options);
-    if(interrupt){interrupt=false;throw Error('模拟在更新任务进度前中断');}
+    if(interrupt){interrupt=false;throw Error('模拟热库提交后丢失回执');}
     return response;
   };
   const realMove=createHistoryRecordingTransfer(transfer,{clock:()=>now}).move;
-  assert.equal((await worker.step()).state,'retry');
+  assert.equal((await worker.step()).state,'superseded');
   assert.ok(await transfer.locate('recording',id));
-  assert.equal((await schedules.read('body')).runs[0].recordings,0);
+  const committedRecording=(await schedules.read('body')).runs[0];
+  assert.equal(committedRecording.recordings,1);
+  assert.equal(committedRecording.cursor_id,id);
+  assert.equal(committedRecording.candidate_id,null);
   workerNow+=30000;
   const resumed=createHistoryArchiveWorker(primary,{clock});
-  assert.equal((await resumed.step()).state,'running');
   assert.equal((await resumed.step()).state,'running');
   // In the sparse case the worker must find the real object without
   // scanning the earlier hot-only objects.
@@ -1177,4 +1183,328 @@ test('维护安装拒绝活动网关，受限角色可归档，冷库离线不�
     assert.equal((await hot.runtime.get("SELECT id FROM harbor.members WHERE id='recent'")).id,'recent');
     await assert.rejects(hot.runtime.historySearchTransfer.read('recording','old'),{code:'history_archive_unavailable',status:503});
   }finally{await external.close();}
+});
+
+test('归档按页扫描，超时任务让出队列，重启后从原位置继续且保留不完整小时', {
+  skip:!bin?'需本机 PostgreSQL 18':false,timeout:30000
+},async t=>{
+  const lab=await createPrivatePostgres({binDirectory:bin,libraryDirectory:process.env.HARBOR_CAPACITY_PG_LIB});
+  const db=new PostgresStore({connection:lab.connection});
+  t.after(async()=>{await db.close();await lab.close();});
+  await db.migrate({recordingContextIndex:true});
+  await db.query(`CREATE SCHEMA harbor_history;
+    CREATE TABLE harbor_history.binding(id int);
+    CREATE TABLE harbor_history.locations(kind text,source_id text,PRIMARY KEY(kind,source_id))`);
+  await installExternalHistoryArchiveControl(db);
+  const hour=3600000,start=now-300*hour,cutoff=start+100*hour+500;
+  let tick=now;
+  const moved=[];
+  db.historyRecordingTransfer={move(){assert.fail('未就绪的正文不能归档');}};
+  db.historyContextTransfer={};
+  db.historyUsageTransfer={
+    async moveHour(at){
+      moved.push(at);
+      return {state:'moved',buckets:1};
+    },
+    async moveRequest(id){
+      assert.equal(id,'z-last');
+      await db.run("INSERT INTO harbor_history.locations VALUES('request',$1)",id);
+      return {state:'moved'};
+    }
+  };
+  const clock=()=>tick;
+  const step=()=>createHistoryArchiveWorker(db,{clock}).step({schedule:false});
+  const schedule=createHistoryArchiveSchedule(db,{clock});
+  const old=await schedule.manual('usage',cutoff);
+  await db.run("UPDATE harbor.history_archive_runs SET phase='hours',status='running',usage_rows=600 WHERE id=$1",old.id);
+  tick++;
+  const body=await schedule.manual('body',cutoff);
+  tick++;
+  const usage=await schedule.manual('usage',cutoff+1);
+  await db.run(`INSERT INTO harbor.requests(id,started,ended,status,ip,recording_state)
+    SELECT 'page-'||i,$1,$1,'ok','synthetic','complete' FROM generate_series(1,600) i`,start);
+  await db.query("INSERT INTO harbor_history.locations SELECT 'request',id FROM harbor.requests");
+  await db.run("INSERT INTO harbor_history.locations VALUES('hour',$1)",String(start));
+  await db.run(`INSERT INTO harbor.requests(id,started,ended,status,ip)
+    VALUES('z-last',$1,$1,'ok','synthetic'),('future',$2,$2,'ok','synthetic'),
+      ('middle',$3,$3,'ok','synthetic'),('later',$4,$4,'ok','synthetic')`,
+    start,start+100*hour,start+48*hour,start+99*hour);
+  await db.query("INSERT INTO harbor_history.locations VALUES('request','middle'),('request','later'),('request','future')");
+  const read=id=>db.get('SELECT * FROM harbor.history_archive_runs WHERE id=$1',id);
+  const get=db.get.bind(db);
+  db.get=async(sql,...args)=>{
+    if(sql.includes('FROM harbor.requests')){
+      await db.query("SET LOCAL statement_timeout='5ms'");
+      await db.query('SELECT pg_sleep(0.1)');
+    }
+    return get(sql,...args);
+  };
+  try{assert.deepEqual(await step(),{state:'retry',id:old.id});}
+  finally{db.get=get;}
+  const retry=await read(old.id);
+  assert.equal(retry.cursor_at,null);
+  assert.equal(retry.attempts,1);
+  assert.equal(retry.error_code,'archive_temporarily_busy');
+  assert.equal(retry.retry_after,tick+30000);
+  assert.equal(retry.claim_token,null);
+  tick++;
+  assert.equal((await step()).id,body.id);
+  assert.equal((await read(body.id)).cursor_at,start);
+  tick++;
+  assert.equal((await step()).id,usage.id);
+  assert.equal((await read(usage.id)).cursor_at,start);
+  await db.run("UPDATE harbor.history_archive_runs SET retry_after=$1 WHERE id=$2",now+90000,body.id);
+  tick++;
+  assert.equal((await step()).id,usage.id);
+  assert.equal((await read(usage.id)).usage_rows,1);
+  await db.run("UPDATE harbor.history_archive_runs SET retry_after=$1 WHERE id=$2",now+90000,usage.id);
+  tick=retry.retry_after;
+  assert.equal((await step()).state,'running');
+  const page=await read(old.id);
+  assert.equal(page.cursor_at,start+47*hour);
+  assert.equal(page.error_code,null);
+  assert.equal(page.usage_rows,600);
+  assert.equal(page.summary_rows,0);
+  assert.equal((await step()).state,'running');
+  assert.equal((await step()).state,'running');
+  assert.equal((await step()).state,'completed');
+  assert.deepEqual(moved,[start+48*hour,start+99*hour]);
+  assert.equal((await read(old.id)).summary_rows,2);
+});
+
+test('冷库小批归档逐条校验，热库失败整批回滚，重启按单条续传', {
+  skip:!bin?'需本机 PostgreSQL 18':false,timeout:30000
+},async t=>{
+  const open=async()=>{
+    const lab=await createPrivatePostgres({binDirectory:bin,libraryDirectory:process.env.HARBOR_CAPACITY_PG_LIB});
+    const db=new PostgresStore({connection:lab.connection});
+    t.after(async()=>{await db.close();await lab.close();});
+    return db;
+  };
+  const primary=await open(),cold=await open();
+  let tick=now;
+  const clock=()=>tick;
+  await primary.migrate({recordingContextIndex:true});
+  await installHistoryArchiveTransfer(primary,cold);
+  await installHistoryContextLocations(primary);
+  await installExternalHistoryArchiveControl(primary);
+  const transfer=await createHistoryArchiveTransfer(primary,cold,{clock});
+  primary.historyUsageTransfer=createHistoryUsageTransfer(transfer,{clock,primary});
+  primary.historyRecordingTransfer=createHistoryRecordingTransfer(transfer,{clock});
+  primary.historyContextTransfer={};
+  const schedules=createHistoryArchiveSchedule(primary,{clock});
+  const cutoff=archiveUsageCutoff(now,now)-1000;
+  const key=randomBytes(32),crypto=createRecordingIndexCrypto(key);
+  const recordings=new RecordingStore(primary,{encryptionKey:key,clock});
+  await primary.run("INSERT INTO harbor.members(id,name,created) VALUES('batch','合成员工',$1)",cutoff-2);
+  for(let i=1;i<=20;i++){
+    const id='batch-'+String(i).padStart(2,'0');
+    await primary.run(`INSERT INTO harbor.requests(id,member_id,started,ended,status,ip,input)
+      VALUES($1,'batch',$2,$2,'ok','synthetic',$3)`,id,cutoff-1,i);
+    await recordings.start(id);
+    await recordings.append(id,[{sourceKey:'user',kind:'user',provenance:'client',content:{text:id}}]);
+    await recordings.finish(id,{state:'complete'});
+    const work=await primary.get('UPDATE harbor.recording_work SET indexed_revision=revision WHERE request_id=$1 RETURNING revision',id);
+    await primary.run("INSERT INTO harbor.recording_documents VALUES($1,$2,1,$3,'complete','uncertain',$4,0,0,$5)",
+      id,work.revision,now,now+86400000,crypto.keyVersion);
+  }
+  const step=(canMove)=>createHistoryArchiveWorker(primary,{clock,batchSize:10,canMove}).step({schedule:false});
+  const stats=kind=>cold.get('SELECT count(*)::int rows,count(distinct xmin::text)::int commits FROM harbor_cold.material WHERE kind=$1',kind);
+  const body=await schedules.manual('body',cutoff);
+  assert.equal((await step()).state,'running');
+  assert.deepEqual(await stats('recording'),{rows:10,commits:1});
+  assert.deepEqual(await primary.get('SELECT recordings,cursor_id FROM harbor.history_archive_runs WHERE id=$1',body.id),
+    {recordings:10,cursor_id:'batch-10'});
+  assert.equal((await recordings.read('batch-03')).events.length,1);
+  let checks=0;
+  await step(()=>++checks<=2);
+  assert.deepEqual(await stats('recording'),{rows:12,commits:2});
+  for(let i=0;i<8;i++)if((await step()).state==="completed")break;
+  assert.deepEqual(await stats("recording"),{rows:20,commits:3});
+  assert.equal((await primary.get("SELECT status FROM harbor.history_archive_runs WHERE id=$1",body.id)).status,"completed");
+  const run=await schedules.manual('usage',cutoff);
+  const progress=()=>primary.get('SELECT usage_rows,cursor_id FROM harbor.history_archive_runs WHERE id=$1',run.id);
+  const original=primary.run.bind(primary);
+  primary.run=async(sql,...args)=>{
+    if(sql.includes('DELETE FROM harbor.request_prices')&&args[0]==='batch-02')
+      throw Object.assign(new Error('busy'),{code:'55P03'});
+    return original(sql,...args);
+  };
+  assert.equal((await step()).state,'retry');
+  primary.run=original;
+  assert.deepEqual(await stats('request'),{rows:10,commits:1});
+  assert.deepEqual(await progress(),{usage_rows:0,cursor_id:null});
+  assert.equal((await primary.get('SELECT sum(input)::int n FROM harbor.requests')).n,210);
+  tick+=31000;
+  await step();
+  assert.deepEqual(await progress(),{usage_rows:1,cursor_id:'batch-01'});
+  await step();
+  await step();
+  assert.deepEqual(await progress(),{usage_rows:20,cursor_id:'batch-20'});
+  assert.equal((await stats('request')).rows,20);
+  for(let i=1;i<=20;i++)assert.equal(JSON.parse((await transfer.read('request','batch-'+String(i).padStart(2,'0'))).toString()).request.input,i);
+});
+
+test('共享上下文批量落冷库、逐条发布，续跑时不越过引用变化或已失效租约', {
+  skip:!bin?'需本机 PostgreSQL 18':false,timeout:60000
+},async t=>{
+  const open=async()=>{
+    const lab=await createPrivatePostgres({binDirectory:bin,libraryDirectory:process.env.HARBOR_CAPACITY_PG_LIB});
+    const db=new PostgresStore({connection:lab.connection,poolSize:4});
+    t.after(async()=>{await db.close();await lab.close();});
+    return db;
+  };
+  const hot=await open(),cold=await open(),cutoff=archiveUsageCutoff(now,now)-1000;
+  let tick=now;
+  const clock=()=>tick;
+  await hot.migrate({recordingContextIndex:true});
+  await installHistoryArchiveTransfer(hot,cold);
+  await installHistoryContextLocations(hot);
+  await installExternalHistoryArchiveControl(hot);
+  const transfer=await createHistoryArchiveTransfer(hot,cold,{clock});
+  hot.historyRecordingTransfer=createHistoryRecordingTransfer(transfer,{clock});
+  hot.historyContextTransfer=createHistoryContextTransfer(transfer);
+  const key=randomBytes(32),crypto=createRecordingIndexCrypto(key);
+  const contexts=new RecordingContextStore(hot,{encryptionKey:key,clock});
+  await hot.run("INSERT INTO harbor.members(id,name,created) VALUES('batch','合成员工',$1)",cutoff-2);
+  for(const [id,at,n] of [['old',cutoff-1,24],['live',cutoff,1]]){
+    await hot.run("INSERT INTO harbor.requests(id,member_id,started,ended,status,ip) VALUES($1,'batch',$2,$2,'ok','synthetic')",id,at);
+    await hot.run("INSERT INTO harbor.recordings(request_id,expires_at,updated) VALUES($1,$2,$3)",id,now+86400000,now);
+    await contexts.writeSnapshot(id,Array.from({length:n},(_,i)=>({kind:'history',content:{text:id+'-'+i}})));
+  }
+  await hot.run("INSERT INTO harbor_history.locations VALUES('recording','old',repeat('a',64),1,$1,$2)",cutoff,now);
+  const ids=(await hot.all("SELECT object_id FROM harbor.recording_context_references WHERE request_id='old' ORDER BY object_id")).map(o=>o.object_id);
+  for(const id of ids){
+    const work=await hot.get('UPDATE harbor.recording_context_work SET indexed_revision=revision WHERE object_id=$1 RETURNING revision',id);
+    await hot.run(`INSERT INTO harbor.recording_context_documents SELECT id,$2,key_version,fingerprint,$3,1,$4,1,6
+      FROM harbor.recording_context_objects WHERE id=$1`,id,work.revision,crypto.keyVersion,now);
+    await hot.run('INSERT INTO harbor.recording_context_document_parts VALUES($1,1,6,$2,$3)',id,
+      crypto.seal({text:'合成',searchText:'合成'},`context-document:${id}:${work.revision}:1:1`),crypto.terms('合成'));
+  }
+  const step=canMove=>createHistoryArchiveWorker(hot,{clock,batchSize:10,canMove}).step({schedule:false});
+  const run=await createHistoryArchiveSchedule(hot,{clock}).manual('body',cutoff);
+  await hot.run("UPDATE harbor.history_archive_runs SET phase='contexts',status='running' WHERE id=$1",run.id);
+  const progress=()=>hot.get("SELECT contexts,cursor_id,claim_token,status FROM harbor.history_archive_runs WHERE id=$1",run.id);
+  const stats=()=>cold.get("SELECT count(*)::int n,count(DISTINCT xmin::text)::int commits FROM harbor_cold.material WHERE kind='context'");
+  const hotParts=async id=>!!await hot.get('SELECT 1 FROM harbor.recording_context_parts WHERE object_id=$1',id);
+  const receiptCount=async()=>Number((await hot.get("SELECT count(*) n FROM harbor_history.locations WHERE kind='context'")).n);
+  const linked=async(id,i)=>hot.run("INSERT INTO harbor.recording_context_references VALUES('live',$1,$2,false)",i,id);
+  await linked(ids[0],2);
+  // Interleave a new reference between the cold commit and hot publication.
+  const coldTx=cold.transaction.bind(cold);
+  cold.transaction=async(...args)=>{
+    const result=await coldTx(...args);
+    cold.transaction=coldTx;
+    await linked(ids[3],3);
+    return result;
+  };
+  assert.equal((await step()).state,'retry');
+  assert.deepEqual(await stats(),{n:5,commits:1});
+  assert.deepEqual(await progress(),{contexts:2,cursor_id:ids[2],claim_token:null,status:'running'});
+  assert.equal(await receiptCount(),2);
+  assert.ok(await hotParts(ids[3]));
+  assert.equal(await transfer.read('context',ids[3]),null);
+  assert.ok(await transfer.read('context',ids[1]));
+  tick+=31000;
+  for(let i=0;i<4&&(await progress()).contexts<3;i++)await step();
+  assert.equal((await progress()).contexts,3);
+  assert.equal(await receiptCount(),3);
+  // Request pressure after a successful prefix must release the lease.
+  let pressure=false;
+  const execute=hot.run.bind(hot);
+  hot.run=async(sql,...args)=>{
+    if(sql.includes("INSERT INTO harbor_history.locations"))pressure=true;
+    return execute(sql,...args);
+  };
+  assert.equal((await step(()=>!pressure)).state,'deferred');
+  hot.run=execute;
+  assert.deepEqual(await progress(),{contexts:4,cursor_id:ids[5],claim_token:null,status:'running'});
+  // Simulate losing the worker just after the second hot commit. Leave the
+  // lease intact so another worker must recover solely from the checkpoint.
+  const hotTx=hot.transaction.bind(hot);
+  let crashed=false;
+  hot.transaction=async(...args)=>{
+    if(hot.context.getStore())return hotTx(...args);
+    const result=await hotTx(...args);
+    if(!crashed&&(await progress()).contexts===6){
+      crashed=true;
+      hot.transaction=hotTx;
+      throw new Error('simulated exit');
+    }
+    return result;
+  };
+  hot.run=async(sql,...args)=>{
+    if(crashed)throw new Error('worker stopped');
+    return execute(sql,...args);
+  };
+  await assert.rejects(step(),/worker stopped/);
+  hot.run=execute;
+  assert.equal((await progress()).cursor_id,ids[7]);
+  assert.equal((await step()).state,'busy');
+  tick+=120001;
+  // With a private retry cursor the public cursor must stay behind it.
+  const retryKey='history-archive.context-retries.'+run.id;
+  await hot.run('INSERT INTO harbor.gateway_settings VALUES($1,$2)',retryKey,JSON.stringify({cursor:ids[7],exhausted:false}));
+  await step();
+  assert.equal((await progress()).cursor_id,ids[7]);
+  assert.equal((await progress()).contexts,11);
+  const resume=JSON.parse((await hot.get('SELECT value FROM harbor.gateway_settings WHERE name=$1',retryKey)).value);
+  assert.equal(resume.cursor,ids[12]);
+  assert.equal(resume.working,null);
+  // A timeout preparing the second object still lets the first one commit.
+  const get=hot.get.bind(hot);
+  let timedOut=false;
+  hot.get=async(sql,...args)=>{
+    if(!timedOut&&args[0]===ids[14]&&sql.includes('d.parts document_parts')){
+      timedOut=true;
+      throw Object.assign(new Error('timeout'),{code:'57014'});
+    }
+    return get(sql,...args);
+  };
+  await step();
+  hot.get=get;
+  assert.equal(timedOut,true);
+  assert.equal((await progress()).contexts,12);
+  assert.ok(await hotParts(ids[14]));
+  // A paged object after a small one cannot be skipped by its neighbours.
+  await hot.run(`INSERT INTO harbor.requests(id,member_id,started,ended,status,ip)
+    SELECT 'paged-'||n,'batch',$1,$1,'ok','synthetic' FROM generate_series(1,256) n`,cutoff-1);
+  await hot.run(`INSERT INTO harbor.recordings(request_id,expires_at,updated)
+    SELECT id,$1,$2 FROM harbor.requests WHERE id LIKE 'paged-%'`,now+86400000,now);
+  await hot.run(`INSERT INTO harbor.recording_context_snapshots
+    (request_id,member_id,scope_digest,fingerprint,key_version,state,seen,components,bytes,expires_at,created)
+    SELECT r.id,s.member_id,s.scope_digest,s.fingerprint,s.key_version,s.state,s.seen,s.components,s.bytes,s.expires_at,s.created
+    FROM harbor.requests r CROSS JOIN harbor.recording_context_snapshots s
+    WHERE r.id LIKE 'paged-%' AND s.request_id='old'`);
+  await hot.run(`INSERT INTO harbor.recording_context_references
+    SELECT request_id,1,$1,false FROM harbor.recording_context_snapshots WHERE request_id LIKE 'paged-%'`,ids[15]);
+  await hot.run(`INSERT INTO harbor_history.locations
+    SELECT 'recording',id,repeat('a',64),1,$1,$2 FROM harbor.requests WHERE id LIKE 'paged-%'`,cutoff,now);
+  // The receipt probe first refreshes two full 128-row pages.
+  for(let i=0;i<2;i++){
+    await step();
+    assert.equal((await progress()).contexts,12);
+  }
+  await step();
+  assert.equal((await progress()).contexts,13);
+  await step();
+  assert.equal((await progress()).contexts,13);
+  assert.ok(await hotParts(ids[15]));
+  const proof=await hot.get('SELECT value FROM harbor.gateway_settings WHERE name=$1','history-archive.context-progress.'+run.id);
+  assert.equal(JSON.parse(proof.value).id,ids[15]);
+  assert.ok(JSON.parse(proof.value).after);
+  await step();
+  assert.equal((await progress()).contexts,14);
+  assert.equal(await hotParts(ids[15]),false);
+  for(let i=0;i<12;i++)if((await step()).state==='completed')break;
+  assert.equal((await progress()).status,'completed');
+  assert.equal((await progress()).contexts,22);
+  assert.equal(await receiptCount(),22);
+  assert.equal((await stats()).n,23);
+  assert.equal((await hot.get("SELECT count(DISTINCT xmin::text)::int n FROM harbor_history.locations WHERE kind='context'")).n,22);
+  for(const [index,id] of ids.entries()){
+    const live=index===0||index===3;
+    assert.equal(await hotParts(id),live);
+    assert.equal(!!await transfer.read('context',id),!live);
+  }
 });

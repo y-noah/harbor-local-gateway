@@ -18,6 +18,16 @@ test('terminal usage diagnosis distinguishes received, missing and invalid witho
   const result=await run({events:[response]});assert.equal(result.usageKnown,known);assert.deepEqual(result.meteringDiagnostic,{version:1,reason,terminal:type,interruption:'none',usage_known:known});
  }
 });
+test('explicit output limit retains usage and differs from an incomplete stream',async()=>{
+ const limited=event('incomplete');limited.response.incomplete_details={reason:'max_output_tokens'};
+ const result=await run({events:[limited]});
+ assert.equal(result.status,422);assert.equal(result.code,'max_output_tokens');
+ assert.equal(result.output,usage.output_tokens);assert.equal(result.usageKnown,true);
+ assert.equal(result.meteringDiagnostic.interruption,'none');
+ for(const events of [[],[event('incomplete')]]){
+  const incomplete=await run({events});assert.equal(incomplete.status,502);assert.equal(incomplete.code,'upstream_incomplete');
+ }
+});
 test('dispatch rejection, no dispatch and interrupted stream remain distinguishable',async()=>{
  let result=await run({beforeDispatch:async()=>{throw new AppError(403,'synthetic','denied');}});assert.equal(result.meteringDiagnostic.reason,'not_dispatched');
  result=await run({fetchImpl:async()=>new Response('{}',{status:429})});assert.equal(result.meteringDiagnostic.reason,'upstream_rejected');

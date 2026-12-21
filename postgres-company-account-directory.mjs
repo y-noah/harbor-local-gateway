@@ -11,20 +11,26 @@ export const companyAccountSubjectJoin=` LEFT JOIN harbor.account_reset_credit_b
   ON b.account_id=a.id AND b.identity_epoch=a.quota_identity_epoch
   AND a.kind='codex' AND a.auth_mode='subscription'`;
 
-export async function companyAccountDirectory(store,{history=false,excludedAccount=null,googleQuota=false}={}){
-  const args=[],membership=companyPoolAccountPredicate(store,args),verified=store.verifiedExecutionAccounts;
-  const exclude=excludedAccount?' AND a.id<>$'+args.push(excludedAccount):'';
-  // Only the applied conversion can attest a previous subject for an offline alias.
-  const archivedSubjectJoin=verified&&history?` LEFT JOIN (
+// Only the applied conversion can attest a previous subject for an offline alias.
+export const archivedCompanyAccountSubjectJoin=` LEFT JOIN (
     SELECT entry->>'id' id,entry->>'subject_ref' subject_ref FROM harbor.gateway_settings g
     CROSS JOIN LATERAL jsonb_array_elements(g.value::jsonb->'previousOwnership'->'accounts') entry
     WHERE g.name='operator.company-native-accounts'
   ) h ON h.id=a.id AND a.kind='codex' AND a.auth_mode='subscription'
-    AND (a.removed_at IS NOT NULL OR a.enabled=0 OR a.state NOT IN ('ready','degraded'))`:'';
-  const subject=history?'COALESCE(b.subject_ref,h.subject_ref)':'b.subject_ref';
-  const group=verified?', CASE WHEN '+subject+' IS NOT NULL THEN MIN(a.id) OVER(PARTITION BY '+subject+') END AS company_account_group':'';
+    AND (a.removed_at IS NOT NULL OR a.enabled=0 OR a.state NOT IN ('ready','degraded'))`;
+const companySubject='COALESCE(b.subject_ref,h.subject_ref)';
+export function companyAccountGroupColumn({history=false}={}){
+  const subject=history?companySubject:'b.subject_ref';
+  return 'CASE WHEN '+subject+' IS NOT NULL THEN MIN(a.id) OVER(PARTITION BY '+subject+') END AS company_account_group';
+}
+
+export async function companyAccountDirectory(store,{history=false,excludedAccount=null,googleQuota=false}={}){
+  const args=[],membership=companyPoolAccountPredicate(store,args),verified=store.verifiedExecutionAccounts;
+  const exclude=excludedAccount?' AND a.id<>$'+args.push(excludedAccount):'';
+  const archivedSubjectJoin=verified&&history?archivedCompanyAccountSubjectJoin:'';
+  const group=verified?', '+companyAccountGroupColumn({history}):'';
   const rows=await store.all(`SELECT a.id,a.department_id,a.name,a.kind,a.auth_mode,a.enabled,a.state,a.route_block,
-    a.api_weight,a.platform_models,a.removed_at${googleQuota?",CASE WHEN a.kind='gemini' THEN a.quota_json END AS quota_json":''}${group}
+    a.api_weight,a.platform_models,a.platform_config,a.removed_at${googleQuota?",CASE WHEN a.kind='gemini' THEN a.quota_json END AS quota_json":''}${group}
     FROM harbor.accounts a${verified?companyAccountSubjectJoin:''}${archivedSubjectJoin}
     WHERE ${membership}${history?'':' AND a.removed_at IS NULL'}${exclude} ORDER BY a.id`,...args);
   const grouping=companyWeightGroups(rows);

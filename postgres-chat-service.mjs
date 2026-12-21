@@ -1,4 +1,4 @@
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 import {settleWithReceipt} from './metering-recovery.mjs';
 import {recordingCaptureDecision,confirmRecording,recordingBufferWrite,recordingFinishReason} from './postgres-recording-storage.mjs';
 import {writeOutput} from './output-budget.mjs';
@@ -43,7 +43,6 @@ export function createPostgresChatService({store,buffer,meteringRecovery,checkLi
   }
   async function handle(req,res){
     const secret=String(req.headers.authorization||'').replace(/^Bearer /,''),member=await store.authenticate(secret,{at:clock()}),scope=store.departmentScope(member);
-    await store.platformAccess?.requirePlatform('openai');
     await deviceAccess?.authorize(member,req);
     await consumption.check(member);
     if(activity.isStopping())throw fail(503,'服务正在排空','service_stopping');
@@ -73,10 +72,11 @@ export function createPostgresChatService({store,buffer,meteringRecovery,checkLi
       activity.preparing.set(member.id,(activity.preparing.get(member.id)||0)+1);let original,received;
       try{const body=await readBody(req,{owner:'member:'+member.id,signal:controller.signal});if(captureContext)received=body;original=validateLegacyChat(body);}finally{const n=activity.preparing.get(member.id)-1;if(n)activity.preparing.set(member.id,n);else activity.preparing.delete(member.id);}
       alive();if(activity.isStopping())throw fail(503,'服务正在排空','service_stopping');
+      await store.platformAccess?.requirePlatform(original.model.startsWith('claude')?'claude':'openai');
       const admit=()=>store.transaction(async()=>{
         if(store.platformAccess){
           await lockPostgresRouting(store);
-          await store.platformAccess.requirePlatform('openai',{fresh:true});
+          await store.platformAccess.requirePlatform(original.model.startsWith('claude')?'claude':'openai',{fresh:true});
         }
         let snapshot;
         const admitted=await state.admit(secret,original,{scope,headers:req.headers,ip:req.socket.remoteAddress||'unknown',agent:String(req.headers['user-agent']||'').slice(0,200),recordingEnabled:captureEnabled,authorizeDevice:async person=>{snapshot=await consumption.check(person,{lock:true});return deviceAccess?.authorize(person,req,{phase:'admission'});}});

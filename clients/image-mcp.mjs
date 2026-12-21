@@ -19,6 +19,27 @@ function imageMime(data){
   if(data.toString('ascii',0,4)==='RIFF'&&data.toString('ascii',8,12)==='WEBP')return 'image/webp';
   throw Error('文件不是支持的 PNG、JPEG 或 WebP 图片');
 }
+async function gatewayImageError(response){
+  const descriptions={401:'员工 Key 或设备认证未通过',403:'网关拒绝了这次图片请求',429:'请求达到额度或速率限制'};
+  let detail=descriptions[response.status]??'请检查网关请求记录';
+  const reader=response.body?.getReader();
+  if(reader){
+    const chunks=[];let length=0;
+    try{
+      while(length<=4096){
+        const {done,value}=await reader.read();
+        if(done){
+          const code=JSON.parse(Buffer.concat(chunks).toString()).error?.code;
+          if(code==='department_model_not_allowed')detail='团队未开放图片模型，请联系管理员';
+          break;
+        }
+        length+=value.length;
+        if(length<=4096)chunks.push(value);
+      }
+    }catch{}finally{await reader.cancel().catch(()=>{});}
+  }
+  return Error(`图片请求失败（HTTP ${response.status}）：${detail}。未自动重试`);
+}
 export async function createImageTool({root,baseUrl,key,localToken,fetchImpl=fetch}){
   if(!key)throw Error('未加载 HARBOR_API_KEY');
   const workspace=await realpath(root),base=new URL(baseUrl);
@@ -51,7 +72,7 @@ export async function createImageTool({root,baseUrl,key,localToken,fetchImpl=fet
       signal?.throwIfAborted();
       let response;
       try{response=await fetchImpl(base.href.replace(/\/$/,'')+(images.length?'/images/edits':'/images/generations'),{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json','thread-id':session,...(localToken===undefined?{}:{'X-Harbor-Local-Token':localToken})},body,signal,redirect:'error'});}catch{throw Error(signal?.aborted?'图片请求已取消，可能已消耗订阅额度，请勿自动重试':'图片连接中断，可能已消耗订阅额度，请勿自动重试');}
-      if(!response.ok){await response.body?.cancel();throw Error(`网关图片请求失败（HTTP ${response.status}），请检查账号状态或网关记录；未自动重试`);}
+      if(!response.ok)throw await gatewayImageError(response);
       let value;try{value=await response.json();}catch{throw Error('网关图片响应格式无效；未自动重试');}
       if(!Array.isArray(value.data)||value.data.length!==1||typeof value.data[0]?.b64_json!=='string'||!value.data[0].b64_json||!/^[A-Za-z0-9+/]+={0,2}$/.test(value.data[0].b64_json))throw Error('网关未返回有效图片；未自动重试');
       const bytes=Buffer.from(value.data[0].b64_json,'base64');const mimeType=imageMime(bytes);

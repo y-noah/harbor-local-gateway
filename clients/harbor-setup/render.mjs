@@ -3,21 +3,35 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 const root=path.dirname(fileURLToPath(import.meta.url));
 function bundle(baseUrl){const files={};function collect(dir){for(const entry of readdirSync(path.join(root,dir),{withFileTypes:true})){const rel=path.posix.join(dir,entry.name);if(entry.isDirectory())collect(rel);else files[rel]=readFileSync(path.join(root,rel)).toString('base64');}}
- for(const name of ['core.mjs','client-probe.mjs','runtime.mjs','credential-helper.ps1','image-wrapper.mjs','model-profile-contract.mjs','model-profile-LICENSE.txt'])files[name]=readFileSync(path.join(root,name)).toString('base64');collect('vendor');files['settings.json']=Buffer.from(JSON.stringify({baseUrl})).toString('base64');return Buffer.from(JSON.stringify(files)).toString('base64');}
-function windowsSetup(payload){return String.raw`# Harbor Codex setup; contains no employee Key.
+ for(const name of ['core.mjs','client-probe.mjs','runtime.mjs','credential-helper.ps1','image-wrapper.mjs','quota-hook.mjs','model-profile-contract.mjs','model-profile-LICENSE.txt'])files[name]=readFileSync(path.join(root,name)).toString('base64');collect('vendor');files['image-mcp.mjs']=readFileSync(path.join(root,'..','image-mcp.mjs')).toString('base64');files['settings.json']=Buffer.from(JSON.stringify({baseUrl})).toString('base64');return Buffer.from(JSON.stringify(files)).toString('base64');}
+function windowsSetup(payload,wslScript){return String.raw`# Harbor Codex setup; contains no employee Key.
 param([switch]$LegacyLocalCatalog,[string]$Restore)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Write-Host '正在配置 Harbor…'
 $stage = Join-Path ([IO.Path]::GetTempPath()) ('harbor-setup-' + [Guid]::NewGuid().ToString('N'))
+$originalConsoleMode = $null
 try {
+  if ($env:HARBOR_SETUP_BAT) {
+    try {
+      $definition = 'using System; using System.Runtime.InteropServices; public static class HarborSetupConsole { [DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int n); [DllImport("kernel32.dll")] public static extern bool GetConsoleMode(IntPtr input, out uint mode); [DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr input, uint mode); }'
+      Add-Type -TypeDefinition $definition
+      $consoleInput = [HarborSetupConsole]::GetStdHandle(-10)
+      [uint32]$currentMode = 0
+      if ([HarborSetupConsole]::GetConsoleMode($consoleInput,[ref]$currentMode)) {
+        [uint32]$setupMode = ($currentMode -bor 128) -band 4294967231
+        if ([HarborSetupConsole]::SetConsoleMode($consoleInput,$setupMode)) { $originalConsoleMode = $currentMode }
+      }
+    } catch {}
+  }
   if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -notmatch 'AMD64') { throw 'Windows x64 is required.' }
   New-Item -ItemType Directory -Path $stage | Out-Null
   $acl = New-Object Security.AccessControl.DirectorySecurity
   $acl.SetAccessRuleProtection($true,$false)
   $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User,'FullControl','ContainerInherit,ObjectInherit','None','Allow')))
   Set-Acl -LiteralPath $stage -AclObject $acl
+  ${wslScript?windowsTargetSelection(wslScript):''}
   $node = $null
   $installed = Get-Command node.exe -ErrorAction SilentlyContinue
   if ($installed) { $v = & $installed.Source --version; if ($LASTEXITCODE -eq 0 -and $v -match '^v24\.') { $node = $installed.Source } }
@@ -62,8 +76,36 @@ try {
   & $node @runtimeArgs
   if ($LASTEXITCODE -ne 0) { throw 'Setup did not complete; existing configuration was retained.' }
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
-finally { if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force -Recurse } }
+finally {
+  if ($null -ne $originalConsoleMode) { [HarborSetupConsole]::SetConsoleMode($consoleInput,$originalConsoleMode) | Out-Null }
+  if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force -Recurse }
+}
 `;
+}
+function windowsTargetSelection(script){
+ return String.raw`$choice = Read-Host '配置哪个 Codex？ [1] Windows（默认） [2] WSL'
+  if ($choice -eq '2') {
+    $wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
+    $names = @(& $wsl --list --quiet | ForEach-Object { ($_ -replace '\x00','').Trim() } | Where-Object { $_ })
+    if ($LASTEXITCODE -ne 0 -or !$names.Count) { throw '未找到已安装的 WSL 发行版' }
+    $index = 0
+    if ($names.Count -gt 1) {
+      for ($i=0; $i -lt $names.Count; $i++) { Write-Host ($i+1) $names[$i] }
+      $number = 0
+      if (![int]::TryParse((Read-Host '输入目标发行版编号'),[ref]$number) -or $number -lt 1 -or $number -gt $names.Count) { throw '无效的发行版编号' }
+      $index = $number - 1
+    }
+    $target = $names[$index]
+    Write-Host "正在配置 WSL 发行版 $target 的 Codex CLI"
+    $local = Join-Path $stage 'harbor-wsl-setup.sh'
+    [IO.File]::WriteAllBytes($local,[Convert]::FromBase64String('${Buffer.from(script).toString('base64')}'))
+    $linux = & $wsl -d $target --exec wslpath -a $local
+    if ($LASTEXITCODE -ne 0 -or !$linux) { throw '无法从所选 WSL 发行版访问接入脚本' }
+    & $wsl -d $target --exec bash $linux
+    if ($LASTEXITCODE -ne 0) { throw 'WSL 接入未完成，请查看上方提示' }
+    return
+  }
+  if ($choice -and $choice -ne '1') { throw '请选择 Windows 或 WSL' }`;
 }
 function windowsLauncher(script){
  const marker=':HARBOR_POWERSHELL';
@@ -83,12 +125,28 @@ ${marker}
 export function renderSetupScript({platform='windows',baseUrl}){
  const u=new URL(baseUrl);if(!['http:','https:'].includes(u.protocol)||u.username||u.password||u.search||u.hash)throw Error('invalid_setup_base_url');const payload=bundle(u.href.replace(/\/+$/,''));
  if(platform==='windows')return windowsSetup(payload);
- if(platform==='bat')return windowsLauncher(windowsSetup(payload));
- if(platform==='wsl')return String.raw`#!/usr/bin/env bash
+ if(platform==='bat')return windowsLauncher(windowsSetup(payload,wslSetup(payload)));
+ if(platform==='wsl')return wslSetup(payload);
+ throw Error('unsupported_setup_platform');
+}
+function wslSetup(payload){return String.raw`#!/usr/bin/env bash
 set -euo pipefail
 umask 077
 if [[ "$(uname -m)" != x86_64 || -z "${'$'}{WSL_DISTRO_NAME:-}" ]]; then echo 'This script requires WSL x64 with Windows PowerShell interop.' >&2; exit 1; fi
 echo '正在配置 Harbor…'
+# BAT launches a non-interactive shell, so npm shims installed by nvm may
+# be missing from PATH even when Codex works in the user's usual terminal.
+if ! command -v codex >/dev/null 2>&1; then
+  nvm_init="${'$'}{NVM_DIR:-$HOME/.nvm}/nvm.sh"
+  if [[ -r "$nvm_init" ]]; then
+    codex_bin=$(set +eu; . "$nvm_init" >/dev/null 2>&1; command -v codex) || codex_bin=''
+    if [[ -x "$codex_bin" ]]; then export PATH="$(dirname "$codex_bin"):$PATH"; fi
+  fi
+fi
+if ! command -v codex >/dev/null 2>&1; then
+  echo '所选 WSL 发行版找不到 Codex CLI。请在该发行版中确认 codex --version 可以运行。' >&2
+  exit 1
+fi
 stage=$(mktemp -d -t harbor-setup-XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
 node_bin=''
@@ -116,5 +174,4 @@ for(const [name,data] of Object.entries(files)){const file=path.join(dir,name);i
 HARBOR_UNPACK
 "$node_bin" "$stage/runtime.mjs" "$@"
 `;
- throw Error('unsupported_setup_platform');
 }

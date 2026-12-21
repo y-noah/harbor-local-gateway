@@ -124,6 +124,29 @@ export async function clearContextReferenceWatch(store,id){
 }
 
 const contextReferencePageSize=256;
+// Selection only. A negative witness is enough to skip an object. PostgreSQL
+// can stop probing receipts as soon as it finds one. The positive path still
+// checks all references during capture and again under the final object lock.
+export async function screenContextObjects(store,ids,cutoff){
+  return store.all(`SELECT picked.id,EXISTS(
+      SELECT DISTINCT request_id FROM harbor.recording_context_references
+      WHERE object_id=picked.id ORDER BY request_id OFFSET ${contextReferencePageSize-1} LIMIT 1
+    ) AS paged
+    FROM unnest($1::text[]) WITH ORDINALITY picked(id,pos)
+    WHERE EXISTS(SELECT 1 FROM harbor.recording_context_references WHERE object_id=picked.id OFFSET 0)
+    AND NOT EXISTS (
+      SELECT 1 FROM (
+        SELECT DISTINCT request_id FROM harbor.recording_context_references
+        WHERE object_id=picked.id ORDER BY request_id LIMIT ${contextReferencePageSize}
+      ) refs LEFT JOIN LATERAL (
+        SELECT cutoff_at FROM harbor_history.locations
+        WHERE kind='recording' AND source_id=refs.request_id OFFSET 0
+      ) receipt ON true
+      WHERE (receipt.cutoff_at IS NOT NULL AND
+        (SELECT ended<$2 FROM harbor.requests WHERE id=refs.request_id)) IS NOT TRUE
+    ) ORDER BY picked.pos`,ids,cutoff);
+}
+
 const referenceHash=value=>createHash('sha256').update(value).digest('hex');
 export const extendContextReferenceProof=(previous,page)=>page?referenceHash((previous??'')+' '+page):previous;
 const boundaryRevisionColumn=store=>store.historyContextBoundaryRevision?
@@ -235,9 +258,9 @@ const compare=payloadSql("octet_length(value) bytes,encode(sha256(value),'hex') 
 const complete=(payload,object)=>payload.part_count===object.parts&&payload.document_count===object.document_parts;
 
 export function createHistoryContextTransfer(transfer){
-  async function move(objectId,{cutoff,onHotCommit,referenceProof}={}){
-    return transfer.move('context',objectId,{
-      cutoff,indexDocuments:true,onHotCommit,
+  async function move(id,{cutoff,onHotCommit,referenceProof,batch}={}){
+    const options=objectId=>({
+      cutoff,indexDocuments:true,onHotCommit:batch?undefined:onHotCommit,
       prepare:async store=>{
         const deadline=performance.now()+8000;
         await applyReferenceBudget(store,deadline);
@@ -305,6 +328,7 @@ export function createHistoryContextTransfer(transfer){
         return true;
       }
     });
+    return transfer.move('context',id,options(id),batch&&{...batch,options});
   }
 
   const read=objectId=>transfer.read('context',objectId);

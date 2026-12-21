@@ -3,14 +3,33 @@ import {join,dirname,resolve} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import {companyAccountCustodySetting} from './postgres-company-account-custody.mjs';
 import {companyPoolDepartmentId} from './department-access.mjs';
+import {coefficientSetting} from './codex-plan-coefficients.mjs';
+import {managedPlatforms,platformAccessSetting} from './platform-access.mjs';
 import {subscriptionOwnersSetting} from './postgres-subscription-owners.mjs';
-import {configurationSchema,validateConfiguration} from './configuration-backup.mjs';
+import {apiSettings,configurationForTarget} from './configuration-api-policy.mjs';
+import {configurationPrimaryKeys as primary,configurationSchema,validateConfiguration} from './configuration-backup.mjs';
 import {canonical,privateDirectory,writeManifest,readManifest,transferError,syncDirectory} from './migration-artifacts.mjs';
 import {revealStoredKey} from './store.mjs';
 const fail=code=>{throw transferError('configuration_restore_'+code);};
 const hash=value=>createHash('sha256').update(value).digest('hex');
-const primary={company_pool_account_grants:['account_id'],extra_usage_policy:['singleton'],account_extra_usage:['account_id'],gateway_settings:['name'],department_settings:['department_id','name'],member_type_templates:['type_id','version'],department_admin_key_secrets:['department_id','key_id'],account_package_versions:['template_id','version'],account_package_selections:['account_id'],device_credentials:['fingerprint']};
 const json=value=>typeof value==='string'?JSON.parse(value):value;
+// Offline tools cannot infer the target gateway's runtime switches. Keep the
+// configured list intact and report optional capabilities before serving traffic.
+export function configurationRequirements(bundle){
+ const settings=bundle.tables.gateway_settings;
+ const enabled=JSON.parse(settings.find(row=>row.name===platformAccessSetting)?.value??'[]');
+ const requiredPlatformSupport=enabled.filter(id=>!managedPlatforms.some(platform=>platform.id===id));
+ // Early v2 exports omitted all overrides, indistinguishable from no overrides.
+ const reviewCoefficients=bundle.tables.accounts.some(row=>row.kind==='codex'&&row.auth_mode==='subscription')&&
+  !settings.some(row=>row.name===coefficientSetting);
+ return {...(requiredPlatformSupport.length?{requiredPlatformSupport}:{}),
+  ...(reviewCoefficients?{reviewRequired:[coefficientSetting]}:{})};
+}
+function verificationAfterRestore(bundle){
+ const requirements=configurationRequirements(bundle);
+ if(bundle.version===1)requirements.reviewRequired=[...apiSettings,'api_department_first','api_key_budgets',...(requirements.reviewRequired??[])];
+ return {accountVerification:'required',...requirements};
+}
 const emptySettings={
  account_package_policy:{enabled:false,smoothing_hours:24,version:0},
  'recording.retention':{days:30,version:0},
@@ -71,8 +90,8 @@ export function nativeConfigurationForRestore(bundle){
  return validateConfiguration({...bundle,tables});
 }
 
-export async function restoreConfiguration(store,bundle,{dataDir,runtimeDir,journalDir,backupKey,beforeCommit,deviceMaterialPaths={}}={}){
- const configuration=nativeConfigurationForRestore(bundle);verifySecrets(bundle);await privateDirectory(dataDir);await privateDirectory(runtimeDir);await privateDirectory(journalDir);
+export async function restoreConfiguration(store,bundle,{dataDir,runtimeDir,journalDir,backupKey,beforeCommit,deviceMaterialPaths={},legacyApiOrigins}={}){
+ const native=nativeConfigurationForRestore(bundle);verifySecrets(bundle);await privateDirectory(dataDir);await privateDirectory(runtimeDir);await privateDirectory(journalDir);
  const journalPath=join(journalDir,'configuration-restore.enc');if(await exists(journalPath))fail('journal_exists');
  const restoreId=randomUUID(),marker='configuration.restore.'+restoreId,created=[],plans=[],materials=[];let committed=false,journalCreated=false,prepared=false;
  try{
@@ -85,7 +104,13 @@ export async function restoreConfiguration(store,bundle,{dataDir,runtimeDir,jour
    const schema=await configurationSchema(store),archiveSchema={...schema};
    // Older archives precede explicit sharing grants.
    if(!Object.hasOwn(bundle.schema,'company_pool_account_grants'))delete archiveSchema.company_pool_account_grants;
+   if(bundle.version===1){
+    delete archiveSchema.api_key_budgets;
+    archiveSchema.keys=archiveSchema.keys.filter(name=>name!=='api_department_first');
+    archiveSchema.accounts=archiveSchema.accounts.filter(name=>name!=='external_api_base_url');
+   }
    if(canonical(archiveSchema)!==canonical(bundle.schema))fail('schema_mismatch');
+   const configuration=configurationForTarget(native,schema,legacyApiOrigins);
    await store.query('LOCK TABLE '+Object.keys(schema).map(table=>'harbor.'+table).join(',')+' IN ACCESS EXCLUSIVE MODE NOWAIT');
    const peers=await store.get("SELECT count(*)::int n FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND backend_type='client backend'");if(peers.n)fail('target_not_offline');
    const occupied=await store.get('SELECT (SELECT count(*) FROM harbor.members)+(SELECT count(*) FROM harbor.keys)+(SELECT count(*) FROM harbor.accounts)+(SELECT count(*) FROM harbor.requests) n');const empty=Number(occupied.n)===0;
@@ -108,8 +133,8 @@ export async function restoreConfiguration(store,bundle,{dataDir,runtimeDir,jour
    for(const directory of new Set(plans.map(plan=>dirname(plan.target))))await syncDirectory(directory);
    await beforeCommit?.();await store.run('INSERT INTO harbor.gateway_settings(name,value) VALUES($1,$2)',marker,JSON.stringify({format:'harbor-configuration-restore',digest:hash(canonical(bundle))}));prepared=true;
   });committed=true;
-  await writeManifest(journalPath,{database,marker,bundleDigest:hash(canonical(bundle)),format:'harbor-configuration-restore',version:1,state:'committed',dataDir,runtimeDir,materials,files:plans.map(({target,staged,sha256})=>({target,staged,sha256})),accountVerification:'required',counts:Object.fromEntries(Object.entries(configuration.tables).map(([table,rows])=>[table,rows.length]))},backupKey,{replace:true});
-  return {restored:true,accountVerification:'required',counts:Object.fromEntries(Object.entries(configuration.tables).map(([table,rows])=>[table,rows.length]))};
+  await writeManifest(journalPath,{database,marker,bundleDigest:hash(canonical(bundle)),format:'harbor-configuration-restore',version:1,state:'committed',dataDir,runtimeDir,materials,files:plans.map(({target,staged,sha256})=>({target,staged,sha256})),accountVerification:'required',counts:Object.fromEntries(Object.entries(native.tables).map(([table,rows])=>[table,rows.length]))},backupKey,{replace:true});
+  return {restored:true,...verificationAfterRestore(bundle),counts:Object.fromEntries(Object.entries(native.tables).map(([table,rows])=>[table,rows.length]))};
  }catch(error){if(!committed&&!prepared){
   for(const plan of created.reverse()){
    const target=await exists(plan.target);
@@ -138,6 +163,11 @@ export async function recoverConfigurationRestore(store,bundle,{dataDir,runtimeD
   for(const item of record.files){const temporary=await exists(item.staged);if(temporary&&(!temporary.isFile()||temporary.isSymbolicLink()||temporary.nlink>2||temporary.uid!==process.getuid()||temporary.mode&0o077||marker&&hash(await readFile(item.staged))!==item.sha256))fail('staging_changed');}
   for(const item of record.files){if(!marker&&await exists(item.target))await unlink(item.target);if(await exists(item.staged))await unlink(item.staged);}
   for(const directory of new Set(record.files.map(item=>dirname(item.target))))await syncDirectory(directory);
-  if(!marker){await unlink(path);await syncDirectory(journalDir);}else await writeManifest(path,{...record,state:'committed'},backupKey,{replace:true});return {state:marker?'committed':'rolled_back',accountVerification:marker?'required':'not_restored'};
+  if(!marker){
+   await unlink(path);await syncDirectory(journalDir);
+   return {state:'rolled_back',accountVerification:'not_restored'};
+  }
+  await writeManifest(path,{...record,state:'committed'},backupKey,{replace:true});
+  return {state:'committed',...verificationAfterRestore(bundle)};
  });
 }

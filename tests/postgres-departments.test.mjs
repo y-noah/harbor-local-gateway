@@ -117,6 +117,15 @@ test('部门与管理密钥权限、撤销、恢复及平台默认快照保持�
  assert.equal(listed.find(row=>row.id===b.id).member_count,0);
  await assert.rejects(service.listManagementKeys(root,a.id,{limit:10}),{code:'department_input_invalid'});
  const keys=await service.listManagementKeys(root,a.id);assert.equal(keys.rows.length,1);assert.equal(Object.hasOwn(keys.rows[0],'secret'),false);assert.equal(Object.hasOwn(keys.rows[0],'digest'),false);
+ const rename={label:'新用途',expected_label:issued.key.label,expected_version:issued.key.version};
+ await assert.rejects(service.renameManagementKey(aScope,a.id,issued.key.id,rename),{code:'department_forbidden'});
+ await assert.rejects(service.renameManagementKey(root,b.id,issued.key.id,rename),{code:'department_management_key_not_found'});
+ assert.deepEqual(await service.renameManagementKey(root,a.id,issued.key.id,rename),{id:issued.key.id,label:'新用途'});
+ await assert.rejects(service.renameManagementKey(root,a.id,issued.key.id,rename),{code:'department_key_version_conflict'});
+ const renamed=(await service.listManagementKeys(root,a.id)).rows[0];
+ assert.equal(renamed.label,'新用途');assert.equal(renamed.version,issued.key.version);
+ assert.notEqual(await service.validateManagementSession(aScope),null);
+ assert.notEqual(await service.authenticateManagementKey(issued.secret),null);
  assert.equal((await service.readSetting(aScope,a.id,'balancing')).value.nightly,false);
  assert.deepEqual(await service.readSetting(aScope,a.id,'request_handoff_policy'),{value:{mode:'request-boundary',version:1},version:1});
  assert.deepEqual((await store.get("SELECT value FROM harbor.department_settings WHERE department_id='department-default' AND name='request_handoff_policy'")).value,{mode:'legacy',version:2});

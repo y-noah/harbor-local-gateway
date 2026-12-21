@@ -2,7 +2,7 @@ import {id,AppError} from './store.mjs';
 import {requireDepartmentScope} from './department-access.mjs';
 import {createAdminDepartments} from './postgres-admin-departments.mjs';
 import {createRoutingDepartments} from './postgres-routing-departments.mjs';
-import {verifyDepartmentIsolationAvailability,assertDepartmentIsolationReadiness} from './postgres-departments.mjs';
+import {verifyDepartmentIsolationAvailability,assertDepartmentIsolationReadiness} from './postgres-department-schema.mjs';
 const subjects={account:'accounts',member:'members',key:'keys',session:'sessions',request:'requests',type:'member_types',department:'departments',export:'recording_export_jobs'};
 const denied=()=>{throw new AppError(403,'审计缺少可信身份或对象归属不符','department_forbidden');};
 const instances=new WeakMap();

@@ -7,6 +7,7 @@ import {createAdminAuth,passwordHash} from '../auth.mjs';
 import {createDepartmentScopeIssuer} from '../department-access.mjs';
 import {migrateDepartmentIsolation,createPostgresDepartments} from '../postgres-departments.mjs';
 import {createPostgresDepartmentHttp} from '../postgres-department-http.mjs';
+import {createPostgresDepartmentDailyQuota,migrateDepartmentDailyQuota} from '../postgres-department-daily-quota.mjs';
 import {createRequestBodyBudget} from '../request-body-budget.mjs';
 import {createPostgresGateway} from '../postgres-gateway.mjs';
 import {createResponsesTransport} from '../responses.mjs';
@@ -25,7 +26,8 @@ test('真实HTTP部门管理只由超管执行，选择头不能提升部门权�
  try{
   await admin.query('CREATE DATABASE '+database);created=true;store=new PostgresStore(options(database));await store.migrate();await migrateDepartmentIsolation(store,{apply:true});
   const issuer=createDepartmentScopeIssuer(),departments=createPostgresDepartments(store,{issuer}),auth=createAdminAuth({adminPasswordHash:passwordHash('synthetic-super')},{scopeIssuer:issuer,departmentKeys:{authenticate:departments.authenticateManagementKey,validate:departments.validateManagementSession}});
-  bodies=createRequestBodyBudget();const access=createPostgresDepartmentHttp({auth,departments,issuer,installed:true,readBody:bodies.read});
+  await migrateDepartmentDailyQuota(store,{apply:true});
+  bodies=createRequestBodyBudget();const access=createPostgresDepartmentHttp({auth,departments,issuer,installed:true,dailyQuota:createPostgresDepartmentDailyQuota(store),readBody:bodies.read});
   server=http.createServer(async(req,res)=>{
    try{
     if(req.url==='/login'&&req.method==='POST'){const body=await bodies.read(req,{owner:'login'});await auth.loginAsync(body.password,res);res.end('{}');return;}
@@ -46,6 +48,16 @@ test('真实HTTP部门管理只由超管执行，选择头不能提升部门权�
   const listed=await call('/api/admin/departments/'+a.value.id+'/management-keys',{cookie});assert.equal(JSON.stringify(listed.value).includes(issued.value.secret),false);assert.equal(Object.hasOwn(listed.value.rows[0],'digest'),false);
   const departmentLogin=await call('/login',{method:'POST',body:{password:issued.value.secret}}),departmentCookie=departmentLogin.cookie;
   const own=await call('/scope',{cookie:departmentCookie});assert.equal(own.value.department_id,a.value.id);
+  const keyPath='/api/admin/departments/'+a.value.id+'/management-keys/'+issued.value.key.id+'/rename';
+  const rename={label:'新管理名称',expected_label:issued.value.key.label,expected_version:issued.value.key.version};
+  assert.equal((await call(keyPath,{cookie:departmentCookie,method:'PATCH',body:rename})).status,403);
+  assert.equal((await call(keyPath,{cookie,method:'PATCH',body:rename})).value.label,'新管理名称');
+  assert.equal((await call(keyPath,{cookie,method:'PATCH',body:rename})).status,409);
+  assert.equal((await call('/scope',{cookie:departmentCookie})).status,200);
+  const reservePath='/api/admin/departments/'+a.value.id+'/employee-reserve';
+  assert.equal((await call(reservePath,{cookie})).status,404);
+  assert.equal((await call(reservePath,{cookie,method:'PATCH',body:{reserve:null,expected_version:0}})).status,404);
+
   assert.equal((await call('/scope',{cookie:departmentCookie,department:b.value.id})).status,403);
   assert.equal((await call('/scope',{cookie:departmentCookie,department:'global'})).status,403);
   assert.equal((await call('/api/admin/departments',{cookie:departmentCookie})).status,403);

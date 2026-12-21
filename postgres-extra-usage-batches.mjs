@@ -4,7 +4,7 @@ import {isDeepStrictEqual as equal} from 'node:util';
 import {AppError,id,usageWindow} from './store.mjs';
 import {extraUsageBudget,accountExtraUsageDecision} from './account-extra-usage.mjs';
 import {createPostgresJobs} from './postgres-jobs.mjs';
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 import {sanitizeRecord} from './record-redaction.mjs';
 import {createPostgresAudit} from './postgres-audit.mjs';
 

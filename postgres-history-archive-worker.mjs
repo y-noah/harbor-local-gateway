@@ -1,5 +1,5 @@
 import {archiveContextObject,archiveRecording,recordingPurgeCutoff} from './postgres-history-archive.mjs';
-import {archiveUsageHour,archiveUsageRequest} from './postgres-history-usage-archive.mjs';
+import {archiveUsageHour,archiveUsageRequest,usageArchiveCandidates} from './postgres-history-usage-archive.mjs';
 import {createHistoryArchiveSchedule} from './postgres-history-archive-schedule.mjs';
 import {createExternalHistoryArchiveWorker} from './postgres-history-archive-external-worker.mjs';
 
@@ -31,11 +31,8 @@ async function contextCandidate(store,run){
     ORDER BY o.id LIMIT 1`,run.cursor_id??'',run.effective_cutoff_at);
 }
 async function usageCandidate(store,run){
-  return store.get(`SELECT r.id,r.usage_at started FROM harbor.requests r
-    WHERE r.usage_at<$1 AND r.ended IS NOT NULL AND (r.usage_at,r.id)>($2::bigint,$3::text)
-      AND r.status NOT IN ('queued','running') AND r.business_status NOT IN ('queued','running','pending_settlement')
-      AND NOT EXISTS(SELECT 1 FROM harbor.request_prices p WHERE p.request_id=r.id AND p.state='pending')
-      AND NOT EXISTS(SELECT 1 FROM harbor.history_archive_usage_requests a WHERE a.request_id=r.id)
+  return store.get(`SELECT r.id,r.usage_at started ${usageArchiveCandidates}
+    AND (r.usage_at,r.id)>($2::bigint,$3::text)
     ORDER BY r.usage_at,r.id LIMIT 1`,run.effective_cutoff_at,run.cursor_at??-1,run.cursor_id??'');
 }
 async function hourCandidate(store,run){
@@ -47,10 +44,10 @@ async function hourCandidate(store,run){
   const hourAt=Math.floor(row.usage_at/hourMs)*hourMs;
   return {id:String(hourAt),hourAt,started:hourAt+hourMs};
 }
-export function createHistoryArchiveWorker(store,{clock=Date.now,canMove=()=>true}={}){
+export function createHistoryArchiveWorker(store,{clock=Date.now,batchSize=1,canMove=()=>true}={}){
   if(store.historyRecordingTransfer&&store.historyContextTransfer)
     return createExternalHistoryArchiveWorker(store,{
-      recordings:store.historyRecordingTransfer,contexts:store.historyContextTransfer,usage:store.historyUsageTransfer,clock,canMove
+      recordings:store.historyRecordingTransfer,contexts:store.historyContextTransfer,usage:store.historyUsageTransfer,clock,batchSize,canMove
     });
   const schedules=createHistoryArchiveSchedule(store,{clock});
   async function step(){
@@ -86,7 +83,7 @@ export function createHistoryArchiveWorker(store,{clock=Date.now,canMove=()=>tru
           await archiveUsageHour(store,candidate.hourAt,{cutoff,now});
         if(!result&&(recording||context||usage)){
           await store.run(`UPDATE harbor.history_archive_runs SET status='running',updated_at=$2,retry_after=$3,
-            error_code='waiting_for_recording_index' WHERE id=$1`,id,now,now+retryMs);
+            error_code=$4 WHERE id=$1`,id,now,now+retryMs,usage?'archive_temporarily_busy':'waiting_for_recording_index');
           return {state:'deferred',id};
         }
         await store.run(`UPDATE harbor.history_archive_runs SET status='running',updated_at=$2,cursor_at=$3,cursor_id=$4,

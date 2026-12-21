@@ -5,7 +5,7 @@ import {createHash,randomBytes} from 'node:crypto';
 import {acquireInstance} from './instance.mjs';
 import {postgresBackupContext} from './postgres-backup-context.mjs';
 import {loadPeriodicApplicationKey,periodicApplicationKeyDigest} from './postgres-periodic-application-key.mjs';
-import {copyBackupCipher,validHandoffPath} from './postgres-backup-handoff.mjs';
+import {copyBackupCipher,validHandoffPath} from './postgres-backup-handoff-files.mjs';
 import {usePeriodicTransferIndex,assertPeriodicTransferIndexActive,openPeriodicTransferSource,periodicCipherIdentity,periodicCipherDigest} from './postgres-periodic-transfer-index.mjs';
 import {canonical,readManifest,writeManifest,digestFile,privateDirectory,syncDirectory,transferError} from './migration-artifacts.mjs';
 
@@ -24,7 +24,7 @@ export async function loadPeriodicObjectStore(){
  const archive=await protectedBytes(value.archiveKeyFile,value.archiveUid,32);if(archive.length!==32)fail('periodic_transfer_profile_invalid');let application;try{application=await loadPeriodicApplicationKey(value.applicationEncryption,archive);if(!application.applicationKey)fail('periodic_application_key_required');return await publishStore({...value,...application,formal:true});}catch(error){application?.applicationKey?.fill(0);throw error;}finally{archive.fill(0);}
 }
 export async function createTaskPeriodicObjectStore({laboratory,context,directory,expectedSourceMachine,limits:budget}={}){
- const {isOwnedLaboratory}=await import('./tools/capacity/owned-runtime.mjs'),record=postgresBackupContext(context),{backupMachineIdentity}=await import('./postgres-backup-handoff.mjs');if(!isOwnedLaboratory(laboratory)||record.scope!=='task-owned'||record.closed||!record.applicationKey||!record.artifactDirectory.startsWith(laboratory.directory+'/')||typeof directory!=='string'||resolve(directory)!==directory||!directory.startsWith(laboratory.directory+'/'))fail('periodic_transfer_task_required');
+ const {isOwnedLaboratory}=await import('./tools/capacity/owned-runtime.mjs'),record=postgresBackupContext(context),{backupMachineIdentity}=await import('./postgres-backup-handoff-files.mjs');if(!isOwnedLaboratory(laboratory)||record.scope!=='task-owned'||record.closed||!record.applicationKey||!record.artifactDirectory.startsWith(laboratory.directory+'/')||typeof directory!=='string'||resolve(directory)!==directory||!directory.startsWith(laboratory.directory+'/'))fail('periodic_transfer_task_required');
  if(expectedSourceMachine!==undefined&&!sha(expectedSourceMachine))fail('periodic_transfer_profile_invalid');const budgetPolicy=limits(budget),sourceMachine=expectedSourceMachine??await backupMachineIdentity(),key=Buffer.from(record.applicationKey);try{const created=await publishStore({directory,sourceMachine,expectedCluster:record.expected.system_id,keyVersion:record.keyVersion,applicationKey:key,applicationKeyVersion:record.applicationKeyVersion,applicationKeyDigest:record.applicationKeyDigest,limits:budgetPolicy,formal:false});if(record.closed){await closePeriodicObjectStore(created);fail('backup_context_closed');}return created;}catch(error){key.fill(0);throw error;}
 }
 function storeValue(store){const value=stores.get(store);if(!value||value.closed||periodicApplicationKeyDigest(value.applicationKey)!==value.applicationKeyDigest)fail('periodic_transfer_store_required');return value;}

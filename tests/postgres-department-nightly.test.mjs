@@ -14,7 +14,7 @@ import {createPostgresRouter} from '../postgres-routing.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,rm,readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {hash} from '../store.mjs';
@@ -100,7 +100,11 @@ test('真实非boundary整组迁移只写原部门，另一部门会话与结果
  await router.saveWeights({mode:'manual',weights:{[a.accounts[0]]:70,[a.accounts[1]]:30},expected_version:saved.version},{scope:f.scopeA});
  const updated=(await read()).weights.accounts;
  assert.equal(updated.find(row=>row.id===a.accounts[0]).effective,70);
- assert.deepEqual(updated.map(row=>row.applied_weight?.percent),[50,50]);
+ for(const row of updated){
+  assert.deepEqual(row.applied_weight,{percent:row.effective,source:'manual',applied_at:f.clock()});
+ }
+ await router.saveWeights({mode:'auto',expected_version:saved.version+1},{scope:f.scopeA});
+ assert.deepEqual((await read()).weights.accounts.map(row=>row.applied_weight?.percent),[50,50]);
  const moved=await f.store.all('SELECT id FROM harbor.sessions WHERE department_id=$1 AND account_id=$2',f.a.id,a.accounts[1]);assert.equal(moved.length,plan.header.counts.moves);assert.equal((await f.store.get('SELECT count(*)::int n FROM harbor.sessions WHERE department_id=$1 AND account_id=$2',f.b.id,b.accounts[0])).n,6);
  assert.equal((await f.store.get("SELECT status FROM harbor.balance_runs WHERE department_id=$1",f.a.id)).status,'completed');assert.equal((await f.store.get('SELECT count(*)::int n FROM harbor.nightly_group_results WHERE department_id=$1',f.b.id)).n,0);
 });
@@ -273,8 +277,14 @@ test('公司直属订阅没有直属会话也发布定时权重，旧额度和�
  assert.equal((await f.store.get('SELECT count(*)::int n FROM harbor.session_handoffs')).n,0);
 });
 
-test('仅配置公司池11:35时段触发消费部门换号并等待原请求完成，同一会话携带可见历史从目标账号续接',integration,async t=>{
+for(const fileRouting of [false,true])test('仅配置公司池11:35时段触发消费部门换号并等待原请求完成，同一会话携带可见历史从目标账号续接，文件分流='+fileRouting,integration,async t=>{
  const f=await fixture(t,{consumption:true});
+ if(fileRouting){
+  await f.store.query(await readFile(new URL('../migrations/external-api-file-routing.sql',import.meta.url),'utf8'));
+  // The source starts at 1%. It must be eligible before the scheduled handoff.
+  const {defaultFilePolicy}=await import('../file-routing-settings.mjs');
+  await f.store.run("INSERT INTO harbor.gateway_settings(name,value) VALUES('routing.external_api_file_policy',$1)",JSON.stringify({...defaultFilePolicy,reserve_percent:0}));
+ }
  await migrateCompanyPoolSchema(f.store,{apply:true});
  f.store.companyPoolPolicy=createPostgresCompanyPoolPolicy(f.store,{clock:f.clock});
  await migrateCompanyCredentials(f.store,{apply:true,departmentId:f.a.id,legacyHash:passwordHash('synthetic-legacy'),
@@ -285,9 +295,10 @@ test('仅配置公司池11:35时段触发消费部门换号并等待原请求完
    companyOwner.id,JSON.stringify({times:['11:35','13:00'],effective:f.clock()-60000}));
  const staff=await workload(f,f.a);
  const source='company-handoff-source',target='company-handoff-target',model='gpt-6.1-sol';
+ const reset=f.clock()+3*86400000;
  for(const [id,remaining] of [[source,1],[target,99]]){
   await f.store.run(`INSERT INTO harbor.accounts(id,name,home,state,quota_json,department_id)
-    VALUES ($1,$1,$1,'ready',$2,$3)`,id,nightlyQuota(f.clock(),remaining),companyOwner.id);
+    VALUES ($1,$1,$1,'ready',$2,$3)`,id,JSON.stringify({...JSON.parse(nightlyQuota(f.clock(),remaining)),windows:[{used:100-remaining,minutes:10080,reset:reset+(id===source?1000:0)}]}),companyOwner.id);
  }
  await f.store.run(`UPDATE harbor.department_settings SET value='{"company":100,"department":0,"legacy":false}'::jsonb
    WHERE department_id=$1 AND name='routing.company-pool-policy'`,f.a.id);
@@ -323,11 +334,11 @@ test('仅配置公司池11:35时段触发消费部门换号并等待原请求完
  let app,old,next;
  try{
   app=await createPostgresGateway({database:options(f.database),dataDir:join(runtimeDirectory,'data'),
-   runtimeDir:join(runtimeDirectory,'runtime'),clock:f.clock,env:{},recording:{enabled:false},
+   runtimeDir:join(runtimeDirectory,'runtime'),clock:f.clock,env:{HARBOR_FILE_ROUTING:fileRouting?'1':'0'},recording:{enabled:false},
    config:{...f.config,port:43127,codexBinary:process.execPath},
    responsesTransport:{...transport,models:async()=>[{slug:model}]},
    rateReader:async(_binary,home)=>({ordinaryUsageAllowed:true,rateLimits:{planType:'pro',
-    primary:{usedPercent:home===source?99:1,windowDurationMins:10080,resetsAt:(f.clock()+86400000)/1000}}}),
+    primary:{usedPercent:home===source?99:1,windowDurationMins:10080,resetsAt:(reset+(home===source?1000:0))/1000}}}),
   });
   await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
   const origin='http://127.0.0.1:'+app.server.address().port;
@@ -335,6 +346,7 @@ test('仅配置公司池11:35时段触发消费部门换号并等待原请求完
    headers:{authorization:'Bearer '+secret,'content-type':'application/json','thread-id':clientId,'x-harbor-session':sessionId},
    body:JSON.stringify({model,input,stream})}).then(async response=>({status:response.status,
     session:response.headers.get('x-harbor-session'),body:stream?await response.text():await response.json()}));
+  const firstRequestAt=f.clock();
   old=send('换号前仍在途的请求');
   await waitFor(()=>calls.length===1);
   assert.equal(calls[0].home,source);
@@ -358,6 +370,7 @@ test('仅配置公司池11:35时段触发消费部门换号并等待原请求完
   assert.deepEqual(await app.nightly.apply(planned.plan_id),{completed:false});
   assert.equal((await f.store.get('SELECT count(*)::int n FROM harbor.session_handoffs')).n,0);
   const ownerJob=await f.jobs.claim(['routing.nightly'],{id:departmentPlanningJobId('routing.nightly',slot.key,company.scope)});
+  f.advance(1200); // Different planning times must still match the same published slot.
   const ownerPlan=await company.planning.handlers[ownerJob.kind](ownerJob);
   await f.jobs.complete(ownerJob,ownerPlan);
   await app.nightly.apply(ownerPlan.plan_id);
@@ -398,7 +411,7 @@ test('仅配置公司池11:35时段触发消费部门换号并等待原请求完
   assert.deepEqual([decision.source_account_id,decision.target_account_id,decision.status,decision.applied_route_version],[source,target,'completed',1]);
   assert.equal((await f.store.get('SELECT status FROM harbor.automatic_handoff_groups WHERE id=$1',decision.automatic_group_id)).status,'completed');
   const settled=await f.store.all(`SELECT department_id,account_id,route_version,status,input,output
-    FROM harbor.requests WHERE session_id=$1 AND started>=$2 ORDER BY query_sequence`,sessionId,f.clock());
+    FROM harbor.requests WHERE session_id=$1 AND started>=$2 ORDER BY query_sequence`,sessionId,firstRequestAt);
   assert.deepEqual(settled,[source,target].map((id,route_version)=>({department_id:f.a.id,account_id:id,route_version,status:'ok',input:100,output:20})));
   const fixed=await f.store.all('SELECT id,account_id,route_version,nightly_enabled FROM harbor.sessions WHERE id=ANY($1::text[])',[privateSession,pinnedSession]);
   assert.deepEqual(fixed.find(row=>row.id===privateSession),{id:privateSession,account_id:privateAccount,route_version:0,nightly_enabled:1});

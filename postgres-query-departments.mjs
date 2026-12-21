@@ -1,6 +1,6 @@
 import {AppError} from './store.mjs';
 import {requireDepartmentScope} from './department-access.mjs';
-import {initializeQueryDepartmentIsolation,assertDepartmentIsolationReadiness,assertQueryDepartmentIdentity} from './postgres-departments.mjs';
+import {initializeQueryDepartmentIsolation,assertDepartmentIsolationReadiness,assertQueryDepartmentIdentity} from './postgres-department-schema.mjs';
 
 const authorize=scope=>requireDepartmentScope(scope,{allowGlobal:true});
 const retryableInitialization=error=>typeof error?.code==='string'&&(/^(08|53)[0-9A-Z]{3}$/.test(error.code)||['57014','57P01','57P02','57P03','ECONNRESET','ECONNREFUSED','ETIMEDOUT','EPIPE'].includes(error.code));

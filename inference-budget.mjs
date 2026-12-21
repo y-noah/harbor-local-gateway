@@ -5,7 +5,7 @@ import {AppError} from './store.mjs';
 // No database connection or model is held while waiting for another permit.
 export const defaultInferenceConcurrency=200;
 
-export function createInferenceBudget({maxConcurrent=defaultInferenceConcurrency,maxPerMember=Math.min(8,maxConcurrent),maxPerAccount=Math.min(32,maxConcurrent),maxCli=Math.min(4,maxConcurrent),maxCliPerMember=Math.min(2,maxCli,maxPerMember),maxCliPerAccount=Math.min(2,maxCli,maxPerAccount)}={}){
+export function createInferenceBudget({maxConcurrent=defaultInferenceConcurrency,maxPerMember=Math.min(8,maxConcurrent),maxPerAccount=Math.min(24,maxConcurrent),maxCli=Math.min(4,maxConcurrent),maxCliPerMember=Math.min(2,maxCli,maxPerMember),maxCliPerAccount=Math.min(2,maxCli,maxPerAccount)}={}){
   if(![maxConcurrent,maxPerMember,maxPerAccount,maxCli,maxCliPerMember,maxCliPerAccount].every(value=>Number.isInteger(value)&&value>=1&&value<=4096)||maxPerMember>maxConcurrent||maxPerAccount>maxConcurrent||maxCli>maxConcurrent||maxCliPerMember>Math.min(maxCli,maxPerMember)||maxCliPerAccount>Math.min(maxCli,maxPerAccount))throw new AppError(503,'模型执行资源配置无效','inference_configuration');
   let windowPeak=0,windowAccountPeak=0,windowAccountRejections=0;
   let active=0,cliActive=0,rejected=0,peak=0,cliPeak=0;const members=new Map(),accounts=new Map(),listeners=new Set();

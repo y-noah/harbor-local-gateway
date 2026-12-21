@@ -1200,6 +1200,16 @@ test('member model limits use an employee-scoped endpoint, retain disabled rules
  const saved=calls.find(([p,o])=>p==='/api/admin/members/member-id/usage-limits'&&o.method==='PATCH');assert.deepEqual(JSON.parse(saved[1].body),{expected_version:2,enabled:true,rules:[{model:'gpt-6.1-sol',hours:168,limit_usd:'30.00'}]});
  let release;const delayed=await ui(path=>path==='/api/admin/pricing?view=catalog'?response(pricingState()):new Promise(r=>release=()=>r(response(limits))));delayed.run('admin=true;');const pending=delayed.click('member-limits','member-id');await delayed.click('close');delayed.run("modal('<h2>other</h2>')");release();await pending;assert.equal(delayed.node('#modal-content').innerHTML,'<h2>other</h2>');
 });
+test('员工状态区分总停用、无 Key、全部停用和跨页可用',async()=>{
+ const page=await ui();
+ const badge=(member,keys,total)=>page.run('memberAccessBadge('+[member,keys,total].map(value=>JSON.stringify(value)).join(',')+')');
+ assert.match(badge({enabled:0},[{enabled:1}],1),/员工已停用/);
+ assert.match(badge({enabled:1},[],0),/暂无 Key/);
+ assert.match(badge({enabled:1},[{enabled:0}],1),/全部 Key 已停用/);
+ assert.match(badge({enabled:1},[{enabled:1,expires:0}],1),/已过期/);
+ assert.match(badge({enabled:1,enabled_keys:1,active_keys:1},[{enabled:0}],2),/已启用/);
+ assert.match(badge({enabled:1,enabled_keys:0,active_keys:0},[],2),/全部 Key 已停用/);
+});
 test('员工管理只有一个权限与限额入口，单独保存所选 Key 和员工总限额',async()=>{
  const state=pagedSnapshot(),member=memberPage().rows[0],writes=[],reads=[];
  state.capabilities.memberTotalLimits=true;
@@ -1832,8 +1842,8 @@ test('套餐开启时负载设置不能把disabled的旧weighted误保存成fals
 test('添加按量API不发送订阅字段，Codex只填写月费且不猜测容量',async()=>{
  const writes=[];const snapshot=packageSnapshot(),page=await ui((path,options)=>{if(options.method==='POST'){writes.push(JSON.parse(options.body));return response({id:'new-account'});}return response(path.includes('account-packages')?packageCatalogFixture():snapshot);});page.run('admin=true;state='+JSON.stringify(snapshot)+';tab="accounts";');await page.click('create-account');useSyntheticForm(page,{auth_mode:'openai_api',name:'合成API账户',api_key:'sk-proj-synthetic-test-only',api_weight:'12',package_choice:'pkg-one@1'});await page.node('#package-create-account-form').onsubmit({preventDefault(){},target:{querySelector(){return {disabled:false};}}});assert.equal(writes[0].auth_mode,'openai_api');assert.equal(writes[0].api_weight,0);assert.equal(Object.hasOwn(writes[0],'package'),false);await page.click('close');await page.click('create-account');useSyntheticForm(page,{auth_mode:'subscription',kind:'codex',name:'未知合成订阅',subscription_monthly_usd:'200',package_choice:''});await page.node('#package-create-account-form').onsubmit({preventDefault(){},target:{querySelector(){return {disabled:false};}}});assert.equal(Object.hasOwn(writes[1],'package'),false);assert.equal(writes[1].subscription_monthly_usd,200);assert.equal(Object.hasOwn(writes[0],'subscription_monthly_usd'),false);assert.match(page.node('#modal-content').innerHTML,/\$200\.00\/月/);
 });
-test('套餐创建目录迟到和保存后的刷新迟到都不能替换用户新打开的弹窗',async()=>{
- let release;const page=await ui(()=>new Promise(resolve=>{release=()=>resolve(response(packageCatalogFixture()));}));page.run('admin=true;state='+JSON.stringify(packageSnapshot())+';tab="accounts";');const pending=page.click('create-account');await new Promise(setImmediate);await page.click('close');page.run('modal("另一个对话框")');release();await pending;assert.equal(page.node('#modal-content').innerHTML,'另一个对话框');
+test('创建账号无需模板；保存后的刷新不能替换用户新打开的弹窗',async()=>{
+ const page=await ui(()=>{throw Error('创建账号无需读取套餐模板');});page.run('admin=true;state='+JSON.stringify(packageSnapshot())+';tab="accounts";');await page.click('create-account');assert.match(page.node('#modal-content').innerHTML,/订阅月费/);
  let releaseState;const other=await ui((path,options)=>options.method==='POST'?response({id:'new-account'}):path.includes('account-packages')?response(packageCatalogFixture()):new Promise(resolve=>{releaseState=()=>resolve(response(packageSnapshot()));}));other.run('admin=true;state='+JSON.stringify(packageSnapshot())+';tab="accounts";');await other.click('create-account');useSyntheticForm(other,{auth_mode:'subscription',kind:'codex',name:'合成订阅',subscription_monthly_usd:'200',package_choice:''});const submit=other.node('#package-create-account-form').onsubmit({preventDefault(){},target:{querySelector(){return {disabled:false};}}});await new Promise(setImmediate);other.run('modal("刷新期间打开的其他弹窗")');releaseState();await submit;assert.equal(other.node('#modal-content').innerHTML,'刷新期间打开的其他弹窗');
 });
 test('公司公共池空目录可发布首个套餐，模板候选仅包括公共账号',async()=>{
@@ -1858,7 +1868,7 @@ test('公司公共池空目录可发布首个套餐，模板候选仅包括公�
   return response(value);
  });
  page.run('admin=true;managementIdentity={role:"super_admin",company_management:true};departmentView="global";tab="accounts";state='+JSON.stringify(value));
- assert.match(page.run('accountPoolActions()'),/公共池套餐模板/);
+ assert.doesNotMatch(page.run('accountPoolActions()'),/公共池套餐模板/);
  await page.click('package-account-advanced','account-a');
  assert.match(page.node('#package-account-content').innerHTML,/前往公共池套餐模板/);
  const beforePrivate=calls.length;
@@ -2120,7 +2130,7 @@ test('单账号不显示全池权重，混合账号池全局订阅权重只包�
 
 test('公司池列表独立读取订阅与 API 的实际路由权重，拒收过期作用域响应',async()=>{
  const metadata=accountMetadataSnapshot();metadata.capabilities.companyPool=true;
- metadata.accounts.push({...metadata.accounts[0],id:'key-two',auth_mode:'openai_api',api_weight:100});
+ metadata.accounts.push({...metadata.accounts[0],id:'key-two',auth_mode:'openai_api',api_weight:100,api_effective_weight:50});
  const weights=[],fees=[];
  const page=await ui((path,options)=>{
   assert.equal(options.headers['X-Harbor-Department'],'global');
@@ -2131,17 +2141,106 @@ test('公司池列表独立读取订阅与 API 的实际路由权重，拒收过
  page.run('admin=true;managementIdentity={role:"super_admin",company_management:true};departmentView="global";state='+JSON.stringify(metadata)+';tab="accounts"');
  const read=page.run('loadAccountDetails()');
  const renderWeights=()=>page.run('state.accounts.map(accountWeightSummary).join(",")');
- assert.equal(renderWeights(),'暂未获取,暂未获取');
+ assert.equal(renderWeights(),'暂未获取,50.00%');
  weights.shift()(response({mode:'api_mixed',accounts:[{id:metadata.accounts[0].id,effective:0},{id:'key-two',manualApi:true,effective:12.5}]}));
- await new Promise(setImmediate);assert.equal(renderWeights(),'0.00%,12.50%');
+ await new Promise(setImmediate);assert.equal(renderWeights(),'0.00%,50.00%');
  fees.shift()(response({error:{message:'synthetic timeout'}},503));await read;
  page.run('stopAccountDetails()');const retry=page.run('loadAccountDetails()');
  weights.shift()(response({error:{message:'synthetic timeout'}},503));
  fees.shift()(response(accountDetailSnapshot(metadata)));await retry;
- assert.equal(renderWeights(),'0.00%,12.50%');
+ assert.equal(renderWeights(),'0.00%,50.00%');
  page.run('stopAccountDetails()');const stale=page.run('loadAccountDetails()');page.run('departmentView="department-other"');
  weights.shift()(response({accounts:[{id:'key-two',effective:77}]}));fees.shift()(response(accountDetailSnapshot(metadata)));await stale;
  assert.equal(page.run('state.companyWeights.accounts[1].effective'),12.5);
+});
+
+test('一键换算沿用团队和模型筛选并限制公司视图',async()=>{
+ const path='/api/admin/pricing/cny-estimate',calls=[];
+ const value={...snapshot(),capabilities:{companyPool:true}};
+ const data={long_context:{from:'2026-12-11',input_threshold:272000,models:['gpt-6.2-sol']},long_context_count:2,long_context_usd:13.24,platform:'openai',group:'AiWeLink 标准 2×',total_cny:'3.648',tokens:4000000,official_usd:'36.48',official_cny:243.6864,usd_cny:6.68,group_multiplier:2,credits_per_yuan:20,supplement_tokens:0,teams:[{id:'team',name:'合成团队'}],members:[{id:'person',name:'合成员工'}],by_day:[{date:'2026-12-11',known_cny:'3.644',pending:1},{date:'2026-12-10',known_cny:'0.004',pending:0}],by_member:[{member_name:'合成员工',known_cny:'3.648',pending:1}],rates:[{model:'gpt-6.2-sol',input:'2.00',cached:'0.10',output:'10.00'}],
+  rows:[{model:'gpt-6.2-sol',known_cny:'3.648',long_context_count:2,long_context_usd:13.24,priced:1,pending:1}]};
+ const page=await ui(url=>{if(url.startsWith(path)){calls.push(url);return response(data);}return response(value);});
+ page.run('admin=true;managementIdentity={role:"department_admin",department_id:"team"};departmentView="team";state='+JSON.stringify(value));
+ await page.click('cny-estimate');assert.deepEqual(calls,[]);
+ page.run('managementIdentity={role:"super_admin",company_management:true};departmentView="global";requestsFilters={team:"team",model:"gpt-6.2-sol"}');
+ await page.click('cny-estimate');
+ assert.match(page.node('#modal-content').innerHTML,/平台成本换算[\s\S]*估算成本[\s\S]*¥3\.65/);
+ assert.match(page.node('#modal-content').innerHTML,/¥3\.64[\s\S]*¥0\.00/);
+ assert.match(page.node('#modal-content').innerHTML,/class="cny-total"[\s\S]*估算成本[\s\S]*官方 USD × 2 ÷ 20[\s\S]*官方计价[\s\S]*\$36\.48[\s\S]*¥243\.69 · 实际汇率 6\.68[\s\S]*总 Token[\s\S]*4,000,000/);
+ assert.match(page.node('#modal-content').innerHTML,/仅含能归属到员工的用量/);
+ assert.match(page.node('#modal-content').innerHTML,/每充值 1 元到账 20 个计费单位/);
+ assert.doesNotMatch(page.node('#modal-content').innerHTML,/第三方汇率|价目表估算/);
+ page.node('#cny-start').value='2026-12-11';page.node('#cny-end').value='2026-12-11';
+ await page.node('#cny-calculate').onclick();
+ assert.match(page.node('#modal-content').innerHTML,/官方计价已含长上下文加价 <b>\$13\.24<\/b> · 2 笔/);
+ assert.match(page.node('#modal-content').innerHTML,/272,000 Token/);
+ await page.node('#cny-by-model').onclick();
+ assert.match(page.node('#modal-content').innerHTML,/费用明细[\s\S]*gpt-6\.2-sol[\s\S]*¥3\.65/);
+ assert.doesNotMatch(page.node('#modal-content').innerHTML,/待核对/);
+ const query=new URL(calls[0],'http://example.test').searchParams;
+ assert.equal(query.get('team'),'team');assert.equal(query.get('model'),'gpt-6.2-sol');
+ assert.match(query.get('start'),/^\d{4}-\d{2}-\d{2}$/);
+ await page.node('#cny-by-member').onclick();
+ assert.match(page.node('#modal-content').innerHTML,/费用明细[\s\S]*合成员工[\s\S]*¥3\.65/);
+ assert.equal(calls.length,2);
+ page.run('requestsData=null;requestsResolvedQuery="";requestsPendingQuery=""');
+ const toolbar=page.run('requestsSection()');
+ assert.match(toolbar,/class="request-statistics-toolbar"[\s\S]*data-action="cny-estimate"[^>]*>一键换算<\/button><\/div>/);
+
+});
+
+test('Claude 在公司池和部门池都能进入共用的负载均衡设置，按池保存开关和额度',async()=>{
+ for(const company of [false,true])for(const enabled of [['claude'],['claude','gemini'],['claude','openai']]){
+  const value=accountDetailSnapshot(accountMetadataSnapshot()),calls=[];
+  Object.assign(value,{enabledPlatforms:enabled,capabilities:{...value.capabilities,companyPool:true,accountProviderGroups:true,externalApi:true,geminiSubscription:enabled.includes('gemini')}});
+  Object.assign(value.accounts[0],{name:'ExampleClaude',auth_mode:'openai_api',provider_family:'claude',access_method:'external_api',department_id:company?'department-company-pool':'team'});
+  const path=(company?'/api/admin/company-pool':'/api/admin')+'/balancing/api-keys';
+  const page=await ui((url,opt)=>{
+   if(!url.endsWith('/balancing/api-keys'))return response(value);
+   calls.push([url,opt.method,opt.body&&JSON.parse(opt.body)]);
+   if(opt.method==='PATCH')return response({version:8});
+   return response({configuration:{enabled:false,version:7},budgets_available:true,accounts:[{id:'c',name:'ExampleClaude',spent_usd:'0',reserved_usd:'0'}]});
+  });
+  page.run('admin=true;state='+JSON.stringify(value)+';tab="accounts";accountPoolFilters.list="claude";'+(company?"managementIdentity={role:'super_admin',company_management:true};departmentView='global';":"managementIdentity={role:'department_admin',department_id:'team'};departmentView='team';"));
+  const html=page.run('packagePoolSection()');
+  assert.match(html,/ExampleClaude/);
+  assert.match(html,/data-action="pool-key-settings"[^>]*>负载均衡/);
+  assert.doesNotMatch(html,/API Key 分流/);
+  await page.click('pool-key-settings');
+  assert.match(page.node('#pool-key-controls').innerHTML,/ExampleClaude/);
+  const toggle=page.node('#pool-key-enabled');toggle.checked=true;await toggle.onchange();
+  const limit=page.node('#pool-key-limit-0');limit.value='25';limit.reportValidity=()=>true;
+  await page.node('#pool-key-budget-save').onclick();
+  assert.deepEqual(calls.map(row=>row[0]),[path,path,path,path]);
+  assert.deepEqual(calls[1].slice(1),['PATCH',{enabled:true,expected_version:7}]);
+  assert.deepEqual(calls[2][2],{enabled:true,limits:{c:'25'},reset:[],expected_version:8});
+  page.run("state.enabledPlatforms=['openai'];packagePoolSection()");
+  await page.click('pool-key-settings');
+  assert.equal(calls.length,4);
+ }
+});
+
+test('公司池负载均衡直接切换 Key 并保留 USD 上限',async()=>{
+ const value={...snapshot(),capabilities:{companyPool:true,accountProviderGroups:true}},writes=[];
+ const base='/api/admin/company-pool/balancing',path=base+'/api-keys';
+ const data={configuration:{enabled:false,weights:{},version:3},budgets_available:true,
+  accounts:[{id:'key-one',name:'合成公司 Key',enabled:1,state:'ready',limit_usd:null,spent_usd:'0',reserved_usd:'0'}]};
+ const page=await ui((url,opt)=>{
+  if(url===base+'/explanation')return response({nightly:true,transfers:{times:['10:00'],version:1},manualExpiresAt:null,configuration:{mode:'auto',version:1,weights:{}},accounts:[]});
+  if(url===path&&opt.method==='PATCH'){writes.push(JSON.parse(opt.body));return response({version:4});}
+  return response(url===path?data:value);
+ });
+ page.run('admin=true;managementIdentity={role:"super_admin",company_management:true};departmentView="global";state='+JSON.stringify(value)+';tab="accounts";');
+ assert.doesNotMatch(page.run('accountPoolActions()'),/API Key 分流/);
+ await page.click('company-pool-weights');
+ assert.match(page.node('#pool-key-controls').innerHTML,/对新受理的请求生效，已排队的请求仍可能使用原 Key/);
+ const toggle=page.node('#pool-key-enabled');toggle.checked=true;await toggle.onchange();
+ assert.deepEqual(writes[0],{enabled:true,expected_version:3});
+ assert.match(page.node('#pool-key-controls').innerHTML,/<details[\s\S]+每把 Key 的额度/);
+ assert.doesNotMatch(page.node('#pool-key-controls').innerHTML,/分流比例/);
+ const limit=page.node('#pool-key-limit-0');limit.value='100';limit.reportValidity=()=>true;
+ await page.node('#pool-key-budget-save').onclick();
+ assert.deepEqual(writes[1],{enabled:true,limits:{'key-one':'100'},reset:[],expected_version:4});
 });
 
 test('公司池负载均衡在同页切换自动时点与手动权重，一次保存当前模式',async()=>{
@@ -2543,10 +2642,14 @@ test('员工总限额在类型配置、员工列表和复制信息中独立于�
  assert.match(page.run('memberLimitSummary('+JSON.stringify(member)+',{})'),/每日.*\$125\.00<\/strong> \/ \$250\.00/);
 });
 
-test('参考用量分列实价和估算，无可靠依据的记录不显示旧计价状态',async()=>{
+test('员工参考用量有无估算均只显示金额，保留读取状态',async()=>{
  const page=await ui(()=>response({})),standard={known:1,total:12,unmetered:1,unpriced:1,estimated:{requests:1,low_exact:'6',high_exact:'12'}};
  const html=page.run('memberUsageSummary({standard:'+JSON.stringify(standard)+'},{})');
- assert.equal(html,'$12.00<small>1条已计价 · 1条估算 $6.00～$12.00</small>');
+ assert.equal(html,'$12.00');
+ assert.equal(html,page.run('memberUsageSummary({standard:{total:12}},{})'));
+ const retained=page.run('memberUsageSummary({reference_usage:'+JSON.stringify(standard)+',retainedUsageAt:1780000000000},{usagePending:true})');
+ assert.match(retained,/^\$12\.00<small>上次读取 /);
+ assert.doesNotMatch(retained,/条已计价|条估算/);
 });
 test('员工参考用量统一显示滚动7天合计，不随限额的周期、模型和启用状态切换',async()=>{
  const page=await ui(()=>response({})),data=memberPage();
@@ -2809,10 +2912,9 @@ test('主设置保存期间锁定时点与编辑控件，失败后按原状态�
 });
 
 test('API 使用范围带独立版本，留空凭据保留原 Key',async()=>{
- const writes=[],value={...snapshot(),capabilities:{...snapshot().capabilities,apiAccountScope:true},keys:[],sessions:[],accounts:managedAccounts().map(row=>row.auth_mode==='openai_api'?{...row,api_usage_scope:'explicit_api',api_scope_version:3}:row)},page=await ui((path,options)=>{if(options.method==='PATCH'){writes.push({path,body:JSON.parse(options.body)});return response({});}return response(value);});page.run('admin=true;state='+JSON.stringify(value)+';tab="accounts";');
+ const writes=[],value={...snapshot(),capabilities:{...snapshot().capabilities,apiAccountScope:true},keys:[],sessions:[],accounts:managedAccounts().map(row=>row.auth_mode==='openai_api'?{...row,api_usage_scope:'explicit_api',api_scope_version:3}:row)},page=await ui((path,options)=>{if(path==='/api/admin/balancing/api-keys')return response({configuration:{enabled:true,weights:{},version:0},accounts:value.accounts.map(row=>({...row,limit_usd:null}))});if(options.method==='PATCH'){writes.push({path,body:JSON.parse(options.body)});return response({});}return response(value);});page.run('admin=true;state='+JSON.stringify(value)+';tab="accounts";');
  await page.click('api-account-settings','api-one');assert.match(page.node('#modal-content').innerHTML,/name="api_usage_scope"/);assert.match(page.node('#modal-content').innerHTML,/<option value="explicit_api" selected/);assert.doesNotMatch(page.node('#modal-content').innerHTML,/name="api_weight"/);
  useSyntheticForm(page,{api_key:'',api_usage_scope:'shared'});await page.node('#dialog-form').onsubmit({preventDefault(){},target:{querySelector(){return {disabled:false};}}});assert.deepEqual(writes[0],{path:'/api/admin/accounts/api-one',body:{api_usage_scope:'shared',expected_api_scope_version:3}});
- await page.click('api-weights','api-one');assert.match(page.node('#modal-content').innerHTML,/合成API Key一[\s\S]*可用[\s\S]*合成API Key二[\s\S]*已停用/);assert.doesNotMatch(page.node('#modal-content').innerHTML,/name="api_key"|name="api_usage_scope"|name="api_weight"/);assert.equal(writes.length,1);
  assert.deepEqual(JSON.parse(page.run('JSON.stringify(apiUsageScopeFields({get:()=>"explicit_api"}))')),{api_usage_scope:'explicit_api'});
  assert.throws(()=>page.run('apiUsageScopeFields({get:()=>"forged"})'),/请选择API使用范围/);
  page.run('state.capabilities.apiAccountScope=false');assert.equal(page.run('apiUsageScopeControl()'),'');assert.deepEqual(JSON.parse(page.run('JSON.stringify(apiUsageScopeFields({get:()=>"explicit_api"}))')),{});
@@ -3208,8 +3310,8 @@ test('公司管理员仅能通过公共账号管理弹窗读改订阅及自动�
  assert.equal(calls.length,0);
  await page.click('manage-account','public');
  assert.match(page.node('#modal-content').innerHTML,/订阅月费/);
- assert.match(page.node('#modal-content').innerHTML,/套餐设置/);
- assert.match(page.node('#modal-content').innerHTML,/account-setting-actions[^>]*>.*订阅月费.*套餐设置.*aria-checked="false"[^>]*>额外额度 · 关/);
+ assert.doesNotMatch(page.node('#modal-content').innerHTML,/套餐设置/);
+ assert.match(page.node('#modal-content').innerHTML,/account-setting-actions[^>]*>.*订阅月费.*aria-checked="false"[^>]*>额外额度 · 关/);
  await page.click('account-auto-extra','public');
  assert.deepEqual(calls.find(call=>call.method==='PATCH'),{path:'/api/admin/company-pool/accounts/public',method:'PATCH',payload:{auto_extra_usage:true}});
  assert.match(page.node('#modal-content').innerHTML,/aria-checked="true"[^>]*>额外额度 · 开/);
@@ -3864,6 +3966,42 @@ test('公司历史迁移提供北京时间周计划与立即迁移，团队没�
  assert.doesNotMatch(page.run('managementSettings()'),/历史数据迁移/);
 });
 
+test('手动迁移按服务器回执区分沿用与新建，保留未保存的计划和实际截止',async()=>{
+ const day=86400000,at=Date.parse('2026-12-20T18:07:00+08:00'),old=at-8*day;
+ const prior={id:'first-run',created_at:at-day,cutoff_at:old,effective_cutoff_at:old,status:'running'};
+ const data={settings:{enabled:false,weekday:5,minute:30,version:1},runs:[prior],preview:{at,protected_from:at-7*day},
+  execution:{mode:'external',activated:true,paired:true,gateway_configured:true,worker:{started:false,reason:'archive_connection_missing'}}};
+ let reject=false;
+ const page=await ui((path,opts)=>{
+  if(!path.endsWith('/run'))return response(data);
+  if(reject)return response({error:{message:'暂时无法创建'}},503);
+  const {cutoff}=JSON.parse(opts.body);
+  return response(cutoff===null?{...prior,reused:true,requested_effective_cutoff_at:at-7*day}:
+   {...prior,id:'new-run',created_at:at,cutoff_at:cutoff,effective_cutoff_at:cutoff,status:'pending',reused:false,requested_effective_cutoff_at:cutoff});
+ });
+ page.run("admin=true;managementIdentity={role:'super_admin',company_management:true};departmentView='global';state="+JSON.stringify({...snapshot(),capabilities:{historyArchive:true}}));
+ await page.run("openHistoryArchive('body')");
+ assert.match(page.node('#modal-content').innerHTML,/主库已配对，冷库已激活。迁移服务未配置冷库连接。排队任务暂不执行/);
+ assert.match(page.run('archiveDate(0)'),/1970/);
+ const result=page.node('#archive-result'),cut=page.node('#archive-manual-cutoff'),button=page.node('#archive-now');
+ const save=()=>button.onclick({currentTarget:button});
+ assert.match(result.textContent,/预计沿用现有任务.*first-run/);
+ assert.equal(page.node('#archive-preview').textContent,page.run('beijingDate('+old+')'));
+ const plan=page.node('#dialog-form [name="cutoff_days"]');plan.value='21';
+ await save();assert.match(result.textContent,/已沿用现有任务.*first-run.*后续区间未追加/);
+ assert.ok(result.textContent.includes(page.run('beijingDate('+(at-7*day)+')')));
+ assert.equal(plan.value,'21');assert.equal(page.node('#archive-preview').dateTime,new Date(old).toISOString());
+ cut.value='2026-12-01T08:00';cut.oninput();assert.equal(result.textContent,'');
+ reject=true;await save();assert.equal(page.node('#form-error').textContent,'暂时无法创建');
+ assert.equal(cut.disabled,false);assert.equal(button.disabled,false);
+ reject=false;await save();assert.match(result.textContent,/已创建迁移任务.*排队中.*new-run/);
+ assert.equal(page.node('#form-error').textContent,'');
+ cut.value='';cut.oninput();assert.match(result.textContent,/预计沿用现有任务.*new-run/);
+ assert.match(page.run("archiveExecutionHint({mode:'external',paired:true,activated:true,gateway_configured:true,worker:{started:false,reason:'archive_inactive'}})"),/冷库已激活。迁移服务尚未读取冷库激活状态/);
+ assert.match(page.run("archiveExecutionHint({mode:'legacy',worker:{started:null}})"),/未收到近期调度状态/);
+ assert.match(page.run("archiveExecutionHint({mode:'legacy',worker:{started:true}})"),/迁移调度已启动/);
+});
+
 test('选择测试订阅后自动读取其模型，发送与模型目录使用同一账号',async()=>{
  const catalogs=[],posts=[];
  const page=await ui((path,options)=>{
@@ -4077,6 +4215,35 @@ test('团队管理员选中员工后按访问操作流程批量续期',async()=>
  assert.doesNotMatch(page.run('pagedMembersSection()'),/members-renew-keys/);
 });
 
+test('批量重置固定选中员工并展示资格和逐人重置日期',async()=>{
+ const value=pagedSnapshot(),writes=[],endpoint='/api/admin/member-action-batches',batch='12345678-1234-1234-1234-123456789abc';
+ value.capabilities.memberActions=true;value.capabilities.memberReferenceUsageReset=true;
+ let executed=false;
+ const items=[{member_name:'员工甲',status:'pending',before_state:{weekly:{next_reset_at:Date.parse('2026-12-08T18:00:00+08:00'),rules:[{scope:'employee',limit_usd:'400'}]}},notes:[]},
+  {member_name:'员工乙',status:'skipped',reason:'weekly_limit_not_enabled',before_state:{weekly:null},notes:[]}];
+ const page=await ui((path,options)=>{
+  if(options.method==='GET'&&path.startsWith(endpoint))return response({id:batch,status:executed?'completed':'preview',direction:'apply',operation:{kind:'weekly_limit_reset'},items:executed?[{...items[0],status:'success',after_state:{weekly:{next_reset_at:Date.parse('2026-12-15T18:00:00+08:00')}}},items[1]]:items,counts:executed?{success:1,skipped:1}:{pending:1,skipped:1},expires:Date.now()+30000});
+  if(options.method==='GET')return response({rows:[],types:[],pagination:{page:1,pageSize:20,total:0,totalPages:1}});
+  writes.push([path,JSON.parse(options.body)]);
+  executed=path.endsWith('/execute');
+  return response({id:batch,status:executed?'completed':'preview'});
+ });
+ page.run('admin=true;tab="members";departmentView="team";managementIdentity={role:"department_admin",department_id:"team"};state='+JSON.stringify(value));
+ assert.match(page.run('pagedMembersSection()'),/data-action="members-reset-weekly-limits"[^>]*disabled[^>]*>批量重置/);
+ page.run('memberSelection=new Map([["a",{id:"a"}],["b",{id:"b"}]])');
+ await page.click('members-reset-weekly-limits');
+ assert.match(page.node('#modal-content').innerHTML,/固定已选 2 名员工/);
+ useSyntheticForm(page,{});
+ await page.node('#dialog-form').onsubmit({preventDefault(){},target:{querySelector(){return {disabled:false};}}});
+ assert.match(page.node('#access-batch-content').innerHTML,/恢复至 \$400\.00/);
+ assert.match(page.node('#access-batch-content').innerHTML,/从执行时间起重新计算 7 天/);
+ assert.match(page.node('#access-batch-content').innerHTML,/未启用 7 天限额/);
+ await page.click('access-batch-execute');
+ assert.match(page.node('#access-batch-content').innerHTML,/下次自动重置.*2026\/12\/15/);
+ assert.deepEqual(writes,[[endpoint+'/preview',{kind:'weekly_limit_reset',member_ids:['a','b']}],[endpoint+'/'+batch+'/execute',{}]]);
+ assert.doesNotMatch(page.node('#access-batch-content').innerHTML,/access-batch-undo/);
+});
+
 test('有权限的公司和团队管理员从参考用量列重置指定员工',async()=>{
  const calls=[],id='b87730fd-3862-4a76-b658-236d79fe96cc',value=pagedSnapshot();
  const data={rows:[{id,name:'合成员工',key_count:0,enabled:1,usage_limits:{enabled:true,version:1},limit_usage:[{scope:'employee',hours:168,limit_usd:'400',remaining_usd:'390',next_reset_at:1000000,previous_reset_at:null}],standard:{total:12.34}}],types:[],pagination:{page:1,pageSize:20,total:1,totalPages:1}};
@@ -4127,4 +4294,59 @@ test('部门管理在同一弹窗设置模型、推理等级和 Fast',async()=>{
  await page.click('department-model-access','test-team');
  assert.match(page.node('#modal-content').innerHTML,/role="tab"[^>]*>Google Antigravity/);
  assert.match(page.node('#modal-content').innerHTML,/value="gemini\/test" checked/);
+});
+
+test('external account uses its connection method as the account label',async()=>{
+ const page=await ui(()=>response({}));
+ const data=accountDetailSnapshot(accountMetadataSnapshot());
+ Object.assign(data.accounts[0],{auth_mode:'openai_api',access_method:'external_api'});
+ page.run('admin=true;state='+JSON.stringify(data)+";accountPoolFilters.list='keys';");
+ assert.match(page.run('packagePoolTable()'),/<small>外部 API<\/small>/);
+ page.run("openAccountManagement('account-one')");
+ assert.match(page.node('#modal-content').innerHTML,/<p class="hint">外部 API<\/p>/);
+});
+
+
+test('platform account tabs show each account once with its configured access type',async()=>{
+ const page=await ui(()=>response({})),data=accountDetailSnapshot(accountMetadataSnapshot());
+ data.capabilities.accountProviderGroups=true;
+ data.enabledPlatforms=['openai','claude','gemini'];
+ const base=data.accounts[0];
+ data.accounts=[{...base,name:'OpenAI 来源甲'},
+  {...base,id:'official',name:'OpenAI 来源乙',auth_mode:'openai_api'},
+  {...base,id:'claude-api',name:'Claude 来源甲',provider_family:'claude',access_method:'external_api',auth_mode:'openai_api'},
+  {...base,id:'agy',name:'AGY 来源甲',kind:'gemini',auth_mode:'platform'}];
+ page.run('state='+JSON.stringify(data)+";accountPoolFilters.list='openai';");
+ const openai=page.run('packagePoolTable()');
+ assert.match(openai,/<th>类型<\/th>/);assert.match(openai,/官方 Key/);
+ assert.match(openai,/OpenAI 来源甲/);assert.doesNotMatch(openai,/Claude 来源甲/);
+ page.run("accountPoolFilters.list='claude'");
+ assert.match(page.run('packagePoolTable()'),/Claude 来源甲[^]*第三方 Key/);
+ page.run("state.enabledPlatforms=['openai'];");
+ assert.deepEqual(JSON.parse(page.run('JSON.stringify(accountPoolTabs().map(([id])=>id))')),['openai']);
+ assert.doesNotMatch(page.run('packagePoolTable()'),/Claude 来源甲/);
+});
+
+test('在 API 账号设置里单独改名不提交凭据或使用范围',async()=>{
+ const writes=[];
+ const value={...snapshot(),capabilities:{...snapshot().capabilities,apiAccountScope:true},keys:[],sessions:[],
+  accounts:managedAccounts().map(row=>row.auth_mode==='openai_api'?{...row,api_usage_scope:'shared',api_scope_version:4}:row)};
+ const page=await ui((path,options)=>{
+  if(options.method==='PATCH'){writes.push({path,body:JSON.parse(options.body)});return response({});}
+  return response(value);
+ });
+ page.run('admin=true;state='+JSON.stringify(value)+';tab="accounts";');
+ await page.click('api-account-settings','api-one');
+ assert.match(page.node('#modal-content').innerHTML,/<input name="name" maxlength="60" required value=/);
+ useSyntheticForm(page,{name:' API 备用账号 ',api_key:'',api_usage_scope:'shared'});
+ await page.node('#dialog-form').onsubmit({preventDefault(){},target:{querySelector(){return {disabled:false};}}});
+ assert.deepEqual(writes,[{path:'/api/admin/accounts/api-one',body:{name:'API 备用账号'}}]);
+});
+
+test('API 实时负载忽略历史权重，耗尽时即使旧值为100也显示零',async()=>{
+ const page=await ui(()=>response({}));
+ const weight=row=>page.run('accountWeightSummary('+JSON.stringify({auth_mode:'openai_api',enabled:1,state:'ready',api_weight:100,...row})+')');
+ assert.equal(weight({route_block:'quota_exhausted',api_effective_weight:100}),'0.00%');
+ assert.equal(weight({api_effective_weight:50}),'50.00%');
+ assert.equal(weight({}),'待确认');
 });

@@ -1,9 +1,10 @@
 import {createHistoricalContextIndexPacer} from './historical-context-index.mjs';
-import {createHistoryArchivePacer} from './postgres-history-archive-pacer.mjs';
+import {archivePoolAvailable,createHistoryArchivePacer} from './postgres-history-archive-pacer.mjs';
 import {recordingIndexShouldYield} from './recording-index-pressure.mjs';
 import {requestCountHoursInstalled,refreshRequestCountHour} from './postgres-request-count-hours.mjs';
 import {departmentQuotaHoursInstalled,refreshDepartmentQuotaHour} from './postgres-department-quota-hours.mjs';
 import {createHistoryArchiveWorker} from './postgres-history-archive-worker.mjs';
+import {createArchiveWorkerStatus} from './postgres-history-archive-status.mjs';
 import {historyArchiveActivation,verifyHistoryArchive} from './postgres-history-archive.mjs';
 import {openExternalHistoryArchive} from './postgres-history-archive-runtime.mjs';
 import {verifyAccountResetCredits} from './postgres-account-reset-credits.mjs';
@@ -148,19 +149,20 @@ export async function createPostgresWorker(options={}){
         if(maintainingCount)countHourError=error.code||'refresh_failed';else hourError=error.code||'refresh_failed';
       }).finally(()=>{hourWork=null;maintainingCount=false;});
     }
-    const archive=(store.historyArchive||externalHistoryArchive?.readyForMigration)&&recordingMonitor?createHistoryArchiveWorker(store,{clock:options.clock,
-      canMove:async()=>!yieldIndex&&!archiveYield&&recordingMonitor.captureAllowed()&&store.pool.idleCount>0&&!store.pool.waitingCount}):null;
+    const archive=(store.historyArchive||externalHistoryArchive?.readyForMigration)&&recordingMonitor?createHistoryArchiveWorker(store,{clock:options.clock,batchSize:10,
+      canMove:async()=>!yieldIndex&&!archiveYield&&recordingMonitor.captureAllowed()&&archivePoolAvailable(store.pool,concurrency)}):null;
     const acceleratedArchive=externalHistoryArchive?.readyForMigration===true;
     const archivePacer=archive?createHistoryArchivePacer(archive.step,{
       accelerated:acceleratedArchive,
       beforeTick:acceleratedArchive?async()=>{archiveYield=await recordingIndexShouldYield(runtimeDirectory);}:undefined
     }):null;
-    const start=()=>{const result=runtime.start();archivePacer?.start();if(recordingMonitor&&!recordingTimer){
+    const archiveStatus=createArchiveWorkerStatus(store,{pacer:archivePacer,recordingEnabled,concurrency});
+    const start=()=>{const result=runtime.start();archivePacer?.start();archiveStatus.start();if(recordingMonitor&&!recordingTimer){
       // A slow maintenance schedule must not prevent fresh storage samples.
       // The monitor retains its existing single-flight and freshness limits.
       recordingTimer=setInterval(()=>{void recordingMonitor.refresh();},1000);recordingTimer.unref();
     }if((hourCache||departmentInstalled)&&!hourTimer){hourTimer=setInterval(maintainHour,hourCache&&departmentInstalled?30000:60000);hourTimer.unref();}return result;};
-    return {store,jobs,planning,extraUsage,recordingBackend,recordingStorage:recordingMonitor,start,runOnce:runtime.runOnce,status:()=>({...runtime.status(),departmentQuotaHours:{installed:hourCache,running:!!hourWork&&!maintainingCount,error:hourError},requestCountHours:{installed:countHourCache,running:!!hourWork&&maintainingCount,error:countHourError},historyArchive:{installed:store.historyArchive||store.historyArchiveControl===true,...(archivePacer?.status()??{running:false,error:null})},database:store.status(),departments:{installed:departmentInstalled,supportedKinds:Object.keys(handlers),unsupportedKinds:[]},recording:{enabled:!!recordingBackend,storage:recordingMonitor?.status()??null,pausedKinds:pausedKinds()}}),close:()=>closePromise??=(async()=>{clearInterval(recordingTimer);clearInterval(hourTimer);recordingTimer=null;const archiveClosing=archivePacer?.close();await runtime.close();await hourWork;await archiveClosing;const recordingStorage=await recordingMonitor?.close();await recordingProbeStore?.close();await externalHistoryArchive?.close();await store.close();return {recordingStorage};})()};
+    return {store,jobs,planning,extraUsage,recordingBackend,recordingStorage:recordingMonitor,start,runOnce:runtime.runOnce,status:()=>({...runtime.status(),departmentQuotaHours:{installed:hourCache,running:!!hourWork&&!maintainingCount,error:hourError},requestCountHours:{installed:countHourCache,running:!!hourWork&&maintainingCount,error:countHourError},historyArchive:archiveStatus.status(),database:store.status(),departments:{installed:departmentInstalled,supportedKinds:Object.keys(handlers),unsupportedKinds:[]},recording:{enabled:!!recordingBackend,storage:recordingMonitor?.status()??null,pausedKinds:pausedKinds()}}),close:()=>closePromise??=(async()=>{clearInterval(recordingTimer);clearInterval(hourTimer);recordingTimer=null;const archiveClosing=Promise.all([archivePacer?.close(),archiveStatus.close()]);await runtime.close();await hourWork;await archiveClosing;const recordingStorage=await recordingMonitor?.close();await recordingProbeStore?.close();await externalHistoryArchive?.close();await store.close();return {recordingStorage};})()};
   }catch(error){clearInterval(recordingTimer);await runtime?.close();await recordingMonitor?.close();await recordingProbeStore?.close();await externalHistoryArchive?.close();await store.close();throw error;}
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){

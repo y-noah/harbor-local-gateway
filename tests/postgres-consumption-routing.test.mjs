@@ -16,6 +16,8 @@ async function fixture(t,{schema=true}={}){
  const at=Date.parse('2026-11-12T08:00:00Z'),clock=()=>at,member={id:randomUUID(),key_id:randomUUID()},otherKey=randomUUID(),policy=createPostgresConsumptionPolicy(store,{clock});await store.run("INSERT INTO harbor.members(id,name,created) VALUES($1,'合成来源员工',$2)",member.id,at);for(const key of [member.key_id,otherKey])await store.run("INSERT INTO harbor.keys(id,member_id,digest,prefix,created) VALUES($1,$2,$1,'synthetic',$3)",key,member.id,at);
  async function account(source,patch={}){const id=randomUUID(),quota=JSON.stringify({checked:at,remaining:50,plan:'pro',windows:[{used:50,minutes:10080,reset:at+86400000}]});await store.run("INSERT INTO harbor.accounts(id,name,home,state,auth_mode,api_weight,quota_json,enabled,route_block) VALUES($1,'合成来源账号','synthetic','ready',$2,$3,$4,$5,$6)",id,source==='api'?'openai_api':'subscription',patch.api_weight??20,quota,patch.enabled??1,patch.route_block??null);return id;}
  const api=await account('api'),subscription=await account('subscription'),router=createPostgresRouter(store,{clock}),service=createPostgresConsumptionRouting(store,{router,clock,schemaAvailable:schema}),payload={model:'gpt-6.1-sol',input:'完整合成上下文'},headers={'thread-id':'synthetic-thread'};
+ // The API pool is opt-in. Explicitly enable only the fixture's test pools.
+ await router.saveApiKeyAllocation({enabled:true,expected_version:0});
  const set=async(value,key=member.key_id)=>{const current=await policy.read(key);return policy.set(key,{consumption_policy:value,expected_consumption_policy_version:current.consumption_policy_version});};
  const resolve=(value=payload,head=headers,identity=member)=>store.transaction(()=>service.resolve(identity,value,head));
  const admission=async route=>{const requestId=randomUUID(),attempt={source:'api',account_id:route.account.id,state:'rejected',usage_known:true,started:at,ended:at,input:0,output:0,cached:0,error_code:'upstream_quota_exhausted'};await store.run("INSERT INTO harbor.requests(id,member_id,key_id,account_id,session_id,route_version,started,status,ip,model,handoff_input,consumption_policy,consumption_policy_version,consumption_source,consumption_fallback,consumption_attempts) VALUES($1,$2,$3,$4,$5,$6,$7,'running','synthetic',$8,'replayable',$9,$10,'api',false,$11::jsonb)",requestId,member.id,member.key_id,route.account.id,route.session.id,route.session.route_version,at,payload.model,route.consumption.consumption_policy,route.consumption.consumption_policy_version,JSON.stringify([attempt]));return requestId;};
@@ -53,11 +55,13 @@ test('catalog uses readonly original source group eligibility including zero-wei
 test('unnamed new sessions can fallback using their private accepted identity',options,async t=>{const f=await fixture(t);await f.set('api_first');const route=await f.resolve(f.payload,{}),requestId=await f.admission(route);const next=await f.fallback(route,requestId,{headers:{}});assert.equal(next.session.id,route.session.id);assert.equal(next.account.id,f.subscription);});
 test('login errors and disabled API configuration never masquerade as exhaustion',options,async t=>{const f=await fixture(t);await f.set('api_first');await f.store.run("UPDATE harbor.accounts SET route_block='login_expired' WHERE id=$1",f.api);await assert.rejects(f.resolve(),{code:'consumption_api_unavailable'});await f.store.run("UPDATE harbor.accounts SET enabled=0,route_block='quota_exhausted' WHERE id=$1",f.api);await assert.rejects(f.resolve(),{code:'consumption_api_unavailable'});});
 test('source routing refuses fabricated internal scopes',options,async t=>{const f=await fixture(t);await assert.rejects(f.store.transaction(()=>f.router.resolve(f.member,f.payload,f.headers,{consumptionScope:{accountIds:new Set([f.api]),rebind:true}})),{code:'consumption_scope_invalid'});});
-test('API-only 使用可用账号且不创建占比调度记录',options,async t=>{
+test('API-only 更新自己的轮询状态，且不修改订阅调度',options,async t=>{
  const f=await fixture(t),api2=await f.account('api',{api_weight:0});
  await f.set('api_only');
  const route=await f.resolve();assert.ok([f.api,api2].includes(route.account.id));
- assert.equal(await f.store.get("SELECT value FROM harbor.gateway_settings WHERE name='routing_schedule.consumption_api'"),undefined);
+ const apiSchedule=await f.store.get("SELECT value FROM harbor.gateway_settings WHERE name='routing_schedule.consumption_api'");
+ assert.ok(JSON.parse(apiSchedule.value).signature.includes('api_round_robin'));
+ assert.equal(await f.store.get("SELECT value FROM harbor.gateway_settings WHERE name='routing_schedule.consumption_subscription'"),undefined);
  await f.store.run("UPDATE harbor.accounts SET route_block='quota_exhausted' WHERE id=$1",route.account.id);
  const next=await f.resolve();assert.equal(next.account.id,route.account.id===f.api?api2:f.api);assert.equal(next.session.id,route.session.id);
 });

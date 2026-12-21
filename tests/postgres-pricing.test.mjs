@@ -92,7 +92,14 @@ test('PG结算与回算并发遵守请求行锁，不覆盖结算或将未知计
 test('PG关闭取消官方请求并等待清理，关闭后不再发布',integration,()=>fixture(async({store,runtime})=>{
  let entered;const started=new Promise(resolve=>entered=resolve);
  const worker=createPostgresPricingRuntime(store,{clock:()=>at,fetchImpl:async(_url,{signal})=>{entered();return new Promise((_resolve,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));}});
- const before=(await runtime.status()).state,pending=worker.refresh({force:true});await started;await worker.close();await pending;assert.deepEqual((await runtime.status()).state,before);assert.throws(()=>worker.backfill(),{code:'service_stopping'});
+ const pending=worker.refresh({force:true});
+ await started;
+ const before=await runtime.status();
+ assert.equal(before.rates.filter(rate=>rate.model.startsWith('claude-')).length,19);
+ const opus=before.rates.find(rate=>rate.model==='claude-opus-5-5');
+ assert.deepEqual([opus.input,opus.cached,opus.output],['4.00','0.20','20.00']);
+ await worker.close();await pending;
+ assert.deepEqual((await runtime.status()).state,before.state);assert.throws(()=>worker.backfill(),{code:'service_stopping'});
 }));
 
 test('PG管理适配器鉴权、读取body和GET/PATCH/refresh入口',integration,()=>fixture(async({store,record})=>{

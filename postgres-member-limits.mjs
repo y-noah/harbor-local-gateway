@@ -10,15 +10,41 @@ import {createAdminDepartments} from './postgres-admin-departments.mjs';
 const fail=(status,message,code='invalid_member_limits')=>{throw new AppError(status,message,code);};
 const isShared=rules=>rules[0]?.scope==='employee';
 const rollingLimitResetKey=memberId=>'member.rolling_limit_reset.'+memberId;
+export const weeklyResetAnchorPrefix='member.weekly_reset_anchor.';
 export async function resetPostgresMemberRollingLimit(store,memberId,at){
   await store.run(`INSERT INTO harbor.gateway_settings(name,value) VALUES($1,$2)
     ON CONFLICT(name) DO UPDATE SET value=GREATEST(harbor.gateway_settings.value::bigint,EXCLUDED.value::bigint)::text`,
-    rollingLimitResetKey(memberId),String(at));
+    weeklyResetAnchorPrefix+memberId,String(at));
+}
+async function memberWeeklyResets(store,ids,at){
+  if(!ids.length)return new Map();
+  const rows=await store.all('SELECT name,value FROM harbor.gateway_settings WHERE name=ANY($1::text[])',
+    ids.flatMap(id=>[rollingLimitResetKey(id),weeklyResetAnchorPrefix+id]));
+  const resets=new Map();
+  for(const {name,value} of rows){
+    const time=Number(value);
+    if(!Number.isSafeInteger(time)||time<=0||time>at)continue;
+    const isAnchor=name.startsWith(weeklyResetAnchorPrefix);
+    const id=name.slice(isAnchor?weeklyResetAnchorPrefix.length:rollingLimitResetKey('').length);
+    const reset=resets.get(id)??{};
+    reset[isAnchor?'anchor':'cutoff']=time;
+    resets.set(id,reset);
+  }
+  return resets;
+}
+export async function postgresMemberWeeklyResetSnapshot(store,member,at){
+  const limits=postgresMemberLimitConfiguration(member);
+  const rules=limits.enabled?limits.rules.filter(rule=>rule.hours===168):[];
+  if(!rules.length)return null;
+  const reset=await memberWeeklyResets(store,[member.id],at);
+  const {cutoff,anchor}=reset.get(member.id)??{};
+  const cycle=employeeSevenDayWindow(member.created,at,cutoff,anchor);
+  return {expected_version:limits.version,next_reset_at:cycle.next_reset_at,previous_reset_at:cycle.inclusive?null:cycle.start,rules};
 }
 // Keep the accounting anchor internal to the stored configuration DTO.
 const anchor=Symbol('memberCreated');
 function limitWindow(rule,at,resetAt,config){
-  return rule.hours===168?employeeSevenDayWindow(config[anchor],at,resetAt):memberLimitWindow(rule.hours,at);
+  return rule.hours===168?employeeSevenDayWindow(config[anchor],at,resetAt?.cutoff,resetAt?.anchor):memberLimitWindow(rule.hours,at);
 }
 
 export function postgresMemberLimitConfiguration(row){
@@ -38,17 +64,6 @@ export function createPostgresMemberLimits(store,{clock=Date.now,admissionUsage,
     const row=await store.get('SELECT usage_limits,usage_limits_version,created FROM harbor.members WHERE id=$1 AND removed_at IS NULL'+(departmentId?' AND department_id=$2':'')+(lock?' FOR UPDATE':''),memberId,...(departmentId?[departmentId]:[]));
     if(!row)fail(404,'员工不存在或已移除');
     return postgresMemberLimitConfiguration(row);
-  }
-  async function rollingResets(ids,at){
-    if(!ids.length)return new Map();
-    const prefixLength=rollingLimitResetKey('').length;
-    const {start}=memberLimitWindow(168,at);
-    const rows=await store.all(`SELECT name,value FROM harbor.gateway_settings
-      WHERE name=ANY($1::text[])`,ids.map(rollingLimitResetKey));
-    return new Map(rows.flatMap(({name,value})=>{
-      const resetAt=Number(value);
-      return resetAt>start&&resetAt<=at?[[name.slice(prefixLength),resetAt]]:[];
-    }));
   }
   async function currentBook(){
     const row=await store.get("SELECT p.book FROM harbor.gateway_settings s JOIN harbor.pricing_versions p ON p.id=(s.value::jsonb->>'active') WHERE s.name='pricing.state'");
@@ -202,7 +217,7 @@ export function createPostgresMemberLimits(store,{clock=Date.now,admissionUsage,
     const configurations=rows.map(row=>({id:row.id,config:postgresMemberLimitConfiguration(row)})),result=new Map();
     if(!configurations.length)return result;
     const book=configurations.some(({config})=>config.rules.length&&!isShared(config.rules))?await currentBook():null;signal?.throwIfAborted();
-    const resets=await rollingResets(configurations.filter(({config})=>config.rules.some(rule=>rule.hours===168)).map(({id})=>id),at);
+    const resets=await memberWeeklyResets(store,configurations.filter(({config})=>config.rules.some(rule=>rule.hours===168)).map(({id})=>id),at);
     const shared=configurations.filter(({config})=>isShared(config.rules));
     if(shared.length>1){for(const [id,value] of await sharedPageStatus(shared,at,resets))result.set(id,value);signal?.throwIfAborted();}
     for(const {id,config} of configurations){if(result.has(id))continue;signal?.throwIfAborted();result.set(id,await calculate(id,at,config,book,{resetAt:resets.get(id)}));signal?.throwIfAborted();}
@@ -218,7 +233,7 @@ export function createPostgresMemberLimits(store,{clock=Date.now,admissionUsage,
       }
       const config=await configuration(memberId);signal?.throwIfAborted();
       const book=config.rules.length&&!isShared(config.rules)?await currentBook():null;signal?.throwIfAborted();
-      const resetAt=config.rules.some(rule=>rule.hours===168)?(await rollingResets([memberId],at)).get(memberId):undefined;
+      const resetAt=config.rules.some(rule=>rule.hours===168)?(await memberWeeklyResets(store,[memberId],at)).get(memberId):undefined;
       // The daily cache can age at Beijing midnight. Weekly limits always read
       // their exact cycle, including after an administrative reset or cold start.
       const cacheEvidence=evidence&&!config.rules.some(rule=>rule.hours===168);
@@ -259,7 +274,7 @@ export function createPostgresMemberLimits(store,{clock=Date.now,admissionUsage,
     // May run inside the short admission transaction; no locks survive dispatch.
     return store.transaction(async()=>{
       const config=await configuration(memberId);if(!config.enabled)return;
-      const resetAt=config.rules.some(rule=>rule.hours===168)?(await rollingResets([memberId],at)).get(memberId):undefined;
+      const resetAt=config.rules.some(rule=>rule.hours===168)?(await memberWeeklyResets(store,[memberId],at)).get(memberId):undefined;
       if(isShared(config.rules)){
         const zero=config.rules.find(rule=>memberLimitAtoms(rule.limit_usd)===0n);
         if(zero)fail(403,memberLimitExceededMessage(zero),'member_total_limit_exceeded');

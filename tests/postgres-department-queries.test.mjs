@@ -106,7 +106,7 @@ test('公司请求统计按发起团队分组，不合并同名团队，模型�
 test('state五视图与小时桶只聚合本部门，历史账号和无账号请求不漏且不跨部门',integration,()=>fixture(async({store,state})=>{
  await migrateDepartmentIsolation(store,{apply:true});const auth=await seed(store),reader=state();const baseline=new Map();
  for(const scope of [auth.a,auth.b])await createPostgresAudit(store,{clock:()=>at}).write(scope,{action:'member.update',detail:'member-'+scope.department_id.at(-1),subject:{kind:'member',id:'member-'+scope.department_id.at(-1)}});
- for(const view of ['overview','overview-cost','sessions','accounts','full']){
+ for(const view of ['overview','overview-cost','overview-trends','sessions','accounts','full']){
   const value=await reader.read({view,sessionPageSize:20},{scope:auth.a});baseline.set(view,value);invisible(value,'b');if(view==='overview')assert.equal(value.totals.requests,26);if(view==='full'){assert.equal(value.totals.requests,26);assert.equal(value.memberCount,1);assert.equal(value.keyCount,1);assert.ok(value.audit.length>0);for(const event of value.audit)assert.equal((await store.get('SELECT department_id FROM harbor.audit_scopes WHERE audit_id=$1',event.id)).department_id,auth.a.department_id);assert.ok(!Object.hasOwn(value,'balancing'));}if(view==='overview-cost')assert.equal(value.daily.reduce((n,r)=>n+r.requests,0),26);if(view==='sessions')assert.equal(value.sessionsPagination.total,1);
  }
  const metadata=await reader.read({view:'overview',overviewMeta:true},{scope:auth.a});

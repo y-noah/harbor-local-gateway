@@ -55,8 +55,17 @@ test('真实网关登录后下载完整脚本，包内地址使用实际服务�
   for(const platform of ['bat','windows','wsl']){
    const response=await fetch(origin+'/api/admin/codex-setup-script?platform='+platform,{headers:{Cookie:cookie},signal:AbortSignal.timeout(5000)});assert.equal(response.status,200);
    const text=await response.text();assert.ok(text.length>50000);assert.ok(!text.includes('synthetic-private-setup-login'));
-   const encoded=platform!=='wsl'?text.match(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/)?.[1]:text.match(/printf '%s' '([A-Za-z0-9+/=]+)'/)?.[1];
-   assert.ok(encoded);const bundle=JSON.parse(Buffer.from(encoded,'base64').toString());assert.equal(JSON.parse(Buffer.from(bundle['settings.json'],'base64').toString()).baseUrl,origin+'/v1');
+   const windowsBundle=source=>source.match(/\$package = .*?FromBase64String\('([A-Za-z0-9+/=]+)'\)/)?.[1];
+   const wslBundle=source=>source.match(/printf '%s' '([A-Za-z0-9+/=]+)'/)?.[1];
+   const bundles=[platform==='wsl'?wslBundle(text):windowsBundle(text)];
+   if(platform==='bat'){
+    const script=text.match(/WriteAllBytes\(\$local,\[Convert\]::FromBase64String\('([A-Za-z0-9+/=]+)'\)/)?.[1];
+    assert.ok(script);bundles.push(wslBundle(Buffer.from(script,'base64').toString()));
+   }
+   for(const encoded of bundles){
+    assert.ok(encoded);const bundle=JSON.parse(Buffer.from(encoded,'base64').toString());
+    assert.equal(JSON.parse(Buffer.from(bundle['settings.json'],'base64').toString()).baseUrl,origin+'/v1');
+   }
   }
  }finally{if(app){app.server.closeAllConnections();await app.close();}await rm(directory,{recursive:true,force:true});}
 });

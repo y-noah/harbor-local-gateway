@@ -1,9 +1,10 @@
+import {apiKeyBudgetsInstalled} from './postgres-api-key-budgets.mjs';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {AppError,id} from './store.mjs';
 import {createPostgresAudit} from './postgres-audit.mjs';
 import {createAdminDepartments} from './postgres-admin-departments.mjs';
-import {maxConsumptionAttempts,readConsumptionPolicy,updateConsumptionPolicy} from './consumption-policy.mjs';
+import {maxConsumptionAttempts,readConsumptionPolicy,storedConsumptionPolicy,updateConsumptionPolicy} from './consumption-policy.mjs';
 
 const setting='schema.key-consumption-policy',migrationUrl=new URL('./migrations/key-consumption-policy.sql',import.meta.url),verified=new WeakSet();
 const rotationSetting='schema.key-api-rotation',rotationMigrationUrl=new URL('./migrations/key-api-rotation.sql',import.meta.url),rotationReady=new WeakSet();
@@ -147,6 +148,9 @@ export function normalizeConsumptionAttempts(attempts){
   return Object.fromEntries(Object.entries(item).filter(([,value])=>value!==undefined));
  });
 }
+// Keep the existing request/audit settlement category while allowing a Key
+// to narrow API selection to its own department's pool.
+export const selectedKeyConsumptionSql="CASE WHEN k.consumption_policy='api_first' AND (to_jsonb(k)->>'api_department_first')='true' THEN 'department_api_first' ELSE k.consumption_policy END";
 export function createPostgresConsumptionPolicy(store,{clock=Date.now}={}){
  const ensure=async()=>{if(!verified.has(store))await verifyConsumptionPolicyAvailability(store,{required:true});};
  const keyIdValid=value=>{if(typeof value!=='string'||!value.length||value.length>80)invalid();};
@@ -157,7 +161,7 @@ export function createPostgresConsumptionPolicy(store,{clock=Date.now}={}){
   const owner=await store.get('SELECT member_id FROM harbor.keys WHERE id=$1 AND removed_at IS NULL',keyId);
   if(!owner||memberId!==undefined&&memberId!==owner.member_id)throw new AppError(404,'Key不存在或不属于该员工','key_not_found');
   const member=await store.get('SELECT id FROM harbor.members WHERE id=$1 AND removed_at IS NULL'+(lock?' FOR SHARE':''),owner.member_id);if(!member)throw new AppError(404,'员工不存在或已移除','member_not_found');
-  const key=await store.get('SELECT consumption_policy,consumption_policy_version FROM harbor.keys WHERE id=$1 AND member_id=$2 AND removed_at IS NULL'+(lock?' FOR SHARE':''),keyId,owner.member_id);if(!key)throw new AppError(404,'Key不存在或已删除','key_not_found');
+  const key=await store.get('SELECT '+selectedKeyConsumptionSql+' AS consumption_policy,consumption_policy_version FROM harbor.keys k WHERE id=$1 AND member_id=$2 AND removed_at IS NULL'+(lock?' FOR SHARE':''),keyId,owner.member_id);if(!key)throw new AppError(404,'Key不存在或已删除','key_not_found');
   return readConsumptionPolicy(key,{allowLegacy:false});
  }
  async function set(keyId,value,{scope}={}){
@@ -167,10 +171,14 @@ export function createPostgresConsumptionPolicy(store,{clock=Date.now}={}){
    const owner=await store.get('SELECT member_id FROM harbor.keys WHERE id=$1 AND removed_at IS NULL',keyId);if(!owner)throw new AppError(404,'Key不存在或已删除','key_not_found');
    if(authorization)departments.same(authorization,await store.get('SELECT department_id FROM harbor.members WHERE id=$1',owner.member_id));
    const member=await store.get('SELECT id FROM harbor.members WHERE id=$1 AND removed_at IS NULL FOR UPDATE',owner.member_id);if(!member)throw new AppError(404,'员工不存在或已移除','member_not_found');
-   const current=await store.get('SELECT consumption_policy,consumption_policy_version FROM harbor.keys WHERE id=$1 AND member_id=$2 AND removed_at IS NULL FOR UPDATE',keyId,owner.member_id);if(!current)throw new AppError(404,'Key不存在或已删除','key_not_found');
+   const current=await store.get('SELECT '+selectedKeyConsumptionSql+' AS consumption_policy,consumption_policy_version FROM harbor.keys k WHERE id=$1 AND member_id=$2 AND removed_at IS NULL FOR UPDATE',keyId,owner.member_id);if(!current)throw new AppError(404,'Key不存在或已删除','key_not_found');
    const next=updateConsumptionPolicy(current,value.consumption_policy,value.expected_consumption_policy_version);
    if(next.consumption_policy_version===current.consumption_policy_version)return next;
-   const result=await store.run('UPDATE harbor.keys SET consumption_policy=$1,consumption_policy_version=$2 WHERE id=$3 AND member_id=$4 AND consumption_policy_version=$5',next.consumption_policy,next.consumption_policy_version,keyId,owner.member_id,current.consumption_policy_version);if(result.changes!==1)throw new AppError(409,'消耗来源已变化，请重新读取','consumption_policy_conflict');
+   const departmentFirst=next.consumption_policy==='department_api_first';
+   if(departmentFirst&&(!authorization?.department_id||!await apiKeyBudgetsInstalled(store)))
+     throw new AppError(400,'请在团队里设置部门 Key 优先','department_api_preference_unavailable');
+   const preferenceChanged=departmentFirst||current.consumption_policy==='department_api_first';
+   const result=await store.run('UPDATE harbor.keys SET consumption_policy=$1,consumption_policy_version=$2'+(preferenceChanged?',api_department_first=$6':'')+' WHERE id=$3 AND member_id=$4 AND consumption_policy_version=$5',storedConsumptionPolicy(next.consumption_policy),next.consumption_policy_version,keyId,owner.member_id,current.consumption_policy_version,...(preferenceChanged?[departmentFirst]:[]));if(result.changes!==1)throw new AppError(409,'消耗来源已变化，请重新读取','consumption_policy_conflict');
    await createPostgresAudit(store,{clock}).write(authorization,{action:'key.consumption_policy',detail:{key:keyId,member:owner.member_id,previous:current,...next},subject:{kind:'key',id:keyId}});return next;
   });
  }
@@ -179,7 +187,7 @@ export function createPostgresConsumptionPolicy(store,{clock=Date.now}={}){
  async function recordAdmission(requestId,keyId,snapshot){
   keyIdValid(requestId);keyIdValid(keyId);const policy=readConsumptionPolicy(snapshot,{allowLegacy:false});
   if(!store.context.getStore())throw new AppError(503,'消耗来源快照必须位于受理事务内','database_transaction_required');await ensure();
-  const result=await store.run('UPDATE harbor.requests r SET consumption_policy=$1,consumption_policy_version=$2,consumption_source=NULL,consumption_fallback=FALSE,consumption_attempts=\'[]\'::jsonb WHERE r.id=$3 AND r.key_id=$4 AND r.consumption_policy IS NULL AND EXISTS(SELECT 1 FROM harbor.keys k WHERE k.id=r.key_id AND k.member_id=r.member_id AND k.consumption_policy=$1 AND k.consumption_policy_version=$2 AND k.removed_at IS NULL)',policy.consumption_policy,policy.consumption_policy_version,requestId,keyId);
+  const result=await store.run('UPDATE harbor.requests r SET consumption_policy=$1,consumption_policy_version=$2,consumption_source=NULL,consumption_fallback=FALSE,consumption_attempts=\'[]\'::jsonb WHERE r.id=$3 AND r.key_id=$4 AND r.consumption_policy IS NULL AND EXISTS(SELECT 1 FROM harbor.keys k WHERE k.id=r.key_id AND k.member_id=r.member_id AND k.consumption_policy=$1 AND k.consumption_policy_version=$2 AND k.removed_at IS NULL)',storedConsumptionPolicy(policy.consumption_policy),policy.consumption_policy_version,requestId,keyId);
   if(result.changes!==1)throw new AppError(409,'请求消耗来源快照不一致','consumption_policy_conflict');return policy;
  }
  async function recordAttempts(requestId,keyId,attempts){

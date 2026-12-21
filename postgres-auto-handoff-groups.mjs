@@ -5,7 +5,7 @@ import {createPostgresDepartments} from './postgres-departments.mjs';
 import {createRoutingDepartments} from './postgres-routing-departments.mjs';
 import {companyPoolDepartmentId,requireDepartmentScope,createDepartmentScopeIssuer} from './department-access.mjs';
 import {registerRequestHandoffGroup} from './request-handoff-group.mjs';
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 import {nightlyCompanyPools,nightlyPlanningWeights,nightlyPoolOwners} from './postgres-company-pool-policy.mjs';
 import {companyGroupReceipt,scheduledRouting} from './postgres-nightly-schedule.mjs';
 

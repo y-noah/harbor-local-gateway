@@ -1,7 +1,7 @@
 import {nextTransferReset} from './transfer-schedule.mjs';
 import {AppError} from './store.mjs';
 import {requireDepartmentScope} from './department-access.mjs';
-import {verifyDepartmentIsolationAvailability,assertDepartmentIsolationReadiness,departmentSettingNames} from './postgres-departments.mjs';
+import {verifyDepartmentIsolationAvailability,assertDepartmentIsolationReadiness,departmentSettingNames} from './postgres-department-schema.mjs';
 import {createAdminDepartments} from './postgres-admin-departments.mjs';
 const instances=new WeakMap();
 const denied=()=>{throw new AppError(403,'路由缺少有效部门身份或对象关系不匹配','department_forbidden');};

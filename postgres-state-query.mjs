@@ -1,3 +1,8 @@
+import {overviewTrends} from './postgres-overview-trends.mjs';
+import {apiKeyAllocationPolicy,apiKeyAllocationWeights} from './api-key-allocation.mjs';
+import {hasApiKeyBudget,readApiKeyBudgets} from './postgres-api-key-budgets.mjs';
+import {createRoutingDepartments} from './postgres-routing-departments.mjs';
+import {accountApiConfiguration} from './anthropic-messages.mjs';
 import {readSubscriptionLoginStatuses} from './postgres-subscription-login-status.mjs';
 import {readRequestCountHours} from './postgres-request-count-hour-read.mjs';
 import {accountChoiceLabels,companyAccountDirectory,companyPoolAccountPredicate} from './postgres-company-account-directory.mjs';
@@ -25,9 +30,39 @@ import {createPostgresApiAccountScope} from './postgres-api-account-scope.mjs';
 const emptySessionUsage=aggregate({requests:0,known:0,success:0,active:0,unmetered:0,unpriced:0,pending:0,expired:0,...Object.fromEntries(fields.map(field=>[field,'0']))});
 const checkCancelled=signal=>{if(signal?.aborted)throw signal.reason??new AppError(499,'管理查询已取消','request_cancelled');};
 
+function accountApiPresentation(account){
+ if(account.access_method!=='external_api')return {};
+ const config=accountApiConfiguration(account);
+ return {access_method:'external_api',provider_family:config.provider_family??(config.external_protocol==='messages'?'claude':'openai'),official_key:config.official_key===true};
+}
+
+// Baseline pool share before request-specific model, scope and token checks.
+export async function readApiLoad(store,accounts,department=null){
+ const keys=accounts.filter(row=>row.auth_mode==='openai_api'),result=new Map();
+ if(!keys.length)return result;
+ const budgets=await readApiKeyBudgets(store,keys.map(row=>row.id));
+ const groups=new Map(),policies=new Map(),routing=createRoutingDepartments(store);
+ for(const key of keys){
+   result.set(key.id,0);
+   const owner=key.department_id??department;
+   if(!policies.has(owner))policies.set(owner,apiKeyAllocationPolicy(await routing.setting(owner?{department_id:owner}:null,'api_key_allocation')));
+   const policy=policies.get(owner);
+   if(!policy?.enabled||!key.enabled||key.route_block||
+      !['ready','degraded'].includes(key.state)||!hasApiKeyBudget(budgets.get(key.id)))continue;
+   const platform=accountApiPresentation(key).provider_family??'openai';
+   const group=JSON.stringify([owner,platform]);
+   if(!groups.has(group))groups.set(group,{policy,rows:[]});
+   groups.get(group).rows.push(key);
+ }
+ for(const {policy,rows} of groups.values()){
+   for(const [id,weight] of apiKeyAllocationWeights(policy,rows))result.set(id,weight);
+ }
+ return result;
+}
+
 export function stateQuery(params){
   const value={sessionPage:1,sessionPageSize:20};
-  if(params.has('view')){if(params.getAll('view').length!==1||!['full','overview','overview-counts','overview-cost','accounts','accounts-meta','sessions','sessions-list','sessions-meta','session-cost'].includes(params.get('view')))throw new AppError(400,'状态视图无效');value.view=params.get('view');}
+  if(params.has('view')){if(params.getAll('view').length!==1||!['full','overview','overview-counts','overview-trends','overview-cost','accounts','accounts-meta','sessions','sessions-list','sessions-meta','session-cost'].includes(params.get('view')))throw new AppError(400,'状态视图无效');value.view=params.get('view');}
   if(params.has('overview_meta')){
     if(value.view!=='overview'||params.getAll('overview_meta').length!==1||params.get('overview_meta')!=='1')throw new AppError(400,'总览元数据参数无效');
     value.overviewMeta=true;
@@ -112,7 +147,7 @@ const overviewCostRollupSql=({requestDepartment='TRUE',memberDepartment='TRUE'}=
 
 // The page identities and every usage dimension share one read snapshot. Only
 // aggregates and this page's request/session metadata leave PostgreSQL.
-export function createPostgresStateQueries(store,{clock=Date.now,encryptionKey,queryQueue,costQueue,balancingReader,maxPeople=1000}={}){
+export function createPostgresStateQueries(store,{clock=Date.now,encryptionKey,queryQueue,costQueue,balancingReader,readExternalApiBalance,maxPeople=1000}={}){
   const adminDepartments=createAdminDepartments(store);
   const queue=queryQueue||createPostgresQueryQueue();
   const departments=createQueryDepartments(store);
@@ -201,7 +236,7 @@ export function createPostgresStateQueries(store,{clock=Date.now,encryptionKey,q
     if(people===undefined)people=authorization===null?'all':'none';
     validateSessionCostQuery(view,sessionId,sessionWindowStart);
     validateSessionFilters({sessionQ,sessionType,sessionAccount,sessionStatus});sessionQ=sessionQ.trim();
-    if(!['full','overview','overview-counts','overview-cost','accounts','accounts-meta','sessions','sessions-list','sessions-meta','session-cost'].includes(view))throw new AppError(400,'状态视图无效');
+    if(!['full','overview','overview-counts','overview-trends','overview-cost','accounts','accounts-meta','sessions','sessions-list','sessions-meta','session-cost'].includes(view))throw new AppError(400,'状态视图无效');
     if(!['all','none'].includes(people))throw new AppError(400,'员工加载模式无效');
     if(!Number.isSafeInteger(sessionPage)||sessionPage<1||!Number.isSafeInteger(sessionPageSize)||sessionPageSize<1||sessionPageSize>100)throw new AppError(400,'会话分页参数无效');
     const at=clock(),window=usageWindow(at),recentUsageWindow={start:at-12*3600000,end:at,hours:12};
@@ -211,6 +246,7 @@ export function createPostgresStateQueries(store,{clock=Date.now,encryptionKey,q
       if(authorization!==null)await adminDepartments.current(authorization,{write:false});
       checkCancelled(signal);
       if(authorization!==null&&view==='full')await assertPostgresAuditScopes(store);
+      if(view==='overview-trends')return overviewTrends(store,authorization,at);
       if(view==='overview-cost'){
         const useRollups=await usageRollupsReady(store);
         const args=[window.start,window.end],requestDepartment=departmentPredicate(authorization,'r',args),memberDepartment=authorization?.view==='department'?'m.department_id=$3':'TRUE';
@@ -257,8 +293,8 @@ export function createPostgresStateQueries(store,{clock=Date.now,encryptionKey,q
         const googleWeights=await readGeminiWeights(googleAccounts,companyPoolDepartmentId);
         const googleAvailable=directory?new Set(googleAccounts.filter(row=>Object.values(googleWeights.get(row.id)?.gemini_effective_weights??{}).some(value=>value>0))
           .map(row=>directory.primaryFor(row.id).id)).size:0;
-        const accounts=companyAccounts?companyAccounts.map(({id,department_id,name,kind,auth_mode,enabled,state,platform_models})=>
-          ({id,department_id,name,kind,auth_mode,enabled,state,platform_models})):
+        const accounts=companyAccounts?companyAccounts.map(({id,department_id,name,kind,auth_mode,enabled,state,route_block,platform_models,platform_config})=>
+          ({id,department_id,name,kind,auth_mode,enabled,state,route_block,platform_models,provider_family:accountApiConfiguration({platform_config}).provider_family})):
           await store.all('SELECT id,name,kind,auth_mode,enabled,state,platform_models FROM harbor.accounts WHERE removed_at IS NULL AND '+accountDepartment+' ORDER BY id',...accountArgs);
         return {...snapshot,peopleLoaded:false,memberCount:counts.member_count,...(companyOverview?{departmentCount:counts.department_count}:{}),
           ...(companyAccounts?{companyAccountTotal:companyAccounts.length,companyGoogleAccountAvailable:googleAvailable,
@@ -315,7 +351,8 @@ export function createPostgresStateQueries(store,{clock=Date.now,encryptionKey,q
       const accountArgs=[],accountDepartment=departmentPredicate(authorization,'accounts',accountArgs);
       if(accountMetadataOnly&&['accounts','accounts-meta'].includes(view)){
         const companyAccounts=companyPoolAccountPredicate(store,accountArgs,'accounts');
-        const accounts=await store.all(`SELECT id,department_id,name,kind,auth_mode,enabled,state,route_epoch,route_block,quota_json,platform_models
+        const accounts=await store.all(`SELECT id,department_id,name,kind,auth_mode,enabled,state,route_epoch,route_block,quota_json,platform_models,
+          CASE WHEN to_jsonb(accounts)->>'external_api_base_url' IS NOT NULL THEN 'external_api' END AS access_method,platform_config
           FROM harbor.accounts WHERE removed_at IS NULL AND ${accountDepartment}
           AND ${companyAccounts} ORDER BY id`,...accountArgs);
         const directory=store.companyPoolPolicy?await companyAccountDirectory(store,{history:true}):null;
@@ -329,7 +366,7 @@ export function createPostgresStateQueries(store,{clock=Date.now,encryptionKey,q
         const autoExtra=await autoExtraAccounts(store,publicSubscriptions);
         const loginStatuses=await readSubscriptionLoginStatuses(store,publicSubscriptions,at);
         const subscriptionPrices=await readSubscriptionPrices(accounts);
-        const geminiWeights=await readGeminiWeights(accounts,authorization?.department_id);
+        const geminiWeights=await readGeminiWeights(accounts,authorization?.department_id),apiLoad=await readApiLoad(store,accounts,authorization?.department_id);
         const packageSelections=new Map((publicSubscriptions.length?await store.all(`SELECT account_id,mode,template_id,template_version,
           jsonb_typeof(capacity_override)='object' capacity_override FROM harbor.account_package_selections WHERE account_id=ANY($1::text[])`,
         [...publicSubscriptionIds]):[]).map(({account_id,...selection})=>[account_id,selection]));
@@ -370,11 +407,12 @@ export function createPostgresStateQueries(store,{clock=Date.now,encryptionKey,q
             }:null;
             const quota=snapshot?{checked:snapshot.checked,remaining:snapshot.remaining,windows:snapshot.windows,google:snapshot.google,entitlements}:null;
             const primary=directory?.primaryFor(account.id);
-            return {...account,...(loginStatuses.has(account.id)?{login_status:loginStatuses.get(account.id)}:{}),...(primary?{company_canonical_id:primary.id}:{}),quota_json:JSON.stringify(quota),...geminiWeights.get(account.id),...(hasSubscriptionMonthlyPrice(account)?{subscription_monthly_usd:subscriptionPrices.get('subscription_monthly_usd:'+account.id)??null}:{}),...(publicSubscriptionIds.has(account.id)?{auto_extra_usage:autoExtra.has(account.id),
+            const {platform_config,access_method,...visible}=account;
+            return {...visible,...accountApiPresentation(account),...(account.access_method==='external_api'?{external_api_balance:readExternalApiBalance?.(account.id,route_epoch)??null}:{}),...(loginStatuses.has(account.id)?{login_status:loginStatuses.get(account.id)}:{}),...(primary?{company_canonical_id:primary.id}:{}),quota_json:JSON.stringify(quota),...geminiWeights.get(account.id),...(apiLoad.has(account.id)?{api_effective_weight:apiLoad.get(account.id)}:{}),...(hasSubscriptionMonthlyPrice(account)?{subscription_monthly_usd:subscriptionPrices.get('subscription_monthly_usd:'+account.id)??null}:{}),...(publicSubscriptionIds.has(account.id)?{auto_extra_usage:autoExtra.has(account.id),
               package_selection:packageSelections.get(account.id)}:{}),...(view==='accounts'?{standard:usage.get(account.id)??emptySessionUsage.standard}:{})};
           }),usagePending:view==='accounts-meta'&&accounts.length>0};
       }
-      const packages=createPostgresAccountPackages(store,{clock}),packagePolicy=await packages.policy(store,{scope:authorization??undefined}),accounts=await packages.decorate(await store.all('SELECT id,name,kind,auth_mode,route_epoch,platform_config,platform_models,api_weight,api_secret_digest,enabled,state,last_used,last_error,route_block,quota_json,quota_error FROM harbor.accounts WHERE removed_at IS NULL AND '+accountDepartment+' ORDER BY id',...accountArgs));
+      const packages=createPostgresAccountPackages(store,{clock}),packagePolicy=await packages.policy(store,{scope:authorization??undefined}),accounts=await packages.decorate(await store.all('SELECT id,name,kind,auth_mode,route_epoch,platform_config,platform_models,api_weight,api_secret_digest,enabled,state,last_used,last_error,route_block,quota_json,quota_error, CASE WHEN to_jsonb(accounts)->>\'external_api_base_url\' IS NOT NULL THEN \'external_api\' END AS access_method FROM harbor.accounts WHERE removed_at IS NULL AND '+accountDepartment+' ORDER BY id',...accountArgs));
       checkCancelled(signal);
       const rawApis=accounts.filter(row=>row.auth_mode==='openai_api'),apiSettings=rawApis.length?await apiScopes.read({scope:authorization??undefined}):undefined,apiMetadata=new Map(apiScopes.decorate(rawApis,{configuration:apiSettings}).map(row=>[row.id,{api_usage_scope:row.api_usage_scope,api_scope_version:row.api_scope_version,api_weight:row.api_scope_weight}]));
       checkCancelled(signal);
@@ -382,8 +420,8 @@ export function createPostgresStateQueries(store,{clock=Date.now,encryptionKey,q
       const subscriptionPrices=await readSubscriptionPrices(accounts);
       const autoExtra=await autoExtraAccounts(store,accounts);
       const loginStatuses=await readSubscriptionLoginStatuses(store,accounts,at);
-      const geminiWeights=await readGeminiWeights(accounts,authorization?.department_id);
-      const accountData=usage=>accounts.map(({api_secret_digest,...row})=>({...row,...(loginStatuses.has(row.id)?{login_status:loginStatuses.get(row.id)}:{}),...apiMetadata.get(row.id),...geminiWeights.get(row.id),...(row.kind==='codex'&&row.auth_mode==='subscription'?{auto_extra_usage:autoExtra.has(row.id)}:{}),subscription_monthly_usd:subscriptionPrices.get('subscription_monthly_usd:'+row.id)??null,supplier_quota:supplierScopes.get(row.id),package:accountPackageBudget(row,{at,enabled:packagePolicy.enabled}),last_error:row.last_error?sanitizeRecord(row.last_error,{maxBytes:2048}):null,quota_error:row.quota_error?sanitizeRecord(row.quota_error,{maxBytes:2048}):null,api_key_configured:!!api_secret_digest,api_key_fingerprint:api_secret_digest?.slice(0,8)||null,...(usage?{standard:usage(row.id)}:{})}));
+      const geminiWeights=await readGeminiWeights(accounts,authorization?.department_id),apiLoad=await readApiLoad(store,accounts,authorization?.department_id);
+      const accountData=usage=>accounts.map(({api_secret_digest,access_method,...row})=>({...row,...accountApiPresentation({...row,access_method}),...(access_method==='external_api'?{external_api_balance:readExternalApiBalance?.(row.id,row.route_epoch)??null}:{}),...(loginStatuses.has(row.id)?{login_status:loginStatuses.get(row.id)}:{}),...apiMetadata.get(row.id),...geminiWeights.get(row.id),...(apiLoad.has(row.id)?{api_effective_weight:apiLoad.get(row.id)}:{}),...(row.kind==='codex'&&row.auth_mode==='subscription'?{auto_extra_usage:autoExtra.has(row.id)}:{}),subscription_monthly_usd:subscriptionPrices.get('subscription_monthly_usd:'+row.id)??null,supplier_quota:supplierScopes.get(row.id),package:accountPackageBudget(row,{at,enabled:packagePolicy.enabled}),last_error:row.last_error?sanitizeRecord(row.last_error,{maxBytes:2048}):null,quota_error:row.quota_error?sanitizeRecord(row.quota_error,{maxBytes:2048}):null,api_key_configured:!!api_secret_digest,api_key_fingerprint:api_secret_digest?.slice(0,8)||null,...(usage?{standard:usage(row.id)}:{})}));
       // Metadata remains useful while historical usage and routing aggregates
       // are pending. Omit those fields rather than publishing invented zeros.
       if(view==='accounts-meta')return {view,usageMetric:referenceMetric,usageWindow:window,observedAt:at,peopleLoaded:false,
@@ -508,5 +546,5 @@ export function createPostgresStateQueries(store,{clock=Date.now,encryptionKey,q
         requests:requests.map(row=>maskCompanyPoolAccount(decorate(row,window.start),authorization)),totals:totals||{requests:0,success:0,standard:empty},daily:daily.sort((a,b)=>a.day.localeCompare(b.day)),audit};
     },{level:'REPEATABLE READ',readOnly:true});
   }
-  return {read:(query,{signal,scope,accountMetadataOnly=false}={})=>{const input={...query},reader=costQueue&&['overview-cost','session-cost','sessions-list'].includes(input.view)?costQueue:queue;return reader.run(async()=>{checkCancelled(signal);const authorization=await departments.resolve(scope);checkCancelled(signal);if(['accounts','overview-cost'].includes(input.view)){await initializeUsage();checkCancelled(signal);}return execute(input,authorization,signal,accountMetadataOnly);},{signal});},close:()=>queue.close(),status:()=>queue.status()};
+  return {read:(query,{signal,scope,accountMetadataOnly=false}={})=>{const input={...query},reader=costQueue&&['overview-trends','overview-cost','session-cost','sessions-list'].includes(input.view)?costQueue:queue;return reader.run(async()=>{checkCancelled(signal);const authorization=await departments.resolve(scope);checkCancelled(signal);if(['accounts','overview-cost'].includes(input.view)){await initializeUsage();checkCancelled(signal);}return execute(input,authorization,signal,accountMetadataOnly);},{signal});},close:()=>queue.close(),status:()=>queue.status()};
 }

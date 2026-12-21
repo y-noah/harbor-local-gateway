@@ -127,14 +127,16 @@ async function requestSourceAccountIds(store,id){
 const poolLabel=owner=>!owner?'unknown':owner===companyPoolDepartmentId?'company':'department';
 export function maskCompanyPoolAccount(row,scope){
   if(!Object.hasOwn(row,'account_pool_department_id'))return row;
-  const {account_pool_department_id:owner,first_attempt_pool_department_id:firstOwner,company_pool_grant_version:grantVersion,...value}=row;
+  const {account_pool_department_id:owner,first_attempt_pool_department_id:firstOwner,company_pool_grant_version:grantVersion,prior_attempt_pools:priorPools,...value}=row;
   delete value.transfer_origin_department_id;
   const pool=poolLabel(grantVersion!=null?companyPoolDepartmentId:owner??(value.account_id?value.department_id:null)),departmentView=scope?.view==='department'||scope?.role==='department_admin';
   if(Array.isArray(value.consumption_attempts)){
     value.consumption_attempts=value.consumption_attempts.map((attempt,index)=>{
       if(!attempt||typeof attempt!=='object')return attempt;
       const {account_id,...facts}=attempt;
-      const funding=index===0&&firstOwner?poolLabel(firstOwner):account_id&&account_id===value.account_id?pool:'unknown';
+      const recorded=priorPools?.[index];
+      const funding=recorded==='company'||recorded==='department'?recorded:
+        index===0&&firstOwner?poolLabel(firstOwner):account_id&&account_id===value.account_id?pool:'unknown';
       return {...facts,...(departmentView?{}:{account_id}),consumption_pool:funding};
     });
   }

@@ -2,6 +2,8 @@ import {AppError} from './store.mjs';
 import {archiveUsageCutoff} from './postgres-history-archive-schedule.mjs';
 
 export const archiveSettledPriceStates="('priced','manual','legacy_manual','unpriced','expired','unmetered')";
+// With a price book on the request, wait for its price projection before archival.
+export const archivePriceEligibility=`(p.state IN ${archiveSettledPriceStates} OR p.request_id IS NULL AND r.price_version IS NULL)`;
 const invalid=()=>new AppError(400,'历史用量迁移超出在线保护窗口','history_archive_boundary');
 const integrity=()=>new AppError(503,'归档用量内容核对失败','history_archive_integrity');
 const fields=['input','output','cached','adjustment','total'];
@@ -53,18 +55,18 @@ function sourceSql(projection){
       WHERE r.id=$1 AND r.usage_at<$2 AND r.ended<$2
         AND r.status NOT IN ('queued','running')
         AND r.business_status NOT IN ('queued','running','pending_settlement')
-        AND (p.state IN ${archiveSettledPriceStates} OR p.request_id IS NULL AND r.price_version IS NULL)
+        AND ${archivePriceEligibility}
     ) source`;
 }
 const capture=sourceSql('value');
 const compare=sourceSql("has_price,octet_length(value) bytes,encode(sha256(value),'hex') digest");
 
 export function createHistoryUsageTransfer(transfer,{clock=Date.now,primary}={}){
-  async function moveRequest(id,{cutoff,onHotCommit}={}){
+  async function moveRequest(id,{batch,cutoff,onHotCommit}={}){
     const now=clock();
     if(!Number.isSafeInteger(cutoff)||cutoff<0||cutoff>archiveUsageCutoff(now,now))throw invalid();
-    return transfer.move('request',id,{
-      cutoff,onHotCommit,
+    const options=id=>({
+      cutoff,onHotCommit:batch?undefined:onHotCommit,
       prepare:async store=>(await store.get(capture,id,cutoff))?.value??null,
       verifyAndDelete:async(store,{digest,bytes})=>{
         // Settlement and revisions serialize on the request before touching
@@ -82,6 +84,7 @@ export function createHistoryUsageTransfer(transfer,{clock=Date.now,primary}={})
         return true;
       }
     });
+    return transfer.move('request',id,options(id),batch&&{...batch,options});
   }
 
   function decodeRequest(id,payload){
@@ -99,16 +102,20 @@ export function createHistoryUsageTransfer(transfer,{clock=Date.now,primary}={})
     return payload?decodeRequest(id,payload):null;
   }
 
+  async function* readRequests(ids){
+    for await(const {id,payload} of transfer.readRequestMaterials(ids))
+      yield decodeRequest(id,payload);
+  }
+
   async function buildHour(hourAt,proof){
     const buckets=new Map();
-    for await(const {id,payload} of transfer.readRequestMaterials(proof.ids))
-      addHourFacts(buckets,hourAt,decodeRequest(id,payload));
+    for await(const facts of readRequests(proof.ids))addHourFacts(buckets,hourAt,facts);
     return [...buckets.values()].map(bucket=>({...bucket,
       amounts:Object.fromEntries(fields.map(name=>[name,bucket.amounts[name].toString()]))
     }));
   }
 
-  async function moveHour(hourAt,{cutoff}={}){
+  async function moveHour(hourAt,{cutoff,onHotCommit}={}){
     assertHour(hourAt);
     const now=clock(),id=String(hourAt);
     if(!Number.isSafeInteger(cutoff)||hourAt+hourMs>cutoff||cutoff>archiveUsageCutoff(now,now))throw invalid();
@@ -120,7 +127,7 @@ export function createHistoryUsageTransfer(transfer,{clock=Date.now,primary}={})
     const value=Buffer.from(JSON.stringify({version:1,hourAt,sourceDigest:proof.digest,buckets}));
     const sameSources=async store=>(await hourProof(store,hourAt)).digest===proof.digest;
     const result=await transfer.move('hour',id,{
-      cutoff,
+      cutoff,onHotCommit:onHotCommit&&(async(store,result)=>onHotCommit(store,{...result,buckets:buckets.length})),
       prepare:async store=>await sameSources(store)?value:null,
       verifyAndDelete:async store=>{
         if(!await sameSources(store))return false;
@@ -148,5 +155,5 @@ export function createHistoryUsageTransfer(transfer,{clock=Date.now,primary}={})
     if(JSON.stringify(await buildHour(hourAt,proof))!==JSON.stringify(value.buckets))throw integrity();
     return {requests:proof.requests,buckets:value.buckets.length};
   }
-  return {moveRequest,readRequest,moveHour,readHour,verifyHour};
+  return {moveRequest,readRequest,readRequests,mayReadRequests:from=>transfer.maySearch('request',from),moveHour,readHour,verifyHour};
 }

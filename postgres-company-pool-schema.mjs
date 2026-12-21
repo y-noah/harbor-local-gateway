@@ -14,6 +14,8 @@ const historyCursor='schema.company-pool-request-history-cursor';
 const historyTrigger='company_pool_owners_pending_history';
 const historyTriggerPredicate='((old.account_pool_department_id IS NULL) AND (new.account_pool_department_id IS NULL) AND (new.account_id IS NOT NULL))';
 const attemptSetting='schema.company-pool-attempt-ownership';
+const priorAttemptsSetting='schema.company-pool-prior-attempts';
+const priorAttemptsSource=new URL('./migrations/company-pool-prior-attempts.sql',import.meta.url);
 const transferSetting='schema.member-department-transfer';
 const transferSource=new URL('./migrations/member-department-transfer.sql',import.meta.url);
 
@@ -313,6 +315,48 @@ export async function inspectCompanyPoolRollback(store){
     row.request_references||row.first_attempt_references||row.session_references||row.handoff_references};
 }
 
+async function priorAttemptPoolsInstalled(store,artifact){
+  const row=await store.get(`SELECT
+    (SELECT value FROM harbor.gateway_settings WHERE name=$1) marker,
+    (SELECT format_type(atttypid,atttypmod) FROM pg_attribute WHERE attrelid='harbor.requests'::regclass
+      AND attname='prior_attempt_pools' AND NOT attisdropped) column_type,
+    (SELECT format_type(atttypid,atttypmod) FROM pg_attribute WHERE attrelid=to_regclass('harbor.archive_usage_requests')
+      AND attname='prior_attempt_pools' AND NOT attisdropped) archive_column_type,
+    to_regclass('harbor.archive_usage_requests') IS NOT NULL archive_exists,
+    (SELECT prosrc FROM pg_proc WHERE oid=to_regprocedure('harbor.record_prior_attempt_pool()')
+      AND NOT prosecdef AND proconfig=ARRAY['search_path=pg_catalog, harbor']) recorder,
+    (SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid='harbor.requests'::regclass
+      AND tgname='record_prior_attempt_pool' AND tgenabled='O' AND NOT tgisinternal) trigger`,priorAttemptsSetting);
+  if(!row.marker){
+    if(row.column_type||row.archive_column_type||row.recorder||row.trigger)throw invalid();
+    return false;
+  }
+  if(row.marker!==artifact.checksum||row.column_type!=='text[]'||row.archive_exists&&row.archive_column_type!=='text[]'||
+    row.recorder?.trim()!==artifact.sql.split('AS $$')[1].split('$$;')[0].trim()||row.trigger!=='CREATE TRIGGER record_prior_attempt_pool BEFORE UPDATE OF account_id ON harbor.requests FOR EACH ROW EXECUTE FUNCTION harbor.record_prior_attempt_pool()')
+    throw invalid();
+  return true;
+}
+
+async function installPriorAttemptPools(store){
+  const artifact=await schemaArtifact(priorAttemptsSource);
+  if(await priorAttemptPoolsInstalled(store,artifact))return false;
+  await store.query(artifact.sql);
+  await store.run('INSERT INTO harbor.gateway_settings(name,value) VALUES($1,$2)',priorAttemptsSetting,artifact.checksum);
+  if(!await priorAttemptPoolsInstalled(store,artifact))throw invalid();
+  return true;
+}
+
+export async function migrateCompanyPoolPriorAttempts(store){
+  return store.transaction(async()=>{
+    const artifact=await schemaArtifact(priorAttemptsSource);
+    if(await priorAttemptPoolsInstalled(store,artifact))return {installed:true,changed:false};
+    await store.query("SET LOCAL lock_timeout='2s'");
+    await store.query('LOCK TABLE harbor.requests IN ACCESS EXCLUSIVE MODE');
+    if(!await verifyCompanyPoolSchema(store))throw invalid();
+    return {installed:true,changed:await installPriorAttemptPools(store)};
+  });
+}
+
 export async function migrateCompanyPoolSchema(store,{apply=false,deferRequestHistory=false}={}){
   if(typeof apply!=='boolean'||typeof deferRequestHistory!=='boolean')throw invalid();
   if(!apply)return {installed:await verifyCompanyPoolSchema(store),changed:false};
@@ -362,7 +406,8 @@ export async function migrateCompanyPoolSchema(store,{apply=false,deferRequestHi
       await store.run('INSERT INTO harbor.gateway_settings(name,value) VALUES($1,$2)',attemptSetting,attempt.checksum);
     }
     if(!await verify(store,artifact)||!await verifyAttemptOwnership(store,attempt))throw invalid();
-    return {installed:true,changed:!ready||!attemptReady};
+    const priorAttemptsChanged=await installPriorAttemptPools(store);
+    return {installed:true,changed:!ready||!attemptReady||priorAttemptsChanged};
   });
 }
 

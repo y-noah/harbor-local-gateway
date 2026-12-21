@@ -1,3 +1,4 @@
+import {consumptionPolicies,usesAutomaticApi} from './consumption-policy.mjs';
 import {AppError} from './store.mjs';
 import {createRoutingDepartments} from './postgres-routing-departments.mjs';
 import {createAdminDepartments} from './postgres-admin-departments.mjs';
@@ -19,11 +20,11 @@ export function parseApiAccountScope(value){
  return {version:value.version,accounts:{...accounts}};
 }
 export function apiAccountScopeAllowed(account,policy='inherit'){
- return account?.auth_mode!=='openai_api'||account.api_usage_scope!=='explicit_api'||['api_only','api_first'].includes(policy);
+ return account?.auth_mode!=='openai_api'||account.api_usage_scope!=='explicit_api'||usesAutomaticApi(policy);
 }
 export function decorateApiAccountScope(accounts,{configuration,policy='inherit',allocation=false}={}){
  const saved=parseApiAccountScope(configuration);
- if(!['inherit','api_only','api_first','subscription_only'].includes(policy))fail(503,'api_account_scope_invalid');
+ if(!consumptionPolicies.includes(policy))fail(503,'api_account_scope_invalid');
  return accounts.map(account=>{
   const explicit=Object.hasOwn(saved.accounts,account.id)?saved.accounts[account.id]:null;
   if(explicit&&(account.auth_mode!=='openai_api'||Number(account.api_weight)!==0))fail(503,'api_account_scope_storage_conflict');

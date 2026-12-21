@@ -1,3 +1,4 @@
+import {enableFixtureApiPool} from './enabled-api-pool-fixture.mjs';
 import {syntheticCodexProfile} from './codex-model-profile-fixture.mjs';
 import {once as eventOnce} from 'node:events';
 import {createPostgresChatState} from '../postgres-chat-state.mjs';
@@ -524,6 +525,7 @@ test('PostgreSQL new-session routing shares the original multi-account weighted 
     const row=legacy.get('SELECT * FROM accounts WHERE id=?',aid),names=Object.keys(row);
     await store.run('INSERT INTO harbor.accounts('+names.join(',')+') VALUES('+names.map((_,i)=>'$'+(i+1)).join(',')+')',...names.map(k=>row[k]));
   }
+  await enableFixtureApiPool(store);
   const original=createBalancer({store:legacy,preparing:new Set(),clock:()=>at,refreshQuota:async()=>null});original.saveSettings({weighted:true});
   for(const row of legacy.all('SELECT * FROM gateway_settings'))await store.run('INSERT INTO harbor.gateway_settings VALUES($1,$2) ON CONFLICT(name) DO UPDATE SET value=EXCLUDED.value',row.name,row.value);
   const router=createPostgresRouter(store,{clock:()=>at}),route=client=>store.transaction(()=>router.resolve(person,{prompt_cache_key:client}));
@@ -1907,6 +1909,7 @@ test('PostgreSQL non-Codex disabling keeps platform boundaries and original leas
 });
 
 test('PostgreSQL account HTTP creates encrypted API accounts, serializes shares, checks defaults and migrates disabled bindings',integration,async t=>withGateway(t,async({store,data,root,member,password,open})=>{
+  await enableFixtureApiPool(store);
   const originalFetch=globalThis.fetch;let upstreamCalls=0,lastSecret;
   t.mock.method(globalThis,'fetch',async(input,options)=>{
     const url=new URL(input);if(url.origin!=='https://api.openai.com')return originalFetch(input,options);
@@ -1941,6 +1944,7 @@ test('PostgreSQL account HTTP creates encrypted API accounts, serializes shares,
 }));
 
 test('PostgreSQL account checks deduplicate, reject stale rotated results and drain bounded work without reviving removed accounts',integration,async t=>withGateway(t,async({store,password,open})=>{
+  await enableFixtureApiPool(store);
   const originalFetch=globalThis.fetch;let release,arrivals=0,aborted=false;
   t.mock.method(globalThis,'fetch',async(input,options)=>{
     const url=new URL(input);if(url.origin!=='https://api.openai.com')return originalFetch(input,options);arrivals++;
@@ -2091,6 +2095,7 @@ test('PostgreSQL routing settings and explanation match original weights without
     legacy.run("INSERT INTO accounts(id,name,home,state,auth_mode,api_weight,quota_json) VALUES(?,?,?,'ready',?,?,?)",aid,aid,aid,mode,mode==='openai_api'?10:0,JSON.stringify(quota));
     const row=legacy.get('SELECT * FROM accounts WHERE id=?',aid),columns=Object.keys(row);await store.run('INSERT INTO harbor.accounts('+columns.join(',')+') VALUES('+columns.map((_,i)=>'$'+(i+1)).join(',')+')',...columns.map(c=>row[c]));
   }
+  await enableFixtureApiPool(store);
   const old=createBalancer({store:legacy,preparing:new Set(),refreshQuota:async()=>{},clock:()=>at}),router=createPostgresRouter(store,{clock:()=>at});
   assert.deepEqual(await router.saveSettings({weighted:true,failover:true,nightly:true,quietMinutes:45}),old.saveSettings({weighted:true,failover:true,nightly:true,quietMinutes:45}));
   const legacyExplanation=async()=>{const {strategy,coverage,preview,...value}=await router.readView({explanation:true});assert.deepEqual(strategy,{configured:true,effective:true,source:'hourly_percentage',package_policy:{enabled:false,smoothing_hours:24,version:0}});assert.equal(preview,false);assert.equal(coverage.reason,null);assert.equal(coverage.comparable_groups,0);assert.equal(coverage.legacy,2);assert.equal(coverage.unknown,0);return {...value,accounts:value.accounts.map(({extra,...account})=>{assert.deepEqual(extra,{allowed:true,mode:account.id==='k'?'api':'package',reason:account.id==='k'?'extra_not_applicable':null,estimated:false});return account;})};};

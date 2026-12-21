@@ -17,7 +17,7 @@ test('HTTP, stream, and successful operational events are searchable without exp
     diagnostics.watch(req,res);
     if(req.url.split('?',1)[0]==='/v1/responses'){
       noteGatewaySession(res,session);
-      noteGatewayContext(res,{requestIdAssigned:false,upstreamDispatched:false,gatewayActive:8,memberActive:8,memberLimit:8});
+      noteGatewayContext(res,{memberId:request,requestIdAssigned:false,upstreamDispatched:false,gatewayActive:8,memberActive:8,memberLimit:8});
       noteGatewayError(res,429,'gateway_busy');
       res.writeHead(429);res.end('synthetic error');return;
     }
@@ -47,7 +47,7 @@ test('HTTP, stream, and successful operational events are searchable without exp
   assert.equal(events.length,5);
   assert.deepEqual(events[0],{event:'harbor_request_error',component:'fixture',at_ms:42,route:'responses',delivery:'finished',
     http_status:429,error_status:429,code:'gateway_busy',diagnostic_id:denial.headers.get('x-harbor-diagnostic-id'),
-    request_fingerprint:null,session_fingerprint:sha(session),request_id_assigned:false,upstream_dispatched:false,
+    request_fingerprint:null,session_fingerprint:sha(session),member_fingerprint:sha(request),request_id_assigned:false,upstream_dispatched:false,
     source:undefined,gateway_active:8,gateway_limit:undefined,member_active:8,member_limit:8});
   assert.equal(events[1].http_status,200);
   assert.equal(events[1].error_status,502);

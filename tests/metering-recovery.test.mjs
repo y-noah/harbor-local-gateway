@@ -17,12 +17,12 @@ test('billing recovery has independent disk/queue/encryption and survives a corr
   t.after(async()=>{await recovery.close();await buffer.close();await rm(root,{recursive:true,force:true});});
   buffer.start('recording-one','known');buffer.start('recording-two','known');await buffer.flush();assert.equal(buffer.status().files,1);assert.equal(buffer.status().queued,1);
   const recordFile=(await readdir(buffer.directory))[0];await writeFile(join(buffer.directory,recordFile),Buffer.alloc(40),{mode:0o600});
-  const at=123456789,result={status:'ok',input:123,output:45,cached:20,usageKnown:true,actualModel:'gpt-6.1-sol',upstreamRequestId:'req_synthetic_recovery',response:{text:'NEVER-PERSIST-REPLY'},error:'NEVER-PERSIST-ERROR'};
+  const at=123456789,result={status:'ok',input:123,output:45,cached:20,usageKnown:true,actualModel:'gpt-6.1-sol',upstreamRequestId:'req_synthetic_recovery',upstreamHttp:[{status:429,account_id:'synthetic-source',request_id:'req_synthetic_first',body:'NEVER-PERSIST-UPSTREAM'},{status:200,account_id:'synthetic-backup'}],response:{text:'NEVER-PERSIST-REPLY'},error:'NEVER-PERSIST-ERROR'};
   assert.equal(recovery.settle('synthetic-request',result,at),true);await recovery.flush();assert.equal(recovery.status().queued,0);assert.equal(recovery.status().files,1);assert.equal(calls.length,0);
   const file=(await readdir(recovery.directory))[0],bytes=await readFile(join(recovery.directory,file));
   assert.ok(!bytes.includes(Buffer.from('synthetic-request')));assert.ok(!bytes.includes(Buffer.from('NEVER-PERSIST')));
   assert.throws(()=>recordings.open(bytes,file));
-  const saved=recovery.buffer.repository.open(bytes,file);assert.deepEqual(saved,{type:'settle',requestId:'synthetic-request',at,result:{status:'ok',input:123,output:45,cached:20,usageKnown:true,actualModel:'gpt-6.1-sol',upstreamRequestId:'req_synthetic_recovery'}});
+  const saved=recovery.buffer.repository.open(bytes,file);assert.deepEqual(saved,{type:'settle',requestId:'synthetic-request',at,result:{status:'ok',input:123,output:45,cached:20,usageKnown:true,actualModel:'gpt-6.1-sol',upstreamRequestId:'req_synthetic_recovery',upstreamHttp:[{status:429,account_id:'synthetic-source',request_id:'req_synthetic_first'},{status:200,account_id:'synthetic-backup'}]}});
   await recovery.close();unavailable=false;recovery=await MeteringRecovery.create(store,{encryptionKey:key,directory:recovery.directory,flushMs:10000});
   await recovery.flush();assert.equal(recovery.status().files,0);assert.deepEqual(calls,[['synthetic-request',saved.result,at]]);
   await buffer.flush();assert.ok(buffer.status().files>0);assert.ok(buffer.status().queued>0);assert.deepEqual(calls,[['synthetic-request',saved.result,at]]);

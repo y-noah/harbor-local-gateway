@@ -75,6 +75,7 @@ function failPageRead(error,source,scope=pageScope()){
 function retirePageReadSource(source,scope=pageScope()){const removed=pageReadErrors.delete(pageReadKey(source,scope));syncPageReadFeedback();if(removed&&scope===pageScope())updatePageReadFeedback(false);}
 function pageReadSucceeded(source,scope=pageScope()){retirePageReadSource(source,scope);}
 function stopOverviewReads(){
+ trendRead?.controller.abort();trendRead=null;
  if(overviewCostController){overviewCostController.abort();overviewCostController=null;overviewCostKey='';}
  if(overviewCountsController){overviewCountsController.abort();overviewCountsController=null;overviewCountsKey='';}
  if(overviewQuotaRead?.pending){
@@ -390,7 +391,7 @@ async function loadDepartmentPage({size=departmentPage?.size||20,reset=false,cur
 }
 // Enter a real department before opening business editors. UI scope never
 // substitutes for the server's authentication and object ownership checks.
-const departmentBusinessActions=new Set(('account-pool-settings api-account-settings api-weights account-auto-extra apply-member-type archive-member-type balancing-preview balancing-settings cancel-login change-member-type check-account confirm-disable-account confirm-remove-account confirm-remove-key confirm-remove-member confirm-upstream create-account create-fixed-session create-member create-member-type device-approve device-cancel-renewal device-key-policy device-policy device-rename device-renew device-replace device-scope-remove device-scope-save device-toggle disable-session edit-member edit-member-type edit-member-type-metadata enable-session extra-global extra-account extra-refresh extra-policy-preview extra-batch-execute extra-batch-retry handoff-cancel handoff-edit key-models keys-renew-selected login-account manage-member-type member-batch-cancel member-batch-execute member-batch-retry member-batch-settings member-batch-undo member-config member-config-models member-config-models-page member-limits member-types members-access-disable members-access-enable members-renew-keys members-configure-selected members-configure-type new-key nightly-session package-account package-account-advanced package-catalog package-policy package-preview-apply package-template-edit package-template-new planning-new platform-cancel-login platform-check platform-quota platform-quota-setup platform-credential platform-login refresh-quotas remove-account remove-key remove-member renew-key route-session routing-auto routing-weights settle toggle-account toggle-key toggle-member toggle-session type-history-restore').split(' '));
+const departmentBusinessActions=new Set(('account-pool-settings api-account-settings account-auto-extra apply-member-type archive-member-type balancing-preview balancing-settings cancel-login change-member-type check-account confirm-disable-account confirm-remove-account confirm-remove-key confirm-remove-member confirm-upstream create-account create-fixed-session create-member create-member-type device-approve device-cancel-renewal device-key-policy device-policy device-rename device-renew device-replace device-scope-remove device-scope-save device-toggle disable-session edit-member edit-member-type edit-member-type-metadata enable-session extra-global extra-account extra-refresh extra-policy-preview extra-batch-execute extra-batch-retry handoff-cancel handoff-edit key-models keys-renew-selected login-account manage-member-type member-batch-cancel member-batch-execute member-batch-retry member-batch-settings member-batch-undo member-config member-config-models member-config-models-page member-limits member-types members-access-disable members-access-enable members-renew-keys members-reset-weekly-limits members-configure-selected members-configure-type new-key nightly-session package-account package-account-advanced package-catalog package-policy package-preview-apply package-template-edit package-template-new planning-new platform-cancel-login platform-check platform-quota platform-quota-setup platform-credential platform-login refresh-quotas remove-account remove-key remove-member renew-key route-session routing-auto routing-weights settle toggle-account toggle-key toggle-member toggle-session type-history-restore').split(' '));
 const accountDepartmentActions=new Set(('api-account-settings check-account confirm-disable-account confirm-remove-account create-fixed-session extra-account login-account package-account package-account-advanced platform-cancel-login platform-check platform-quota platform-quota-setup platform-credential platform-login remove-account toggle-account cancel-login').split(' '));
 for(const action of ['execute','retry','undo','cancel'])departmentBusinessActions.add('access-batch-'+action);
 const memberDepartmentActions=new Set(('edit-member new-key toggle-member remove-member confirm-remove-member member-config member-config-models member-config-models-page member-limits member-batch-settings change-member-type member-devices').split(' '));
@@ -449,7 +450,7 @@ async function openDepartmentKeys(id,after=null,append=false){
  modal('<h2>部门管理 Key</h2><p class="hint">正在读取…</p>',true);
  const view={epoch:authEpoch,version:dialogVersion,kind:'keys',id,rows:previous};departmentDialog=view;
  try{const data=await api('/api/admin/departments/'+encodeURIComponent(id)+'/management-keys'+departmentPageQuery(after));if(!departmentDialogCurrent(view))return;view.rows=[...previous,...data.rows];view.next=data.next;
- $('#modal-content').innerHTML=`<h2>${esc(departmentPage?.epoch===authEpoch?departmentPage.rows.find(row=>row.id===id)?.name||'团队':'团队')} · 管理 Key</h2><div class="actions">${button('department-key-create','生成管理 Key','primary',id)}${button('department-picker','返回部门列表')}</div><div class="department-list">${view.rows.map(row=>`<article class="department-row"><div><strong>${esc(row.label)}</strong><small>${esc(row.prefix)} · ${row.enabled?'有效':'已撤销'} · ${date(row.created)}${row.enabled&&row.recovery==='not_stored'?' · 使用此 Key 登录后可回读':row.enabled&&row.recovery==='storage_not_enabled'?' · 未启用回读存储':''}</small></div>${row.enabled?'<div class="actions">'+(!row.recovery||row.recovery==='stored'?button('department-key-reveal','查看／复制','secondary',row.id):'')+button('department-key-revoke','撤销','secondary',row.id)+'</div>':''}</article>`).join('')||empty('尚无管理 Key')}</div>${view.next?button('department-keys-more','加载更多 Key'):''}`;
+ $('#modal-content').innerHTML=`<h2>${esc(departmentPage?.epoch===authEpoch?departmentPage.rows.find(row=>row.id===id)?.name||'团队':'团队')} · 管理 Key</h2><div class="actions">${button('department-key-create','生成管理 Key','primary',id)}${button('department-picker','返回部门列表')}</div><div class="department-list">${view.rows.map(row=>`<article class="department-row"><div><strong>${esc(row.label)}</strong><small>${esc(row.prefix)} · ${row.enabled?'有效':'已撤销'} · ${date(row.created)}${row.enabled&&row.recovery==='not_stored'?' · 使用此 Key 登录后可回读':row.enabled&&row.recovery==='storage_not_enabled'?' · 未启用回读存储':''}</small></div>${row.enabled?'<div class="actions">'+(!row.recovery||row.recovery==='stored'?button('department-key-reveal','查看／复制','secondary',row.id):'')+button('department-key-rename','改名','secondary',row.id)+button('department-key-revoke','撤销','secondary',row.id)+'</div>':''}</article>`).join('')||empty('尚无管理 Key')}</div>${view.next?button('department-keys-more','加载更多 Key'):''}`;
  }catch(error){if(departmentDialogCurrent(view))$('#modal-content').innerHTML='<h2>部门管理 Key</h2><p class="inline-error">'+esc(error.message)+'</p>'+button('department-keys','重新读取','secondary',id);}
 }
 async function departmentAction(action,id){
@@ -507,12 +508,12 @@ async function departmentAction(action,id){
       <fieldset data-department-model-choices ${configuration.enabled?'':'hidden disabled'}>
        <details class="department-model-group" open><summary>允许使用的模型 <span class="hint">· ${fmt(groupModels.length)} 个</span></summary>
        ${choices?`<div class="department-model-options">${choices}</div>`:'<p class="hint">暂无可选模型。</p>'}</details></fieldset>
-       <fieldset><legend>推理等级</legend><div class="actions">${toggles(group.efforts,configuration.blocked_efforts,'reasoning_level')}</div></fieldset>
-       <fieldset><legend>加速档位</legend><div class="actions">${toggles(group.speedTiers,configuration.blocked_tiers,'speed_tier')}</div></fieldset>
+       ${group.efforts.length?`<fieldset><legend>推理等级</legend><div class="actions">${toggles(group.efforts,configuration.blocked_efforts,'reasoning_level')}</div></fieldset>`:''}
+       ${group.speedTiers.length?`<fieldset><legend>加速档位</legend><div class="actions">${toggles(group.speedTiers,configuration.blocked_tiers,'speed_tier')}</div></fieldset>`:''}
      </section>`;
    }).join('');
    formModal('模型权限',esc(row.name),`<label>团队模型限制<select id="department-model-mode" name="enabled"><option value="false" ${configuration.enabled?'':'selected'}>关闭</option><option value="true" ${configuration.enabled?'selected':''}>开启</option></select></label>
-    <p class="hint">开启后，以下模型和客户端的默认模型按勾选项授权。</p>
+    <p class="hint">开启后，客户端可选模型按勾选授权。内置能力跟随平台默认设置。</p>
     ${openGroups.length?`<div class="actions department-provider-tabs" role="tablist" aria-label="供应商">${openGroups.map(group=>`<button type="button" role="tab" id="department-provider-tab-${esc(group.id)}" data-provider="${esc(group.id)}" aria-controls="department-provider-${esc(group.id)}" aria-selected="${group.id===openGroup}" tabindex="${group.id===openGroup?0:-1}" class="${group.id===openGroup?'primary':'secondary'}">${esc(group.label)}</button>`).join('')}</div>${panels}`:'<p class="hint">请先在「平台接入」中开启供应商。</p>'}`,async(form,active)=>{
      const enabled=form.get('enabled')==='true';
      const models=enabled?[...form.getAll('allowed_model'),...retained]:configuration.models;
@@ -592,6 +593,13 @@ async function departmentAction(action,id){
   return;
  }
  if(action==='department-key-copy'){const secret=$('#department-secret')?.textContent;if(!secret)throw Error('管理 Key 尚未加载，请重新打开后复制');await copyKey(secret,'管理 Key');return toast('已复制管理 Key');}
+ if(action==='department-key-rename'){
+  const row=view?.rows.find(row=>row.id===id);if(!departmentDialogCurrent(view)||view.kind!=='keys'||!row?.enabled)return;
+  return formModal('修改管理 Key 名称','',`<label>用途名称<input name="label" maxlength="120" value="${esc(row.label)}" required></label>`,async(f,current)=>{
+   await api('/api/admin/departments/'+encodeURIComponent(view.id)+'/management-keys/'+encodeURIComponent(id)+'/rename','PATCH',{label:f.get('label'),expected_label:row.label,expected_version:row.version});
+   if(current())await openDepartmentKeys(view.id);
+  });
+ }
  if(action==='department-key-revoke'){const row=view?.rows.find(row=>row.id===id),departmentId=view?.id;if(!row||view.kind!=='keys')return;return formModal('撤销管理 Key',`确认撤销「${esc(row.label)}」？相关管理会话将失效。`,'',async(_f,current)=>{await api('/api/admin/departments/'+encodeURIComponent(departmentId)+'/management-keys/'+encodeURIComponent(id)+'/revoke','POST',{expected_version:row.version});if(current()){if(departmentPageActive())void loadDepartmentPage();await openDepartmentKeys(departmentId);}});}
 }
 
@@ -762,7 +770,14 @@ function connectionState(message,failed=false){if(admin&&sessionVerificationStat
 
 function fixedSessionCommand(identifier){return `codex -c 'model_providers.harbor.http_headers.X-Harbor-Session="${identifier}"'`;}
 let testModels=[],testDirectoryVersion=0,testSubscriptionAccount='',testSubscriptionDirectory=null,testCatalogRead=null;
-const platformNames={codex:'OpenAI Codex',gemini:'Google Antigravity'};
+const platformNames={codex:'OpenAI Codex',gemini:'Google Antigravity',claude:'Claude'};
+const groupedAccountPools=()=>state?.capabilities?.accountProviderGroups===true;
+function accountProvider(account){
+ return account.provider_family||(account.kind==='gemini'?'gemini':account.kind==='claude'?'claude':'openai');
+}
+function accountTypeLabel(account){
+ return apiAccount(account)?externalApiAccount(account)&&!account.official_key?'第三方 Key':'官方 Key':'订阅';
+}
 const platformEnabled=id=>!Array.isArray(state?.enabledPlatforms)||state.enabledPlatforms.includes(id);
 function platformModelEnabled(model){
  const name=String(model??'').toLowerCase();
@@ -771,18 +786,41 @@ function platformModelEnabled(model){
  return platformEnabled('openai');
 }
 function accountPoolTabs(){
+ if(groupedAccountPools())return [['openai','OpenAI','openai'],['claude','Claude','claude'],['google','AGY','gemini']].filter(([, ,platform])=>platformEnabled(platform));
  return [['openai','OpenAI 账户列表','openai'],['google','Google 账户列表','gemini'],['keys','Key 列表','openai']]
   .filter(([, , platform])=>platformEnabled(platform));
 }
-const visibleAccountProvider=account=>!account.kind||account.kind==='codex'&&platformEnabled('openai')||account.kind==='gemini'&&platformEnabled('gemini');
+const visibleAccountProvider=account=>groupedAccountPools()?platformEnabled(accountProvider(account)):!account.kind||account.kind==='codex'&&platformEnabled('openai')||account.kind==='gemini'&&platformEnabled('gemini');
 const visiblePlatformModel=model=>typeof model==='string'&&model.startsWith('gemini/');
 const visibleCodexModel=model=>typeof model==='string'&&!/^(?:claude(?:[-/]|$)|(?:workbuddy|qwen|deepseek|qoder|google-standard)\/)/i.test(model);
+function externalApiOption(){
+ return state?.capabilities?.externalApi?'<option value="external_api">外部 API</option>':'';
+}
+function isApiEntry(mode){return mode==='openai_api'||mode==='external_api';}
+function providerFamilyControl(account){
+ const active=accountProvider(account);
+ const families=[['openai','OpenAI'],['claude','Claude']].filter(([id])=>platformEnabled(id));
+ return `<label>平台<select name="provider_family">${families.map(([id,label])=>`<option value="${id}" ${active===id?'selected':''}>${label}</option>`).join('')}</select></label>`;
+}
+function externalProtocolControl(value='responses',hidden=false){
+ return `<label ${hidden?'id="external-protocol-label" hidden':''}>接口协议<select ${hidden?'id="external-api-protocol"':''} name="external_protocol"><option value="responses" ${value==='responses'?'selected':''}>Responses（Codex）</option><option value="messages" ${value==='messages'?'selected':''}>Messages（Claude Code）</option></select></label>`;
+}
+function externalUrlControl(){return '<label id="external-url-label" hidden>服务地址（Base URL）<input id="external-api-url" type="url" name="base_url" placeholder="https://service.example/v1"></label>'+externalProtocolControl('responses',true);}
+function syncExternalUrl(mode){
+ const external=mode==='external_api',field=$('#external-api-url');
+ if(field){field.disabled=!external;field.required=external;$('#external-url-label').hidden=!external;}
+ const protocol=$('#external-api-protocol');if(protocol){protocol.disabled=!external;$('#external-protocol-label').hidden=!external;}
+}
+function apiEntryPayload(form,mode){
+ return {api_key:form.get('api_key'),api_weight:0,...apiUsageScopeFields(form),...(mode==='external_api'?{base_url:form.get('base_url'),external_protocol:form.get('external_protocol')||'responses'}:{})};
+}
 function accountEntryOptions(){
- return (platformEnabled('openai')?'<option value="subscription">Codex 订阅</option><option value="openai_api">OpenAI API Key</option>':'')+
+ return (platformEnabled('openai')?'<option value="subscription">Codex 订阅</option><option value="openai_api">OpenAI API Key</option>'+externalApiOption():'')+
    (platformEnabled('gemini')&&state?.capabilities?.geminiSubscription?'<option value="platform">Gemini 订阅</option>':'');
 }
 function platformModelLabel(model){if(model.startsWith('qoder/name-'))try{const raw=model.slice(11).replaceAll('-','+').replaceAll('_','/');return 'Qoder / '+new TextDecoder().decode(Uint8Array.from(atob(raw),c=>c.charCodeAt(0)));}catch{}return model;}
 function apiAccount(a){return a?.auth_mode==='openai_api';}
+function externalApiAccount(a){return a?.access_method==='external_api';}
 function apiUsageScopeControl(account){
  if(!state?.capabilities?.apiAccountScope)return '';
  const selected=account?.api_usage_scope||'shared';
@@ -908,7 +946,7 @@ async function refresh(renderPage=true,automaticScope='',{preserveRequestsPage=f
     }
     next=mergeAccountMetadata(next,state);const changed=stateSnapshot(next)!==stateSnapshot(state)||!!priorSessionError;state=next;reconcilePageReadDependencies();pageReadSucceeded('state',scope);cachePageState(next);if(overviewCostData&&JSON.stringify(overviewCostData.usageWindow)!==JSON.stringify(next.usageWindow))overviewCostData=null;if(tab==='overview')overviewCostRevision++;if(tab==='sessions'&&next.view!=='overview'){sessionsConfirmedFilters={...sessionSelection};sessionsConfirmedSnapshot={sessions:(next.sessions||[]).map(row=>({...row})),pagination:next.sessionsPagination?{...next.sessionsPagination}:null,usageWindow:next.usageWindow?{start:next.usageWindow.start,end:next.usageWindow.end}:null};sessionsLoadError='';}if(state.capabilities?.accountPackages&&tab==='accounts'&&!packageCatalog&&!packageCatalogController)void loadPackageCatalog();if(state.capabilities?.typeStatistics&&['overview','requests','sessions'].includes(tab)&&!(tab==='requests'&&recordView==='recordings')&&!typeCatalog.length&&!typeCatalogController)void loadTypeCatalog();sessionsPage=next.sessionsPagination?.page??sessionsPage;sessionsPageSize=validPageSize(next.sessionsPagination?.pageSize,sessionsPageSize);sessionsLoading=false;
     if(stateNeedsPageData()){if(renderPage)render();return await refresh(renderPage,'',{preserveRequestsPage});}
-    if(tab==='overview'){void loadOverviewCost();void loadOverviewCounts();void loadOverviewQuota();}if(renderPage&&(!automaticScope||changed))render();else if(tab==='accounts'&&!dialogOpen())void loadExtraPool();if(tab==='accounts')void loadAccountDetails();if(sessionMetadataRead&&!automaticScope)void loadSessionListCounts(params,next,stateController.signal);
+    if(tab==='overview'){refreshOverviewMetrics();}if(renderPage&&(!automaticScope||changed))render();else if(tab==='accounts'&&!dialogOpen())void loadExtraPool();if(tab==='accounts')void loadAccountDetails();if(sessionMetadataRead&&!automaticScope)void loadSessionListCounts(params,next,stateController.signal);
     loadRequiredPages();
     const entries=Object.entries(pageLoads),settled=await Promise.allSettled(entries.map(([,read])=>read));
     if(!admin||epoch!==authEpoch||version!==refreshVersion||pageScope()!==scope)return null;
@@ -1081,17 +1119,32 @@ function canResetMemberReferenceUsage(){
 }
 function memberUsageSummary(row,data){
  const usage=row.reference_usage??row.standard;
+ const summary=referenceTotal(usage)+(usage?.estimated?'':coverageMarkup(usage));
  if(data?.usagePending||data?.usageError){
   if(!row.retainedUsageAt)return data.usageError?'未加载':'—';
-  return referenceTotal(usage)+coverageMarkup(usage)+'<small>上次读取 '+esc(beijingDate(row.retainedUsageAt))+'</small>';
+  return summary+'<small>上次读取 '+esc(beijingDate(row.retainedUsageAt))+'</small>';
  }
- return referenceTotal(usage)+coverageMarkup(usage);
+ return summary;
 }
 function memberReferenceCell(row,data,guarded){
  const summary=memberUsageSummary(row,data);
  const eligible=row.usage_limits?.enabled&&row.limit_usage?.some(rule=>rule.hours===168&&rule.next_reset_at);
  if(!canResetMemberReferenceUsage()||!eligible)return summary;
  return `<div class="member-reference-actions"><div>${summary}</div>${button('member-reference-reset','重置 7 天限额','table-button',row.id,guarded||data?.usagePending||data?.usageError)}</div>`;
+}
+function memberAccessBadge(member,keys,total=keys?.length??member.key_count){
+  const off=label=>`<span class="badge off">${label}</span>`;
+  if(!member.enabled)return off('员工已停用');
+  if(total===0)return off('暂无 Key');
+  let enabled=member.enabled_keys,active=member.active_keys;
+  if(active==null&&keys?.length===total){
+    const enabledKeys=keys.filter(key=>key.enabled);
+    enabled=enabledKeys.length;
+    active=enabledKeys.filter(key=>key.expires==null||key.expires>Date.now()).length;
+  }
+  if(enabled===0)return off('全部 Key 已停用');
+  if(active===0)return off('启用的 Key 已过期');
+  return '<span class="badge">已启用</span>';
 }
 function memberKeyExpiration(row){
  if(row.key_count===0)return '无 Key';const value=row.key_expiration;if(!value)return '<span class="muted">未加载</span>';
@@ -1107,9 +1160,9 @@ function canRenewTeamKeys(){
 }
 function pagedMembersSection(){
   const rowGuarded=membersLoading||membersRefreshStale,data=membersData,rows=data?.rows||[],pagination=data?.pagination,types=data?.types||[];
-  const filters=`<div class="toolbar member-filters"><input id="members-search" maxlength="100" value="${esc(memberFilters.q)}" placeholder="搜索员工名称" aria-label="搜索员工名称"><select id="members-type" aria-label="使用类型"><option value="">全部类型</option><option value="unclassified" ${memberFilters.typeId==='unclassified'?'selected':''}>未分类</option>${types.map(type=>`<option value="${esc(type.id)}" ${memberFilters.typeId===type.id?'selected':''}>${esc(typeOptionLabel(type))}</option>`).join('')}</select><select id="members-status" aria-label="员工状态"><option value="">全部状态</option><option value="enabled" ${memberFilters.status==='enabled'?'selected':''}>已启用</option><option value="disabled" ${memberFilters.status==='disabled'?'selected':''}>已停用</option></select></div>`;
-  const selection=`<div class="toolbar member-bulk-bar"><details class="member-bulk-menu"><summary>批量操作${memberSelection.size?`（${fmt(memberSelection.size)} 人）`:''}</summary><div class="member-bulk-options">${button('members-select-page','选择／取消本页','secondary','',rowGuarded||!rows.length)}${button('members-select-all','选择全部筛选结果 '+fmt(pagination?.total||0)+' 人','secondary','',rowGuarded||!pagination?.total)}${button('members-clear-selection','清空选择','text-button','',!memberSelection.size)}${button('members-configure-selected','配置已选员工','secondary','',rowGuarded||!memberSelection.size)}${state?.capabilities?.memberActions?button('members-access-disable','停用已选员工','text-button danger','',rowGuarded||!memberSelection.size)+button('members-access-enable','恢复已选员工','text-button','',rowGuarded||!memberSelection.size):''}${canRenewTeamKeys()?button('members-renew-keys','批量续期key','text-button','',rowGuarded||!memberSelection.size):''}${memberFilters.typeId&&memberFilters.typeId!=='unclassified'?button('members-configure-type','配置此类型全部员工','secondary','',rowGuarded):''}</div></details>${state?.capabilities?.memberActions?button('access-history','访问操作记录','secondary'):''}</div>`;
-  const table=rows.length?`<div class="table-wrap"><table><thead><tr><th>选择</th><th>员工／使用类型</th><th>Key 数量</th><th>Key 到期时间</th><th>共享限额与剩余</th><th>滚动7天参考用量（USD）</th><th>状态／最近使用</th><th>管理</th></tr></thead><tbody>${rows.map(row=>`<tr><td><input type="checkbox" data-action="members-toggle-select" data-id="${esc(row.id)}" aria-label="选择${esc(row.name)}" ${memberSelection.has(row.id)?'checked':''} ${rowGuarded?'disabled':''}></td><td><strong>${esc(row.name)}</strong><small>${row.usage_type_code?esc(row.usage_type_code+' · '+row.usage_type_name):'未分类'}</small></td><td>${fmt(row.key_count)} 个</td><td>${memberKeyExpiration(row)}</td><td>${memberLimitSummary(row,data)}</td><td aria-busy="${!!data?.usagePending}">${memberReferenceCell(row,data,rowGuarded)}</td><td>${row.enabled?'<span class="badge">启用</span>':'<span class="badge off">停用</span>'}<small>${row.retainedUsageAt||(!data?.usagePending&&!data?.usageError)?date(row.last_seen):data?.usageError?'未加载':'—'}</small></td><td>${button('member-detail','管理','table-button',row.id,membersLoading)}</td></tr>`).join('')}</tbody></table></div>`:data?empty('没有符合条件的员工'):'';
+  const filters=`<div class="toolbar member-filters"><input id="members-search" maxlength="100" value="${esc(memberFilters.q)}" placeholder="搜索员工名称" aria-label="搜索员工名称"><select id="members-type" aria-label="使用类型"><option value="">全部类型</option><option value="unclassified" ${memberFilters.typeId==='unclassified'?'selected':''}>未分类</option>${types.map(type=>`<option value="${esc(type.id)}" ${memberFilters.typeId===type.id?'selected':''}>${esc(typeOptionLabel(type))}</option>`).join('')}</select><select id="members-status" aria-label="员工总开关"><option value="">员工总开关：全部</option><option value="enabled" ${memberFilters.status==='enabled'?'selected':''}>员工总开关已开启</option><option value="disabled" ${memberFilters.status==='disabled'?'selected':''}>员工总开关已关闭</option></select></div>`;
+  const selection=`<div class="toolbar member-bulk-bar"><details class="member-bulk-menu"><summary>批量操作${memberSelection.size?`（${fmt(memberSelection.size)} 人）`:''}</summary><div class="member-bulk-options">${button('members-select-page','选择／取消本页','secondary','',rowGuarded||!rows.length)}${button('members-select-all','选择全部筛选结果 '+fmt(pagination?.total||0)+' 人','secondary','',rowGuarded||!pagination?.total)}${button('members-clear-selection','清空选择','text-button','',!memberSelection.size)}${button('members-configure-selected','配置已选员工','secondary','',rowGuarded||!memberSelection.size)}${state?.capabilities?.memberActions?button('members-access-disable','停用已选员工','text-button danger','',rowGuarded||!memberSelection.size)+button('members-access-enable','恢复已选员工','text-button','',rowGuarded||!memberSelection.size):''}${canRenewTeamKeys()?button('members-renew-keys','批量续期key','text-button','',rowGuarded||!memberSelection.size):''}${canResetMemberReferenceUsage()&&state?.capabilities?.memberActions?button('members-reset-weekly-limits','批量重置','text-button','',rowGuarded||!memberSelection.size):''}${memberFilters.typeId&&memberFilters.typeId!=='unclassified'?button('members-configure-type','配置此类型全部员工','secondary','',rowGuarded):''}</div></details>${state?.capabilities?.memberActions?button('access-history','访问操作记录','secondary'):''}</div>`;
+  const table=rows.length?`<div class="table-wrap"><table><thead><tr><th>选择</th><th>员工／使用类型</th><th>Key 数量</th><th>Key 到期时间</th><th>共享限额与剩余</th><th>滚动7天参考用量（USD）</th><th>状态／最近使用</th><th>管理</th></tr></thead><tbody>${rows.map(row=>`<tr><td><input type="checkbox" data-action="members-toggle-select" data-id="${esc(row.id)}" aria-label="选择${esc(row.name)}" ${memberSelection.has(row.id)?'checked':''} ${rowGuarded?'disabled':''}></td><td><strong>${esc(row.name)}</strong><small>${row.usage_type_code?esc(row.usage_type_code+' · '+row.usage_type_name):'未分类'}</small></td><td>${fmt(row.key_count)} 个</td><td>${memberKeyExpiration(row)}</td><td>${memberLimitSummary(row,data)}</td><td aria-busy="${!!data?.usagePending}">${memberReferenceCell(row,data,rowGuarded)}</td><td>${memberAccessBadge(row)}<small>${row.retainedUsageAt||(!data?.usagePending&&!data?.usageError)?date(row.last_seen):data?.usageError?'未加载':'—'}</small></td><td>${button('member-detail','管理','table-button',row.id,membersLoading)}</td></tr>`).join('')}</tbody></table></div>`:data?empty('没有符合条件的员工'):'';
   return `<div class="page-toolbar member-controls">${filters}${selection}${memberManagementActions()}</div>`+panel('员工列表',loadingRegion(table+(pagination?`<div class="pager">${button('members-page','上一页','secondary',pagination.page-1,membersLoading||pagination.page<=1)}<span>第 ${pagination.page}／${pagination.totalPages} 页 · 共 ${fmt(pagination.total)} 人</span>${button('members-page','下一页','secondary',pagination.page+1,membersLoading||pagination.page>=pagination.totalPages)}<select id="members-page-size" aria-label="每页员工数">${PAGE_SIZES.map(size=>`<option value="${size}" ${memberFilters.pageSize===size?'selected':''}>${size}人／页</option>`).join('')}</select></div>`:'<select id="members-page-size" aria-label="每页员工数"><option>20</option></select>'),membersLoading,'正在读取员工列表…','members-results'));
 }
 async function selectFilteredMembers(){
@@ -1177,7 +1230,7 @@ async function openSubscriptionOwner(accountId,q='',page=1){
  }
 }
 
-function memberTable(rows){return rows.length?`<div class="table-wrap"><table><thead><tr><th>员工 / Key及有效期</th><th>设备</th><th>最近使用</th><th>状态</th><th>管理</th></tr></thead><tbody>${rows.map(m=>`<tr><td class="member-identity"><div class="member-cell"><span class="avatar">${esc(m.name.slice(0,1))}</span><strong>${esc(m.name)}</strong></div>${m.usage_type_code?`<small>${esc(m.usage_type_code)} · ${esc(m.usage_type_name)}</small>`:state?.capabilities?.memberTypes?'<small>未分类</small>':''}<div class="member-keys">${(state.keys||[]).filter(k=>k.member_id===m.id).map(k=>`<div class="member-key"><div class="mono">${keyDisplay(k)}</div><small>${k.expires?'到期：'+beijingDate(k.expires)+'（北京时间）':'永久有效'} · ${!k.enabled?'已停用':!m.enabled?'员工已停用':k.expires&&k.expires<=Date.now()?'已过期':'可用'}</small></div>`).join('')||'<small>暂无 Key</small>'}</div></td><td>${esc(deviceSummary(m))}</td><td>${date(m.last_seen)}</td><td>${m.enabled?'<span class="badge">启用</span>':'<span class="badge off">已停用</span>'}</td><td>${button('member-detail','管理','table-button',m.id)}</td></tr>`).join('')}</tbody></table></div>`:empty('还没有员工。创建第一个 Key，开始使用。');}
+function memberTable(rows){return rows.length?`<div class="table-wrap"><table><thead><tr><th>员工 / Key及有效期</th><th>设备</th><th>最近使用</th><th>状态</th><th>管理</th></tr></thead><tbody>${rows.map(m=>`<tr><td class="member-identity"><div class="member-cell"><span class="avatar">${esc(m.name.slice(0,1))}</span><strong>${esc(m.name)}</strong></div>${m.usage_type_code?`<small>${esc(m.usage_type_code)} · ${esc(m.usage_type_name)}</small>`:state?.capabilities?.memberTypes?'<small>未分类</small>':''}<div class="member-keys">${(state.keys||[]).filter(k=>k.member_id===m.id).map(k=>`<div class="member-key"><div class="mono">${keyDisplay(k)}</div><small>${k.expires?'到期：'+beijingDate(k.expires)+'（北京时间）':'永久有效'} · ${!k.enabled?'已停用':!m.enabled?'员工已停用':k.expires&&k.expires<=Date.now()?'已过期':'可用'}</small></div>`).join('')||'<small>暂无 Key</small>'}</div></td><td>${esc(deviceSummary(m))}</td><td>${date(m.last_seen)}</td><td>${memberAccessBadge(m,state.keys.filter(k=>k.member_id===m.id))}</td><td>${button('member-detail','管理','table-button',m.id)}</td></tr>`).join('')}</tbody></table></div>`:empty('还没有员工。创建第一个 Key，开始使用。');}
 function requestIdentity(r){
   const recorded=value=>typeof value==='string'&&value.trim().length<=200&&!/[\x00-\x1f\x7f]/.test(value)?value.trim():'';
   const deviceId=recorded(r.device_id),sessionId=recorded(r.session_id),agent=recorded(r.agent);
@@ -1254,7 +1307,7 @@ function pricingOverview(r){
   const capabilities=platformEnabled('openai')?r.modelCapabilities?.models:null;
   const capabilityText=values=>values?.length?values.map(value=>esc(modelCapabilityLabel(value))).join('、'):'—';
   const rows=rates.slice((pricingPage-1)*pricingPageSize,pricingPage*pricingPageSize),aliases=(r.settings.aliases||[]).filter(alias=>platformModelEnabled(alias.target)&&(!/^(?:gemini|google-standard)\//i.test(alias.name)||platformEnabled('gemini')));
-  return `<div class="dialog-heading"><h2>模型费率</h2><span class="hint">USD / 100万Token</span></div><div class="pricing-toolbar"><div class="actions">${platformEnabled('openai')?button('pricing-refresh','检查 OpenAI 更新','secondary')+button('pricing-config','OpenAI 同步设置','secondary'):''}${companyOverview()&&platformEnabled('openai')?button('pricing-model-capabilities','更新推理与加速档位','secondary'):''}${button('pricing-edit','添加费率','secondary')}${button('pricing-alias','模型映射','secondary')}</div><details id="pricing-status" class="pricing-status" ${pricingStatusOpen?'open':''}><summary id="pricing-status-summary">${pricingStatusSummary(r)}</summary><div class="pricing-status-content">${platformEnabled('openai')?`<p>OpenAI 同步间隔：${fmt(r.settings.refreshHours)}小时 · 最近成功：${date(r.state.lastSuccess)}</p>${r.state.error?`<p class="notice warn">${esc(r.state.error)}</p>`:''}`:''}<p class="hint">初始快照：${esc(r.seedCaptured)} · 版本：${esc(r.state.active.slice(0,12))}</p>${capabilities&&r.modelCapabilities?.checkedAt?`<p>推理与加速档位最近更新：${esc(beijingDate(r.modelCapabilities.checkedAt))}</p>`:''}<div id="pricing-missing">${pricingMissing(r)}</div>${button('download-platform-guide','下载平台文档','text-button')}</div></details></div><div class="table-wrap"><table><thead><tr><th>模型</th><th>发布日期</th><th>普通输入</th><th>缓存读取</th><th>输出</th>${capabilities?'<th>推理等级</th><th>加速档位</th>':''}<th>来源 / 操作</th></tr></thead><tbody>${rows.map(x=>`<tr><td>${esc(x.model)}</td><td>${pricingReleaseDate(x)||'未提供'}</td><td>${referenceMoney(x.input)}</td><td>${x.cached===null?'不支持':referenceMoney(x.cached)}</td><td>${referenceMoney(x.output)}</td>${capabilities?`<td>${capabilityText(capabilities[x.model]?.efforts)}</td><td>${capabilityText(capabilities[x.model]?.speedTiers)}</td>`:''}<td>${x.manual?'手动覆盖':'官方快照'} ${button('pricing-edit','编辑','table-button',x.model)}${x.manual?button('pricing-clear','恢复官方','table-button',x.model):''}</td></tr>`).join('')}</tbody></table></div><div class="pager">${button('pricing-page','上一页','secondary',pricingPage-1,pricingPage<=1)}<span>第 ${pricingPage} / ${pages} 页 · 共 ${fmt(rates.length)} 个模型</span>${button('pricing-page','下一页','secondary',pricingPage+1,pricingPage>=pages)}${pageSizeControl('pricing',pricingPageSize)}</div>${aliases.length?`<details class="pricing-aliases"><summary>模型映射（${fmt(aliases.length)}）</summary>${aliases.map(a=>`<div class="mini-row"><span>${esc(a.name)} → ${esc(a.target)}<small>${date(a.from)} 至 ${a.to?date(a.to):'长期'} · ${esc(a.source)}</small></span>${button('pricing-alias-remove','移除','table-button',JSON.stringify([a.name,a.target,a.from,a.to]))}</div>`).join('')}</details>`:''}`;
+  return `<div class="dialog-heading"><h2>模型费率</h2><span class="hint">USD / 100万Token</span></div><div class="pricing-toolbar"><div class="actions">${platformEnabled('openai')?button('pricing-refresh','检查 OpenAI 更新','secondary')+button('pricing-config','OpenAI 同步设置','secondary'):''}${companyOverview()&&platformEnabled('openai')?button('pricing-model-capabilities','更新推理与加速档位','secondary'):''}${button('pricing-edit','添加费率','secondary')}${button('pricing-alias','模型映射','secondary')}</div><details id="pricing-status" class="pricing-status" ${pricingStatusOpen?'open':''}><summary id="pricing-status-summary">${pricingStatusSummary(r)}</summary><div class="pricing-status-content">${platformEnabled('openai')?`<p>OpenAI 同步间隔：${fmt(r.settings.refreshHours)}小时 · 最近成功：${date(r.state.lastSuccess)}</p>${r.state.error?`<p class="notice warn">${esc(r.state.error)}</p>`:''}`:''}<p class="hint">初始快照：${esc(r.seedCaptured)} · 版本：${esc(r.state.active.slice(0,12))}</p>${capabilities&&r.modelCapabilities?.checkedAt?`<p>推理与加速档位最近更新：${esc(beijingDate(r.modelCapabilities.checkedAt))}</p>`:''}<div id="pricing-missing">${pricingMissing(r)}</div>${button('download-platform-guide','下载平台文档','text-button')}</div></details></div><div class="table-wrap"><table><thead><tr><th>模型</th><th>发布日期</th><th>普通输入</th><th>缓存读取（估算）</th><th>输出</th>${capabilities?'<th>推理等级</th><th>加速档位</th>':''}<th>来源 / 操作</th></tr></thead><tbody>${rows.map(x=>`<tr><td>${esc(x.model)}</td><td>${pricingReleaseDate(x)||'未提供'}</td><td>${referenceMoney(x.input)}</td><td>${x.cached===null?'不支持':referenceMoney(x.cached)}</td><td>${referenceMoney(x.output)}</td>${capabilities?`<td>${capabilityText(capabilities[x.model]?.efforts)}</td><td>${capabilityText(capabilities[x.model]?.speedTiers)}</td>`:''}<td>${x.manual?'手动覆盖':'官方快照'} ${button('pricing-edit','编辑','table-button',x.model)}${x.manual?button('pricing-clear','恢复官方','table-button',x.model):''}</td></tr>`).join('')}</tbody></table></div><div class="pager">${button('pricing-page','上一页','secondary',pricingPage-1,pricingPage<=1)}<span>第 ${pricingPage} / ${pages} 页 · 共 ${fmt(rates.length)} 个模型</span>${button('pricing-page','下一页','secondary',pricingPage+1,pricingPage>=pages)}${pageSizeControl('pricing',pricingPageSize)}</div>${aliases.length?`<details class="pricing-aliases"><summary>模型映射（${fmt(aliases.length)}）</summary>${aliases.map(a=>`<div class="mini-row"><span>${esc(a.name)} → ${esc(a.target)}<small>${date(a.from)} 至 ${a.to?date(a.to):'长期'} · ${esc(a.source)}</small></span>${button('pricing-alias-remove','移除','table-button',JSON.stringify([a.name,a.target,a.from,a.to]))}</div>`).join('')}</details>`:''}`;
 }
 function renderPricingView(){if(!admin||!pricingView||!dialogOpen()||pricingDialogVersion!==dialogVersion)return;$('#modal-content').innerHTML=pricingOverview(pricingView);const details=$('#pricing-status'),view=pricingView;if(details)details.ontoggle=()=>{if(view!==pricingView||details!==$('#pricing-status')||!dialogOpen())return;pricingStatusOpen=details.open;if(details.open)void loadPricingMissing();};}
 async function pricingAction(action,identifier){
@@ -1461,6 +1514,111 @@ function requestStatisticsTabs(){
  return `<div class="actions request-statistics-tabs" role="tablist" aria-label="请求统计视图">${views.map(([id,label])=>
   `<button type="button" role="tab" aria-selected="${selected===id}" data-action="${id==='recordings'?'record-view':'request-statistics-tab'}" data-id="${id}" class="${selected===id?'primary':'secondary'}">${label}</button>`).join('')}</div>`;
 }
+const cnyPlatforms={openai:'GPT',claude:'Claude',gemini:'AGY'};
+async function openCnyEstimate(){
+ if(!companyOverview())return;
+ const day=date=>new Date(date+8*3600000).toISOString().slice(0,10);
+ const now=Date.now(),today=day(now),initial=requestsFilters;
+ let filters={platform:'openai',start:day(now-6*86400000),end:today,team:initial.team??'',member:initial.member??'',model:initial.model??''};
+ let grouping='day',result=null,loading=false,error='',ratesOpen=false;
+ modal('<h2>平台成本换算</h2>',true);
+ const epoch=authEpoch,version=dialogVersion,navigation=navigationVersion;
+ const current=()=>admin&&dialogOpen()&&epoch===authEpoch&&version===dialogVersion&&navigation===navigationVersion&&companyOverview();
+ const yuan=value=>value==null?'—':'¥'+esc(decimal(value));
+ const option=(value,label,selected)=>`<option value="${esc(value)}"${value===selected?' selected':''}>${esc(label)}</option>`;
+ const selectedOptions=(rows,selected)=>rows.some(([id])=>id===selected)||!selected?rows:[...rows,[selected,selected]];
+ const dimensions={day:'日期（北京时间）',member:'员工',model:'模型'};
+ const details=()=>({day:result?.by_day,member:result?.by_member,model:result?.rows}[grouping]??[]);
+ const detailLabel=row=>grouping==='day'?row.date:grouping==='model'?row.model:row.member_name??'未记录员工';
+ const dollars=value=>value==null?'—':'$'+esc(decimal(value));
+ const count=value=>value==null?'—':Number(value).toLocaleString('zh-CN');
+ function render(){
+  if(!current())return;
+  const teams=selectedOptions((result?.teams??[]).map(row=>[row.id,row.name]),filters.team);
+  const members=selectedOptions((result?.members??[]).map(row=>[row.id,row.name]),filters.member);
+  const modelNames=new Set([...(result?.rates??[]),...(result?.rows??[])].map(row=>row.model).filter(Boolean));
+  const models=selectedOptions([...modelNames].map(model=>[model,model]),filters.model);
+  const rates=(result?.rates??[]).map(rate=>`<tr><td>${esc(rate.model)}</td><td>${dollars(rate.input)}</td><td>${dollars(rate.cached)}</td><td>${dollars(rate.output)}</td></tr>`).join('');
+  const rule=result?.long_context;
+  const showLong=rule&&filters.end>=rule.from;
+  const entries=details().map(row=>`<tr><td>${esc(detailLabel(row))}</td><td class="cny-number">${count(row.tokens)}</td>
+   <td class="cny-number">${dollars(row.official_usd)}${showLong&&row.long_context_count?`<br><small>含加价 ${dollars(row.long_context_usd)} · ${count(row.long_context_count)} 笔</small>`:''}</td><td class="cny-number">${yuan(row.official_cny)}</td>
+   <td class="cny-number"><strong>${yuan(row.known_cny)}</strong></td></tr>`).join('');
+  const notes=[];
+  if(result?.platform==='openai'){
+   if(filters.team||filters.member)notes.push('仅含能归属到员工的用量');
+   else if(result.supplement_tokens>0)notes.push(`含供应商补算 ${count(result.supplement_tokens)} Token，按人查看时单列为未归属`);
+   if(result.skipped_groups)notes.push(`${count(result.skipped_groups)} 组差额未能核实，仅计本地记录`);
+  }
+  const select=(id,label,all,rows,selected)=>`<label>${label}<select id="cny-${id}" ${loading?'disabled':''}>${option('',all,selected)}${rows.map(([id,name])=>option(id,name,selected)).join('')}</select></label>`;
+  const scope=teams.find(([id])=>id===filters.team)?.[1]??'全公司';
+  $('#modal-content').innerHTML=`<div class="dialog-heading"><div><h2>平台成本换算</h2><p class="hint">按同一批用量对照充值成本与官方计价</p></div>
+   <button class="secondary" type="button" id="cny-rates-button" ${rates?'':'disabled'}>计价规则</button></div>
+   <div class="cny-platform-row"><nav class="actions" aria-label="平台">${Object.entries(cnyPlatforms).map(([id,name])=>`<button type="button" id="cny-platform-${id}" class="${id===filters.platform?'primary':'secondary'}" aria-pressed="${id===filters.platform}" ${loading?'disabled':''}>${name}</button>`).join('')}</nav><small>人民币（CNY）</small></div>
+   <div class="cny-filters"><label>日期（北京时间）<span class="cny-date-range">
+    <input type="date" id="cny-start" aria-label="开始日期" value="${esc(filters.start)}" max="${today}" ${loading?'disabled':''}>
+    <span>至</span><input type="date" id="cny-end" aria-label="结束日期" value="${esc(filters.end)}" max="${today}" ${loading?'disabled':''}></span></label>
+    ${select('team','团队','全公司',teams,filters.team)}
+    ${select('member','员工','全部员工',members,filters.member)}
+    ${select('model','模型','全部 '+cnyPlatforms[filters.platform]+' 模型',models,filters.model)}
+    <button type="button" class="primary" id="cny-calculate" ${loading?'disabled':''}>换算为人民币</button></div>
+   ${loading?'<p class="hint" role="status">正在换算并核对用量…</p>':error?`<p class="inline-error">${esc(error)}</p>`:result?`
+   <section class="cny-result"><h3>${cnyPlatforms[filters.platform]} · ${esc(scope)} · ${esc(filters.start)} 至 ${esc(filters.end)}</h3>
+    ${result.platform==='openai'?`<div class="cny-total">
+     <div>估算成本<strong>${yuan(result.total_cny)}</strong><small>官方 USD × ${count(result.group_multiplier)} ÷ ${count(result.credits_per_yuan)}</small></div>
+     <div>官方计价<b>${dollars(result.official_usd)}</b><small>${yuan(result.official_cny)} · 实际汇率 ${decimal(result.usd_cny)}</small></div>
+     <div>总 Token<b>${count(result.tokens)}</b><small>含缓存读取</small></div>
+     ${showLong&&result.long_context_count?`<div class="cny-long">官方计价已含长上下文加价 <b>${dollars(result.long_context_usd)}</b> · ${count(result.long_context_count)} 笔</div>`:''}
+    </div>${notes.length?`<p class="hint">${notes.join('。')}。</p>`:''}` : ''}
+    <div class="cny-detail-heading"><h3>费用明细</h3><div class="cny-group" role="group" aria-label="汇总维度">
+     <button id="cny-by-day" class="${grouping==='day'?'selected':''}" aria-pressed="${grouping==='day'}">按天</button>
+     <button id="cny-by-member" class="${grouping==='member'?'selected':''}" aria-pressed="${grouping==='member'}">按人</button>
+     <button id="cny-by-model" class="${grouping==='model'?'selected':''}" aria-pressed="${grouping==='model'}">按模型</button></div></div>
+    ${entries?`<div class="table-wrap"><table><thead><tr><th>${dimensions[grouping]}</th><th class="cny-number">Token</th><th class="cny-number">官方 USD</th><th class="cny-number">官方折合人民币</th><th class="cny-number">估算成本</th></tr></thead><tbody>${entries}</tbody></table></div>`:
+     `<p class="hint">${result.platform==='openai'?'当前范围暂无 AiWeLink GPT 派发记录。':'当前平台暂无可用人民币费率。'}</p>`}
+    ${rates?`<details class="balancing-transfer-editor" id="cny-rates" ${ratesOpen?'open':''}><summary>计价规则与官方基础费率（USD／百万 Token）</summary>
+     <p class="hint">${esc(result.group)}，每充值 1 元到账 ${count(result.credits_per_yuan)} 个计费单位。估算成本（元）= 官方计价（USD）× ${count(result.group_multiplier)} ÷ ${count(result.credits_per_yuan)}。实际扣费以供应商账单为准。</p>
+     ${showLong?`<p class="hint">官方计价自 ${esc(rule.from)} 起按单笔派发计算。以下模型单笔输入（含缓存）超过 ${count(rule.input_threshold)} Token 时，整笔输入及缓存费按 2 倍、输出费按 1.5 倍计。缺少单笔用量的补算只计基础价。</p><p class="hint">${esc(rule.models.join('、'))}</p>`:''}<p class="hint">按请求时的费率计算，下表列出内置基础费率。官方计价另按实际汇率 ${decimal(result.usd_cny)} 折合人民币，两项不相加。仅对全公司已结束的北京时间自然日核对供应商差额。</p><div class="table-wrap"><table><thead><tr><th>模型</th><th>非缓存输入</th><th>缓存读取</th><th>输出</th></tr></thead><tbody>${rates}</tbody></table></div></details>`:''}
+    <div class="cny-footer"><small>公司管理员可查看和导出</small><button type="button" class="secondary" id="cny-export" ${entries?'':'disabled'}>导出当前结果</button></div>
+   </section>`:''}`;
+  if(loading)return;
+  for(const id of Object.keys(cnyPlatforms))$('#cny-platform-'+id).onclick=()=>{
+   filters={...readFilters(),platform:id,model:''};ratesOpen=false;return calculate();
+  };
+  $('#cny-team').onchange=()=>{filters={...readFilters(),member:''};return calculate();};
+  $('#cny-calculate').onclick=()=>{filters=readFilters();return calculate();};
+  if(!result||error)return;
+  if(rates)$('#cny-rates-button').onclick=()=>{
+   const detail=$('#cny-rates');detail.open=!detail.open;ratesOpen=detail.open;if(detail.open)detail.scrollIntoView({block:'nearest'});
+  };
+  for(const mode of Object.keys(dimensions))$('#cny-by-'+mode).onclick=()=>{grouping=mode;render();$('#cny-by-'+mode).focus?.();};
+  $('#cny-export').onclick=()=>{
+   const csvCell=value=>{const text=String(value??'');return '"'+(/^[=+@\-\t\r]/.test(text)?"'":'')+text.replaceAll('"','""')+'"';};
+   const amount=n=>n==null?'':decimal(n).replaceAll(',','');
+   const table=[[dimensions[grouping],'计价来源','总 Token','其中补算 Token','官方参考价（USD）','实际汇率','官方折合人民币','分组倍率','每元到账单位','估算成本（RMB）']];
+   if(showLong)table[0].push('长上下文笔数','官方计价中已含加价（USD）');
+   for(const row of details())table.push([detailLabel(row),result.group,row.tokens??'',row.supplement_tokens??0,amount(row.official_usd),amount(result.usd_cny),amount(row.official_cny),result.group_multiplier,result.credits_per_yuan,amount(row.known_cny),
+    ...(showLong?[row.long_context_count??0,amount(row.long_context_usd)]:[])]);
+   const url=URL.createObjectURL(new Blob(['\ufeff',table.map(row=>row.map(csvCell).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
+   const link=document.createElement('a');link.href=url;link.download='Harbor-人民币费用-'+filters.start+'-'+filters.end+'.csv';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  };
+ }
+ function readFilters(){
+  return {...filters,...Object.fromEntries(['start','end','team','member','model'].map(key=>[key,$('#cny-'+key).value]))};
+ }
+ async function calculate(){
+  if(loading||!current())return;
+  loading=true;error='';render();
+  try{
+   if(!filters.start||!filters.end)throw Error('请选择开始和结束日期');
+   const query=new URLSearchParams(Object.entries(filters).filter(([,value])=>value));
+   const data=await api('/api/admin/pricing/cny-estimate?'+query);
+   if(current())result=data;
+  }catch(err){if(current())error=err.message;}
+  finally{loading=false;render();}
+ }
+ await calculate();
+}
 function requestsSection(){
   const current=!requestsResolvedQuery||requestsResolvedQuery===requestsPendingQuery;
   const data=current?requestsData:null;
@@ -1469,7 +1627,7 @@ function requestsSection(){
   const exportAction=(state?.capabilities?.companyMetadataExports||state?.capabilities?.requestMetadataExport)?button('company-request-export','导出当前查询','secondary'):
     requestStatisticsTab==='list'&&state?.capabilities?.recordingHistory?button('requests-export-structured','导出当前筛选','secondary'):'';
   const filters=requestsTypeScopeSummary()+`<div class="page-toolbar request-controls"><div class="filter-grid history-filters request-filters">${visible.has('consumption_pool')?select('consumption_pool','额度来源',requestSourceOptions(options)):''}${visible.has('device')?`<label>设备<select id="requests-device"><option value="">全部设备</option><option value="unknown" ${f.device==='unknown'?'selected':''}>未记录设备</option>${f.device&&f.device!=='unknown'?`<option value="${esc(f.device)}" selected>已选设备 ${esc(f.device.slice(-8))}</option>`:''}</select></label>`:''}${visible.has('team')?select('team','团队',requestTeams())+teamDirectoryRetry():''}${visible.has('type')?`<label>请求发生时类型<select id="requests-type">${typeOptions(f.type)}</select></label>`:''}${visible.has('member')?select('member','用户',(options?.members||[]).filter(x=>!x.removed_at).map(x=>[x.id,x.name])):''}${visible.has('model')?select('model','模型',(options?.models||[]).map(x=>[x,x])):''}${semantic?select('outcome','业务结果',Object.entries(businessOutcomeLabels)):select('status','状态',['running','queued','ok','failed','unknown','interrupted','cancelled','rejected','reconciled'].map(x=>[x,phaseLabels[x]||({running:'执行中',reconciled:'已核对'})[x]||x]))}</div>${exportAction?`<div class="actions">${exportAction}</div>`:''}</div>`;
-  const tabs=requestStatisticsTabs();
+  const tabs=companyOverview()?'<div class="request-statistics-toolbar">'+requestStatisticsTabs()+button('cny-estimate','一键换算','secondary')+'</div>':requestStatisticsTabs();
   if(!data)return panel('请求记录与统计',`<div class="panel-body">${tabs}${filters}</div>`,button('requests-reload','重新读取','text-button',undefined,requestsLoading));
   const t=data.summary,p=data.pagination,estimate=t?.standard?.estimated;
   const estimateCard=estimate?[['估算参考消耗（USD）',referenceMoney(estimate.low_exact)+'～'+referenceMoney(estimate.high_exact),fmt(estimate.requests)+' 条估算']]:[];
@@ -1761,10 +1919,108 @@ function sessionPager(){
   const control=(label,page,disabled)=>`<button type="button" class="secondary" data-action="sessions-page" data-id="${page}" ${disabled||sessionsLoading?'disabled':''}>${label}</button>`;
   return `<div class="session-pager" aria-label="会话分页"><span class="hint">共 ${fmt(p.total)} 个会话 · 第 ${fmt(p.page)} / ${fmt(p.totalPages)} 页</span><div class="actions"><label class="page-size-control">每页<select id="session-page-size" aria-label="每页会话数" ${sessionsLoading?'disabled':''}>${PAGE_SIZES.map(n=>`<option value="${n}" ${n===p.pageSize?'selected':''}>${n} 条</option>`).join('')}</select></label>${control('首页',1,p.page<=1)}${control('上一页',p.page-1,p.page<=1)}${control('下一页',p.page+1,p.page>=p.totalPages)}${control('末页',p.totalPages,p.page>=p.totalPages)}</div></div>`;
 }
+let trendRead=null,trendPeriod=60;
+function trendScope(){return JSON.stringify([authEpoch,departmentView,overviewTeamId()]);}
+function currentTrend(){return trendRead?.scope===trendScope()?trendRead:null;}
+function refreshOverviewMetrics(){
+ if(!state?.capabilities?.overviewTrends){
+  void loadOverviewCost();void loadOverviewCounts();void loadOverviewQuota();return;
+ }
+ if(!admin||tab!=='overview'||overviewType)return;
+ const scope=trendScope(),prior=currentTrend();
+ if(prior?.pending||prior?.revision===overviewCostRevision)return;
+ trendRead?.controller.abort();
+ const controller=new AbortController();
+ const read=trendRead={controller,scope,pending:true,revision:overviewCostRevision,data:prior?.data};
+ const current=()=>trendRead===read&&scope===trendScope()&&!controller.signal.aborted;
+ api('/api/admin/state?view=overview-trends&people=none','GET',undefined,'',controller.signal,undefined,overviewScopeHeaders())
+ .then(data=>{
+  if(!current())return;
+  if(data.view!=='overview-trends'||data.end-data.start!==604800000||!data.daily?.length||
+     !data.hourly?.length||!data.halfHourly?.length||!data.totals||
+     (data.quota&&(data.quota.window_end!==data.end||data.quota.used_usd!==data.totals.usd)))
+   throw Error('统计窗口不一致');
+  read.data=data;
+ }).catch(()=>{if(current())read.failed=true;}).finally(()=>{
+  read.pending=false;
+  if(current()&&admin&&tab==='overview'&&!overviewType){read.revision=overviewCostRevision;render();}
+ });
+}
+function trendTime(t,day=false){
+ const time=new Date(t+28800000).toISOString();
+ return day?time.slice(5,10).replace('-','/'):time.slice(11,16);
+}
+function trendGraph(data,today){
+ const rows=today?(trendPeriod===60?data.hourly:data.halfHourly):data.daily;
+ const period=today?trendPeriod*60000:86400000;
+ const step=470/Math.max(1,rows.length-1),x=i=>rows.length===1?290:56+step*i;
+ const partial=i=>i===0&&!today&&(data.start+28800000)%86400000!==0||
+   i===rows.length-1&&data.end<rows[i].from+period;
+ const series=[['requests','请求数（次）'],['usd','消耗（USD）']];
+ const parts=[];
+ const bounds=i=>[i===0?47:x(i)-step/2,i===rows.length-1?535:x(i)+step/2];
+ rows.forEach((_,i)=>{
+  const [l,r]=bounds(i);
+  if(partial(i))parts.push(`<rect class="trend-partial" x="${l}" width="${r-l}" y="35" height="208"/>`);
+ });
+ for(const [k,[key,label]] of series.entries()){
+  const max=Math.max(key==='usd'?0.04:4,...rows.map(v=>Number(v[key])));
+  const unit=10**Math.floor(Math.log10(max/4)),tick=Math.ceil(max/4/unit)*unit;
+  const y=row=>243-208*Number(row[key])/(4*tick);
+  parts.push(`<g class="series-${k}"><title>${label}</title>`);
+  for(let j=0;j<=4;j++){
+   const pos=243-52*j;
+   if(!k)parts.push(`<path d="M47 ${pos}H535" class="trend-grid"/>`);
+   const value=tick*j;
+   const mark=value>=1000?(value/1000).toFixed(1)+'k':Number(value.toFixed(2));
+   parts.push(`<text x="${k?542:39}" text-anchor="${k?'start':'end'}" y="${pos+4}">${k?'$':''}${mark}</text>`);
+  }
+  parts.push(`<polyline points="${rows.map((row,i)=>x(i)+','+y(row)).join(' ')}"/>`);
+  rows.forEach((row,i)=>{
+   if(rows.length>1&&(!Number(row[key])||rows.length>24&&i!==rows.length-1))return;
+   parts.push(`<circle cx="${x(i)}" cy="${y(row)}" r="${rows.length>24?2:3.8}"/>`);
+  });
+  parts.push('</g>');
+ }
+ rows.forEach((row,i)=>{
+  const last=i===rows.length-1;
+  const label=today?trendTime(row.from):last?'今天':trendTime(row.from,true);
+  const end=rows[i+1]?.from??data.end;
+  const tip=(today?'':label+' ')+trendTime(row.from)+' – '+(!last&&!today?'24:00':trendTime(end))+' · '+fmt(row.requests)+' 次 · '+referenceMoney(row.usd);
+  if(!today||i%(trendPeriod===30?6:3)===0)
+   parts.push(`<text x="${x(i)}" y="268" text-anchor="middle">${label}</text>`);
+  const [l,r]=bounds(i);
+  parts.push(`<g tabindex="0" class="trend-point" aria-label="${esc(tip)}"><rect x="${l}" y="32" width="${r-l}" height="218"/><text x="291" y="21" text-anchor="middle">${esc(tip)}</text></g>`);
+ });
+ return `<svg class="trend-plot" viewBox="0 0 586 282" aria-label="${today?'今日':'滚动 7 天'}请求数和额度消耗">${parts.join('')}</svg>`;
+}
+function trendPanel(data,today){
+ const row=today?data.daily.at(-1):data.totals;
+ const from=today?row.from:data.start;
+ const range=today?'今天 00:00 至 '+trendTime(data.end):
+  [from,data.end].map(t=>trendTime(t,true)+' '+trendTime(t)).join(' 至 ')+' · 168 小时';
+ const controls=today?'<div class="trend-switch">'+[60,30].map(n=>`<button type="button" data-action="trend-period" data-id="${n}" aria-pressed="${n===trendPeriod}">${n===60?'1 小时':'30 分钟'}</button>`).join('')+'</div>':'<span class="hint">按日统计</span>';
+ return panel(today?'今日趋势':'滚动 7 天趋势',`<div class="trend-summary"><div>请求数（次）</div><div>消耗（USD）</div></div>
+  ${trendGraph(data,today)}<div class="trend-range"><span>${range}</span>${row.pending?'<span>'+fmt(row.pending)+' 笔无结算金额</span>':''}</div>`,controls);
+}
+function trendPanels(){
+ const read=currentTrend(),data=read?.data;
+ const notice=read?.failed?`<p role="alert">统计更新失败${data?'，保留上次结果':''} ${button('trend-retry','重试','text-button')}</p>`:'';
+ if(!data)return notice||'<p role="status">正在加载趋势…</p>';
+ return notice+'<div class="two-col overview-charts trend-panels">'+trendPanel(data,false)+trendPanel(data,true)+'</div><p class="hint">浅色区域表示不完整时段。今日用量已计入滚动 7 天。</p>';
+}
+
+
 function overviewQuotaScope(){
  return `${authEpoch}:${departmentView}`;
 }
 function overviewQuotaMarkup(){
+ if(state.capabilities?.overviewTrends){
+  const quota=currentTrend()?.data?.quota,card=departmentQuotaOverview(quota);
+  if(!card)return '<div class="stat-label">部门滚动 7 天额度</div><div class="stat-value">—</div>';
+  const percent=Number(quota.limit_usd)>0?Math.min(100,100*Number(quota.used_usd)/Number(quota.limit_usd)):null;
+  return `<div class="stat-label">${card[0]}</div><div class="stat-value">${card[1]}</div>${percent===null?"":'<progress class="trend-progress" max="100" value="'+percent+'" aria-label="额度使用比例"></progress>'}<small>${todayMetric('usd')} · ${card[2]}</small>`;
+ }
  const read=overviewQuotaRead?.scope===overviewQuotaScope()?overviewQuotaRead:null;
  const card=departmentQuotaOverview(read?.data||state.department_daily_quota);
  if(card){const [label,value,hint]=card;return `<div class="stat-label">${label}</div><div class="stat-value">${value}</div><small>${hint}</small>${read?.failed?button('overview-quota-retry','重试更新','text-button'):''}`;}
@@ -1865,9 +2121,14 @@ async function loadOverviewCounts(){
 function overviewActivity(){
  return (state.overviewCountsPending||overviewTeamId())?currentOverviewCounts():state;
 }
+function todayMetric(key){
+ const row=currentTrend()?.data?.daily.at(-1);
+ if(!row)return '';
+ return `今日 <b>${key==='usd'?referenceMoney(row.usd):fmt(row.requests)+' 次'}</b>`;
+}
 function overviewRequestTotal(){
- const total=overviewActivity()?.totals;
- return `<div class="stat-label">近7天请求总数</div><div class="stat-value">${total?fmt(total.requests):'—'}</div>${total?'<small>成功 '+fmt(total.success)+' 次</small>':''}`;
+ const total=state.capabilities?.overviewTrends?currentTrend()?.data?.totals:overviewActivity()?.totals;
+ return `<div class="stat-label">${state.capabilities?.overviewTrends?'滚动 7 天请求数':'近7天请求总数'}</div><div class="stat-value">${total?fmt(total.requests):'—'}</div>${total?'<small>'+(state.capabilities?.overviewTrends?todayMetric('requests')+' · 7 天':'')+'成功 '+fmt(total.success)+' 次</small>':''}`;
 }
 function overviewRequestChart(){
  const activity=overviewActivity();
@@ -1888,6 +2149,7 @@ function overviewCostSnapshot(){
  return overviewCostData??(!overviewTeamId()&&state?.daily?.some(row=>row.standard)?{usageWindow:state.usageWindow,daily:state.daily}:null);
 }
 function overviewCostTotal(){
+ if(state.capabilities?.overviewTrends)return `<div class="stat-label">滚动 7 天消耗（USD）</div><div class="stat-value">${referenceMoney(currentTrend()?.data?.totals.usd)}</div><small>${todayMetric('usd')}</small>`;
  const snapshot=overviewCostSnapshot();
  let total=null;
  if(snapshot){
@@ -1940,18 +2202,25 @@ function render(){
     if(companyOverview())overviewType='';
     const active=state.accounts.filter(a=>a.enabled&&a.state==='ready').length;
     const businessScope=managementIdentity&&departmentView!=='global'?'当前部门':'全公司';
-    const stats=[companyOverview()?['当前团队数',state.departmentCount==null?'—':fmt(state.departmentCount),'']:['员工（'+businessScope+'）',fmt(state.memberCount??state.members.length),'']];
-    if(companyPoolAvailable())stats.unshift(['可用账号（公司公共池）',state.companyAccountTotal==null?'—':
-      `${fmt(state.companyAccountAvailable)} <span class="muted">/ ${fmt(state.companyAccountTotal)}</span>`,'']);
+    const showTrend=state.capabilities?.overviewTrends&&!overviewType;
+    const accountHint=showTrend&&Number.isInteger(state.companyAccountTotal)&&Number.isInteger(state.companyAccountAvailable)?
+      fmt(state.companyAccountTotal-state.companyAccountAvailable)+' 个暂不可用':'';
+    const stats=[companyOverview()?['当前团队数',state.departmentCount==null?'—':fmt(state.departmentCount),showTrend?'全公司':'']:['员工（'+businessScope+'）',fmt(state.memberCount??state.members.length),'']];
+    if(companyPoolAvailable())stats.unshift([showTrend?'公司公共池可用账号':'可用账号（公司公共池）',state.companyAccountTotal==null?'—':
+      `${fmt(state.companyAccountAvailable)} <span class="muted">/ ${fmt(state.companyAccountTotal)}</span>`,accountHint]);
     else if(!managementIdentity||departmentView==='global')stats.unshift(['可用账号（'+businessScope+'）',`${active} <span class="muted">/ ${state.accounts.length}</span>`,'']);
-    const splitQuota=!overviewType&&state.overviewCountsPending&&state.capabilities?.departmentDailyQuota&&departmentView!=='global';
+    const trends=state.capabilities?.overviewTrends;
+    const splitQuota=!overviewType&&(trends||state.overviewCountsPending)&&state.capabilities?.departmentDailyQuota&&departmentView!=='global';
     const quotaCard=!overviewType&&departmentQuotaOverview(state.department_daily_quota);
     if(quotaCard&&!splitQuota)stats.unshift(quotaCard);
     const stat=([label,value,hint])=>`<div class="stat"><div class="stat-label">${label}</div><div class="stat-value">${value}</div>${hint?'<small>'+hint+'</small>':''}</div>`;
     const summary=overviewType?'':`<div class="stat" id="overview-request-total">${overviewRequestTotal()}</div>${companyOverview()?'<div class="stat" id="overview-cost-total">'+overviewCostTotal()+'</div>':stat(['处理中 / 排队',`${fmt(state.busy)} / ${fmt(state.queue)}`,''])}`;
     const quota=splitQuota?`<div class="stat" id="overview-department-quota">${overviewQuotaMarkup()}</div>`:'';
-    html=`<div class="page-toolbar overview-controls"> ${companyOverview()?`<div class="filter-grid overview-filters">${companyOverviewTeamFilter()}</div>`:state.capabilities?.typeStatistics?`<div class="filter-grid overview-filters"><select id="overview-type" aria-label="使用类型">${typeOptions(overviewType,businessScope+'全部类型')}</select></div>`:''}</div><div class="stats">${summary}${quota}${stats.map(stat).join('')}</div>`;
-    if(!overviewType)html+=`<div class="two-col overview-charts">${panel('最近 7 天请求',`<div class="panel-body" id="overview-request-chart">${overviewRequestChart()}</div>`,'<span class="hint">北京时间 · 请求数</span>')}${(state.capabilities?.overviewCost||overviewCostData||overviewCostError||state.daily.some(row=>row.standard))?panel('最近 7 天消耗',`<div class="panel-body" id="overview-cost-chart">${overviewCostChart()}</div>`,'<span class="hint">Standard · USD</span>'):''}</div>`;
+    const at=showTrend&&currentTrend()?.data?.end;
+    const updated=at?`<small class="trend-updated">更新于 ${trendTime(at,true)} ${trendTime(at)} · 北京时间</small>`:'';
+    html=`<div class="page-toolbar overview-controls">${showTrend?'<h1>运行总览</h1>':''} ${companyOverview()?`<div class="filter-grid overview-filters">${companyOverviewTeamFilter()}</div>`:state.capabilities?.typeStatistics?`<div class="filter-grid overview-filters"><select id="overview-type" aria-label="使用类型">${typeOptions(overviewType,businessScope+'全部类型')}</select></div>`:''}${updated}</div><div class="stats${showTrend?' trend-stats':''}">${summary}${quota}${stats.map(stat).join('')}</div>`;
+    if(!overviewType&&trends)html+=trendPanels();
+    else if(!overviewType)html+=`<div class="two-col overview-charts">${panel('最近 7 天请求',`<div class="panel-body" id="overview-request-chart">${overviewRequestChart()}</div>`,'<span class="hint">北京时间 · 请求数</span>')}${(state.capabilities?.overviewCost||overviewCostData||overviewCostError||state.daily.some(row=>row.standard))?panel('最近 7 天消耗',`<div class="panel-body" id="overview-cost-chart">${overviewCostChart()}</div>`,'<span class="hint">Standard · USD</span>'):''}</div>`;
     if(overviewType)html+=overviewStatisticsSection();
   }
   if(tab==='members')html=pagedPeople()?pagedMembersSection():heading('PEOPLE & ACCESS','员工与密钥','',memberManagementActions())+panel('员工列表',memberTable(state.members),`<span class="hint">${state.members.length} 位员工</span>`);
@@ -1980,7 +2249,7 @@ function render(){
   if(showGuide&&Array.isArray(state.enabledPlatforms)&&platformEnabled('gemini'))html+=panel('Google Antigravity 接入',`<div class="panel-body">${geminiAccessGuide(state.endpoint)}</div>`);
   if(showGuide&&Array.isArray(state.enabledPlatforms)&&!state.enabledPlatforms.length)html+=panel('接入说明',empty('当前没有启用的接入平台。'));
   $('#content').innerHTML=html;syncLoadingRegions();document.querySelectorAll('[data-height]').forEach(el=>el.style.height=el.dataset.height+'%');document.querySelectorAll('[data-width]').forEach(el=>el.style.width=el.dataset.width+'%');
-  bindHistoryForm();bindRequestFilters();bindTypeStatistics();bindRecordingAdmin();bindPackagePool();void loadOverviewTeams();void loadOverviewCost();void loadOverviewCounts();void loadOverviewQuota();
+  bindHistoryForm();bindRequestFilters();bindTypeStatistics();bindRecordingAdmin();bindPackagePool();void loadOverviewTeams();refreshOverviewMetrics();
   if(tab==='playground'&&!showGuide&&!showDepartments){$('#chat-form').onsubmit=sendChat;$('#check-key').onclick=checkKey;$('#test-key').oninput=e=>{setTestKey(e.target.value);$('#chat-model').innerHTML='<option value="">先读取可用模型</option>';$('#my-quota').textContent='';$('#chat-log').innerHTML=renderChat();};$('#prompt').oninput=e=>draft=e.target.value;$('#chat-model').onchange=e=>{if(sending)return;chatModel=e.target.value;chat=[];chatSession='';render();};const subscription=$('#test-subscription-account');if(subscription){subscription.onchange=e=>{if(sending)return;if(testSubscriptionAccount===e.target.value)return;
     testSubscriptionAccount=e.target.value;testDirectoryVersion++;testModels=[];chatModel='';chat=[];chatSession='';
     if(testKey)void checkKey();else render();};void loadTestSubscriptions();}$('#chat-log').scrollTop=$('#chat-log').scrollHeight;}
@@ -2068,7 +2337,7 @@ model_catalog_json = 'C:&#92;Users&#92;YOUR_USER&#92;.codex&#92;harbor-models.js
 # WSL 示例路径；与上面二选一，不要重复定义同一键
 # model_catalog_json = '/home/YOUR_USER/.codex/harbor-models.json'</pre><p>若配置的模型（例如 <code>gpt-6.2-sol</code>）不在当前目录中，把顶层 <code>model</code> 改为目录中允许的实际模型。完全退出并重启 Codex 后再选择模型；仅在暂用本地目录的旧版客户端中，权限或上游模型更新后需要重新下载。</p></details><p>固定 API 会话须沿用弹窗提供的会话标识获取目录。</p>
  <h3>6. 首轮验证：从终端走一条真实请求</h3><ol><li>在本人有权使用的空练习目录启动 <code>codex</code>，先选目录中允许的模型；可从 medium／Standard 起步，以客户端实际可选项为准。</li><li>输入：“只回复 <code>Harbor 连接成功</code>，不要读取文件、运行命令或调用其他工具。”这是实际模型请求，会产生用量。</li><li>收到回答后，请管理员在“使用数据 → 请求明细”核对本次请求的模型、结果和计量状态，再在员工用量中核对对应记录。已有会话不会因改配置自动变成新会话，重新测试模型时要新建会话。</li><li>仅能打开后台、下载模型目录或完成上游登录，都不等于真实调用已经成功。业务成功与正文完整采集是两项结果。</li></ol>
- <h3>7. 遇到问题，按现象处理</h3><table><thead><tr><th>现象</th><th>先检查</th></tr></thead><tbody><tr><td>管理后台登录失败／401</td><td>管理密码、部门管理 Key 和员工 Key 是否用错；团队或管理 Key 是否停用。不要把完整 Key 发给别人排查。</td></tr><tr><td>Codex 提示缺少 HARBOR_API_KEY／401</td><td>变量是否设在实际运行 Codex 的 Windows／WSL 环境，客户端是否完全重启；Key 是否有效。不要用“打印全部环境变量”检查。</td></tr><tr><td>配置不生效／模型菜单不对</td><td>是否编辑了正确 CODEX_HOME，顶层配置是否误放进表内、是否重复定义；核对 <code>model_catalog_url</code> 是否与 <code>base_url</code> 同源，并移除生效的旧 <code>model_catalog_json</code>，然后重启。</td></tr><tr><td>模型不允许／403</td><td>员工 Key 的模型权限、所属团队、固定账号目录和实际上游支持。菜单中看得到不代表服务端允许调用。</td></tr><tr><td>403／达到模型共享限额</td><td>核对该员工全部 Key 共享的模型额度及重置窗口：每日规则按北京时间00:00重置，7天规则为滚动窗口。等待窗口恢复，或由管理员核实后调整已授权额度；API余额充足也不能绕过员工限额。</td></tr><tr><td>429／请求并发已满或上游限流</td><td>等在途请求完成后重试；持续出现时请管理员核对容量。</td></tr><tr><td>参考金额为空</td><td>共享限额只累计已计价金额，未知用量保留提示，不因此拒绝新请求，也不当作零消耗。联系管理员核对计量和费率；后补计价达到上限后，拒绝后续新请求。</td></tr><tr><td>没有可用账号／官方额度耗尽</td><td>上游是否已连接、启用且支持所选模型，普通新会话是否有有效权重。API余额、订阅额度与平台参考USD不同，按对应官方账号核对。</td></tr><tr><td>官方登录新窗口失败</td><td>先看 Harbor 是否给出有效官方链接及验证码，再检查本机到官方域名的网络和客户端权限。不要把官方账号密码填进 Harbor 的账号名称或 Key 字段。</td></tr><tr><td>响应慢／超时</td><td>记录发生时间、页面或模型、脱敏错误和请求状态，检查网络与上游。超时请求可能已被执行并计量，先查结果，不反复重发。</td></tr></tbody></table>`;
+ <h3>7. 遇到问题，按现象处理</h3><table><thead><tr><th>现象</th><th>先检查</th></tr></thead><tbody><tr><td>管理后台登录失败／401</td><td>管理密码、部门管理 Key 和员工 Key 是否用错；团队或管理 Key 是否停用。不要把完整 Key 发给别人排查。</td></tr><tr><td>Codex 提示缺少 HARBOR_API_KEY／401</td><td>变量是否设在实际运行 Codex 的 Windows／WSL 环境，客户端是否完全重启；Key 是否有效。不要用“打印全部环境变量”检查。</td></tr><tr><td>配置不生效／模型菜单不对</td><td>是否编辑了正确 CODEX_HOME，顶层配置是否误放进表内、是否重复定义；核对 <code>model_catalog_url</code> 是否与 <code>base_url</code> 同源，并移除生效的旧 <code>model_catalog_json</code>，然后重启。</td></tr><tr><td>模型不允许／403</td><td>员工 Key 的模型权限、所属团队、固定账号目录和实际上游支持。菜单中看得到不代表服务端允许调用。</td></tr><tr><td>403／达到模型共享限额</td><td>核对该员工全部 Key 共享的模型额度及重置窗口。每日规则按北京时间 00:00 重置，个人 7 天规则按员工自己的下次重置时间进入新周期。等待窗口恢复，或由管理员核实后调整已授权额度；API余额充足也不能绕过员工限额。</td></tr><tr><td>429／请求并发已满或上游限流</td><td>等在途请求完成后重试；持续出现时请管理员核对容量。</td></tr><tr><td>参考金额为空</td><td>共享限额只累计已计价金额，未知用量保留提示，不因此拒绝新请求，也不当作零消耗。联系管理员核对计量和费率；后补计价达到上限后，拒绝后续新请求。</td></tr><tr><td>没有可用账号／官方额度耗尽</td><td>上游是否已连接、启用且支持所选模型，普通新会话是否有有效权重。API余额、订阅额度与平台参考USD不同，按对应官方账号核对。</td></tr><tr><td>官方登录新窗口失败</td><td>先看 Harbor 是否给出有效官方链接及验证码，再检查本机到官方域名的网络和客户端权限。不要把官方账号密码填进 Harbor 的账号名称或 Key 字段。</td></tr><tr><td>响应慢／超时</td><td>记录发生时间、页面或模型、脱敏错误和请求状态，检查网络与上游。超时请求可能已被执行并计量，先查结果，不反复重发。</td></tr></tbody></table>`;
 }
 function platformModelLearning(){return `<p>本部分整理自《Codex使用与模型关系—使用指南》（资料核对日期：2026-10-29），并按 Harbor 当前接入方式补充练习。模型名称、可用档位及功能以实际客户端和本团队模型目录为准；培训资料中的精确价格、长上下文和 Fast 倍率未在本文当作当前报价。离线阅读不依赖外部页面，核对最新信息时可访问文末公开来源。</p>
  <h3>1. 先分清模型、工具和工作方式</h3><table><thead><tr><th>概念</th><th>解决什么问题</th><th>如何使用</th></tr></thead><tbody><tr><td>Codex 客户端</td><td>整理上下文、调用授权工具、编辑和验证代码。</td><td>CLI、IDE和桌面客户端有各自入口与配置；Harbor转发模型请求，不替客户端读写本机工程。</td></tr><tr><td>模型 Model</td><td>理解任务并给出判断与输出。</td><td>先从团队目录选实际可用模型，模型更强不代表获得更多文件、网络或部署权限。</td></tr><tr><td>推理档位 Effort</td><td>调节推理投入。</td><td>medium可作为日常起点；复杂问题再试high。高档位通常更费时、用量更多，不等于回复一定更长或质量有保证。</td></tr><tr><td>Standard / Fast</td><td>服务速度选项。</td><td>先用Standard；是否支持、实际收费及限制看当前客户端与官方规则。平台参考USD不是Fast账单。</td></tr><tr><td>Plan / Goal</td><td>先明确方案；让有完成条件的目标持续推进。</td><td>在支持该功能的客户端使用。规划不授权开发，持续目标不代表无限运行、自动部署或自动完成。</td></tr><tr><td>Skill / AGENTS.md / MCP</td><td>复用工作方法、维护工程规则、连接工具和数据。</td><td>只使用当前安装且获准的能力。Skill本身不自动换模型或扩大权限；不要复制无关团队的内部配置。</td></tr></tbody></table>
@@ -2100,10 +2369,13 @@ function platformSettingsGuide(company,{openAI,google}){
  <p>隐藏模型沿用原来的调用规则，账号、Key 和上游限制仍适用。${openAI?'图片工具使用已有的 gpt-image-2 权限规则。OpenAI 的加速档位分为默认、快速和超快，可分别授权。':''}推理档位按平台配置。</p>`:'';
  return `${company?'<h3>平台接入</h3><p>在「管理设置 → 平台接入」管理 OpenAI 和 Google Antigravity。关闭后对应的设置入口、模型和账号目录会隐藏，新请求也会被拒绝。重新开启后，原有勾选继续生效。</p>':''}
  ${modelAccess}
+  <h3>消耗来源与池占比</h3><p>普通请求按公司池和团队池占比分配。管理员在「员工配置 → Key 权限 → 消耗来源」选择「部门 Key 优先」后，这把员工 Key 先用本部门支持当前模型和接口、且有可用额度的上游 Key。部门池为 0% 时也适用。没有可用部门 Key 时，按公司订阅、公司 API Key 的顺序找可用账号。员工限额、部门滚动 7 天上限和单把上游 Key 的累计 USD 上限照常生效。其他员工 Key 继续使用各自的消耗来源配置。</p>
+  <p>新会话立即按策略分配。已有会话在提供可续接的上下文时可切换，正在输出的回答继续完成。部门额度按实际用量结算，员工预留已取消。</p>
+  <h3>上游报错</h3><p>Claude 返回 429 时，Harbor 会根据上游信息区分限流和额度耗尽。收到 413 时，请减少本轮携带的内容。同一会话在两分钟内重复提交已被上游拒绝的相同请求体，Harbor 会复用该次 413。修改请求内容后可以立即尝试。</p>
  <h3>批量续期本团队 Key</h3><p>团队管理员或已进入目标团队的公司管理员，在「员工与密钥」选中要续期的员工，再点击「批量操作 → 批量续期key」选择到期时间。确认前逐人核对各 Key 到期时间，执行结果可在访问操作记录查看。永久 Key 和到期更晚的 Key 保留原日期。</p>
- <h3>员工七天限额与重置</h3><p>公司管理员进入目标团队后，或团队管理员在本团队，可在「员工与密钥」的「共享限额与剩余」列查看该员工下次重置的北京时间。在「滚动7天参考用量（USD）」列点击「重置 7 天限额」可立即恢复已配置的七天上限。员工从创建时刻起每 168 小时进入下一期，手动重置后沿用原到期时间。后续结算继续扣减，员工各 Key 共享余额。部门额度继续滚动 7 天，每日限额和历史参考用量独立计算。</p>
+ <h3>员工七天限额与重置</h3><p>公司管理员进入目标团队后，或团队管理员在本团队，可在「员工与密钥」的「共享限额与剩余」列查看该员工下次重置的北京时间。在「滚动7天参考用量（USD）」列点击「重置 7 天限额」可立即恢复已配置的七天上限。员工从创建时刻起每 168 小时进入下一期。手动重置后，从执行时间重新计算 168 小时。后续结算继续扣减，员工各 Key 共享余额。部门额度继续滚动 7 天，每日限额和历史参考用量独立计算。选中多名员工后，可通过「批量操作 → 批量重置」逐人预览，再确认执行。</p>
  <p>额度提醒显示个人余额、上限和下次重置时间。模型和推理等级以当前员工 Key 的可用目录为准，推荐组合也来自这份目录。${company?'在「管理设置 → 额度提醒文案」可调整文字，保存后下一次读取生效。':''}</p>
- ${openAI?`<h3>订阅负载与旧会话迁移</h3><p>OpenAI 订阅表的「实时负载」用于新会话选择账号，「整体负载」显示最近一次成功应用的定时比例及时间。</p>
+ ${openAI?`<h3>订阅负载与旧会话迁移</h3><p>OpenAI 订阅表的「实时负载」用于新会话选择账号，手动设置生效时，两列使用同一比例。「整体负载」在自动模式下显示最近一次成功应用的定时比例及时间。</p>
  ${company?'<p>在公司公共池的「负载均衡」设置北京时间执行时点，或切换为手动填写比例。时点执行后请核对整体负载时间、迁移数量和跳过原因。公司池可先发布权重，各团队再评估自己的旧会话。</p>':''}
  <p>旧会话只有在上下文可跨账号续接、目标账号通过检查时才会迁移。无法确认的会话保留原绑定。确认迁移时，核对账号确实变更、迁移前后负载更接近目标，以及同一个会话能续接原对话。</p>`:''}`;
 }
@@ -2120,16 +2392,16 @@ function platformGuideDocument(endpoint,company=companyOverview()){
  const management=company?`<h2>公司与部门管理</h2><p>公司管理员可汇总与下钻部门用量、设置部门 7 日上限、管理公司公共账号及向部门签发管理凭据。部门管理员在本部门管理人员、员工调用 Key、设备及自有账号。员工运行接入脚本时使用自己的员工 Key。</p>
  <p>新部门的普通请求默认由公司池分配，比例用于需要新选账号的普通请求，历史部门可继续沿用原来源。既有部门切换到公司池 100% 前，在「系统管理 → 部门管理 → 池占比」里核对现用模型，并用该部门获准的测试 Key 实际调用一次。覆盖不足时保存会被拦截，原比例继续生效。公司与消费部门用同一笔请求核对参考 USD。7 日上限按最近连续 168 小时的受理记录计算，显示已用、在途预留和剩余。0 USD 暂停新派发。</p>
  <p>订阅账号维护者可在账号页核对官方重置卡库存并确认使用一张。跨池共用官方主体由公司管理员办理。收到待核实结果时，从同一账号继续核实原操作。</p>
- `:`<h2>团队额度与账号池</h2><p>在“团队账号池 → 池占比”配置本团队的额度来源。普通请求需要新选账号时按保存的比例分配，已有会话沿用仍然有效的绑定。在团队总览查看本部门滚动 7 天已用、预留和剩余额度。</p><p>团队自有订阅账号有可用重置卡时，可在账号行点击张数，核对目标账号后确认使用一张。共享账号需要公司处理时，联系公司管理员。</p>`;
+ `:`<h2>团队额度与账号池</h2><p>在“团队账号池 → 池占比”配置本团队的额度来源。普通请求需要新选账号时按保存的比例分配，已有会话沿用仍然有效的绑定。在团队总览查看本部门滚动 7 天已用、在途和剩余额度。</p><p>团队自有订阅账号有可用重置卡时，可在账号行点击张数，核对目标账号后确认使用一张。共享账号需要公司处理时，联系公司管理员。</p>`;
  const sections=`${management}
  ${featureGuide}
  ${company?`<h2>历史数据迁移</h2><p>在「历史数据迁移」先选择范围。自动迁移按每次计划执行时间往前推指定天数，两个范围各自保存计划。手动迁移可填写本次截止时间并点「立即迁移」，留空按点击时间计算。截止用于选数据，最近 7 天仍受保护。</p>`:''}
  <h2>账号列表${googleAccounts?"与 Google 官方额度":""}</h2><ul><li>在账号池通过「OpenAI 账户列表」${googleAccounts?"「Google 账户列表」":""}切换订阅账号，通过「Key 列表」管理上游 OpenAI API Key。员工调用 Key 在「员工与密钥」里管理。</li>${googleAccounts?`<li>在「Google 账户列表」添加账号后，打开该账号的「管理」，完成 Google 官方登录。账号显示已连接后，点「刷新官方额度」。首次读取需确认 Google Antigravity CLI 条款，确认后关闭遥测。</li><li>在「官方额度与重置」列查看 Gemini 和 Claude／GPT 模型组各自的剩余比例和北京时间重置时间。上游返回哪些窗口，页面就显示哪些。刷新失败时会保留上次成功读取的结果。</li>`:''}</ul>
- <p>在公司池添加的订阅账号或上游 API Key 归公司，在团队池添加的归该团队。同一账号或 Key 可分别添加到多个池，各池单独管理。公司给团队提供额度时，账号归属保持原样。</p><p>公司池设为 100% 时，普通请求需要新选账号就使用公司账号。已单独授权的员工 Key 使用为它指定的本部门 API 账号。授权绑定部门、员工 Key 和上游账号；其他员工 Key 即使选择“仅 API Key”，也按普通池规则分配。</p>
+ <p>在公司池添加的订阅账号或上游 API Key 归公司，在团队池添加的归该团队。同一账号或 Key 可分别添加到多个池，各池单独管理。公司给团队提供额度时，账号归属保持原样。</p><p>公司池设为 100% 时，普通请求需要新选账号就使用公司账号。已单独授权的员工 Key 使用为它指定的本部门 API 账号。授权绑定部门、员工 Key 和上游账号；「部门 Key 优先」属于可覆盖池占比的员工 Key 策略。其他员工仍按各自策略及池占比选路。</p>
  <h2>用量统计口径</h2><p>参考消耗以USD展示：分别按模型官方Standard短上下文参考价计算非缓存输入、缓存读取和输出，再汇总。缓存读取已包含在输入Token总数中，计算非缓存输入时先扣除缓存，避免重复计价。人工核对金额单列，不伪造缺失的原始计量。</p><p>这是统一比较资源使用的参考值，不是官方账单、订阅实际扣额或赠额抵扣证明；不包含Fast、长上下文等附加费及工具、存储费用。金额保留两位小数，小额可能显示0.00；汇总使用未舍入数值，因此明细显示值相加可能与合计略有差异。费率配置保留原精度。</p><p>员工、Key 和账号的参考用量按观察时点向前滚动168小时计算。首页趋势与默认请求报表使用北京时间今天及前6天。请求按完成时间归属，进行中的请求暂按开始时间。能够估算的请求单列笔数和参考区间，估算不计入限额，没有可靠估算依据的请求不纳入参考金额；更早记录留在数据库，页面不提供历史入口。已经计价的请求固定所用费率版本，后续费率同步不改写旧结果。未经过Harbor的调用不在统计中。</p>
  <h2>员工、Key与模型权限</h2><p>员工可持有多个Key，各Key的启停、有效期和允许模型独立管理；员工停用会禁止其全部Key访问，但保留各Key自身状态。Key模型范围为“无限制”时不限制模型，空允许列表则没有可用模型，二者不能混同。模型还须得到实际上游账号支持。</p><p>模型目录按Key权限过滤，服务端在请求转发前再次校验。Codex选择器可能保留本地内置或旧缓存；远程目录用户完全退出并重启 Codex 后重新读取权限。使用本地目录的兼容模式时，按接入说明重新运行脚本并重启。客户端仍显示的其他模型并不代表获得调用权限。</p><p>复制员工Key时会附带当前可用模型和共享限额。配置客户端时，Key字段只填写第一行的Key本身，不粘贴后面的说明。接入文档不包含任何实际Key或上游账号凭据。</p>
  <h2>模型共享限额</h2><p>模型权限与员工共享参考 USD 限额分别配置。员工允许使用多个模型时，共同使用同一笔共享额度。每日限额按北京时间00:00至次日00:00统计并重置；7天限额按员工各自的下次重置时间进入新周期，同一员工全部Key共享。仅累计已计价金额；未计价请求保留未知状态，不因此拒绝调用。已计价金额达到上限后拒绝后续新请求，后补计价达限也按此处理；已经派发的请求继续完成并结算，最终用量可能超过上限。未开启共享限额时仍须通过模型权限及上游检查；已有单模型限额的员工按保存的规则核对。</p><p>使用类型为员工提供默认模型与共享限额；保存类型默认规则不会自动覆盖现有员工。应用到现有员工须预览固定目标，保留明确的单独设置，并检查版本变化。更改类型标签和应用默认配置是不同操作。</p>
- <h2>订阅账号、API Key与分配</h2><p>Codex订阅日常只填写美元月费，月费是档位标注，不能按价格直接推测Token容量、剩余量或额度倍率；额度以官方提供的快照为准。已有可信容量配置和调度策略保留，编辑月费不会改动它们。官方未提供的余额、重置卡数量或设备属性保持未知，不填零代替。</p><p>官方API Key独立加密保存，开关和人工分配占比长期由管理员控制，不随凌晨恢复。在API设置中选择“通用账号池”或“仅API来源Key”；后者只供明确选择API来源的Key使用，不进入原员工的跟随分配。通用与API专用在负载均衡中分别设置占比，各自合计不超过100%。占比为0时不参与普通新会话分配，人工固定会话仍须符合当前Key的来源和模型权限。范围变化限制后续请求，不中断已经派发的请求；真实费用和可抵扣的赠额以官方账单为准。</p><p>自动分配结合当前策略、官方额度及重置时间；手动权重和订阅会话临时固定保持至下一有效定时调整。${company?'公司公共池手工订阅权重按公共池设置的北京时间时点到期。':''}部门池的临时权重和会话固定按本部门调度设置处理。开启或修改时点只影响未来时点，预览不会立即修改绑定。转移以模型请求为边界，已派发请求继续使用原账号；失败请求不自动重放。重会话优先、偏差方向和最少迁移的实际计划及受限原因可在执行记录中核对。</p>
+ <h2>订阅账号、API Key与分配</h2><p>Codex订阅日常只填写美元月费，月费是档位标注，不能按价格直接推测Token容量、剩余量或额度倍率；额度以官方提供的快照为准。已有可信容量配置和调度策略保留，编辑月费不会改动它们。官方未提供的余额、重置卡数量或设备属性保持未知，不填零代替。</p><p>官方API Key独立加密保存，开关和人工分配占比长期由管理员控制，不随凌晨恢复。在API设置中选择“通用账号池”或“仅API来源Key”；后者只供明确选择API来源的Key使用，不进入原员工的跟随分配。通用与API专用在负载均衡中分别设置占比，各自合计不超过100%。占比为0时不参与普通新会话分配，人工固定会话仍须符合当前Key的来源和模型权限。范围变化限制后续请求，不中断已经派发的请求；真实费用和可抵扣的赠额以官方账单为准。</p><p>自动分配结合当前策略、官方额度及重置时间；手动权重和订阅会话临时固定保持至下一有效定时调整。${company?'公司公共池手工订阅权重按公共池设置的北京时间时点到期。':''}部门池的临时权重和会话固定按本部门调度设置处理。开启或修改时点只影响未来时点，预览不会立即修改绑定。转移以模型请求为边界，已派发请求继续使用原账号；收到明确的上游额度拒绝，且确认请求可重放、尚未输出时，网关可在同一次请求中改用备用账号。重会话优先、偏差方向和最少迁移的实际计划及受限原因可在执行记录中核对。</p>
  <h2>账号启停与额外额度</h2><p>公司公共池及采用公司／部门池比例的部门支持紧急停用。停用前可预览影响，已派发请求继续完成，后续请求按消费部门当前授权重新选账号。没有合格来源时显示原因并保留会话原归属。沿用旧部门池的停用操作仍按原接收条件处理。临时权重为0与停用不同，应以页面实际权重及到期时间为准。订阅额外额度是否可使用、适用模型和实际扣费由官方账号权益及服务端检查共同决定，正权重不能保证官方一定接受请求。</p>
  <h2>请求、正文与设备信息</h2><p>请求记录区分业务结果、计量状态和内容完整性。业务成功不代表工具过程和正文全部采集成功；正文可能受关闭采集、上游缺失、存储错误、超限或保留期影响。可记录网关收到的公开文本、工具调用及结果、上下文和附件元信息，隐藏推理、原始附件二进制及临时凭据不进入普通正文。完整采集范围及使用前告知见本文开篇。</p><p>普通接入可自动获得请求的来源IP和客户端上报信息，但不能仅靠IP或User-Agent证明物理设备身份，也不能凭普通HTTP读取硬件指纹。设备证明仅在客户端提供并通过服务端验证时有效；不自动登记或批准设备，不把未认证接入伪装为已认证。删除页面中的设备管理入口不改变已有服务端认证要求。</p><p>${company?'在公司范围的管理设置调整正文保留期，缩短前先预览影响范围。查看或导出跨部门正文须具有对应的独立授权。':'团队可在请求明细查看请求元数据。正文管理和保留期由公司负责；如需核查正文，请联系公司管理员。'}已有请求元数据和用量不会因更换或删除 Key 而清空。设置较短正文保留期可能使正文及相关导出提前到期，具体影响须以执行前预览为准。</p>
  <h2>系统操作与状态</h2><p>系统操作历史记录账号、员工、Key、权限、限额、权重及转移等管理动作；与模型使用记录分别查看。批量操作和导出是后台任务，已受理不等于已完成，关闭弹窗不取消已经受理的任务。最近执行时间、状态、失败原因和实际计划保留在对应页面。</p><p>${company?'配置了平台备份的环境中，公司管理员可在全局视图生成加密配置包。公司仅查看归档元数据，离线恢复由运维执行。':''}本文不含实时账号、员工 Key、对话或余额，实际配置及结果以服务端保存的状态为准。</p>`;
@@ -2180,7 +2452,7 @@ tool_timeout_sec = 600
 
 [mcp_servers.harbor_image.env]
 HARBOR_BASE_URL = ${JSON.stringify(endpoint)}`;
-  return `<div class="panel-body"><p>原员工 Key 仍可使用，无需 OPENAI_API_KEY。每台客户端需单独安装图片 MCP；仅升级网关或新开聊天不会自动添加工具。</p><ol class="guide-list"><li>安装 Node.js 24，确认 node --version；在客户端进程中加载现有 HARBOR_API_KEY。</li><li>下载脚本到实际 CODEX_HOME（默认用户目录下的 .codex）；以下默认路径的父目录须已存在。</li></ol><label>Windows PowerShell</label><pre class="code">${esc(windows)}</pre><label>WSL / Linux</label><pre class="code">${esc(linux)}</pre><p>将下面配置合并到用户 config.toml，已有同名表时更新，不重复添加。把两个路径换成脚本和允许读写图片的工作区绝对路径；WSL 使用 Linux 路径。桌面应用找不到 node 时，填写 Node 24 可执行文件的绝对路径。</p><pre class="code">${esc(config)}</pre><p>完全退出并重启 Codex，再新建会话，确认 harbor_image 已连接、image_generate 工具可用。可以先运行 codex mcp list 检查注册；注册成功仍需实际调用验证。</p><p>生成：“用 Harbor 图片工具生成蓝色圆形，保存到 generated.png。”编辑：“把 generated.png 的圆形改成红色，保存到 edited.png。”输出路径必须在工作区内且文件尚不存在；检查图片可打开，并核对网关调用记录。</p><p>若仍提示“没有 image2 工具”或“缺少 OPENAI_API_KEY”，先检查是否加载了 harbor_image、Node 路径、工作区和环境变量；不要因此申请独立 API Key。超时或取消可能已消耗订阅额度，不自动重试。</p><p class="hint">远程连接请使用 HTTPS。停用时移除 MCP 配置并重启客户端。</p></div>`;
+  return `<div class="panel-body"><p>原员工 Key 仍可使用，无需 OPENAI_API_KEY。运行 Harbor 接入脚本并重启 Codex 后，图片工具默认使用 gpt-image-2。已有自定义启动配置会保留。以下为手动配置步骤。</p><ol class="guide-list"><li>安装 Node.js 24，确认 node --version；在客户端进程中加载现有 HARBOR_API_KEY。</li><li>下载脚本到实际 CODEX_HOME（默认用户目录下的 .codex）；以下默认路径的父目录须已存在。</li></ol><label>Windows PowerShell</label><pre class="code">${esc(windows)}</pre><label>WSL / Linux</label><pre class="code">${esc(linux)}</pre><p>将下面配置合并到用户 config.toml，已有同名表时更新，不重复添加。把两个路径换成脚本和允许读写图片的工作区绝对路径；WSL 使用 Linux 路径。桌面应用找不到 node 时，填写 Node 24 可执行文件的绝对路径。</p><pre class="code">${esc(config)}</pre><p>完全退出并重启 Codex，再新建会话，确认 harbor_image 已连接、image_generate 工具可用。可以先运行 codex mcp list 检查注册；注册成功仍需实际调用验证。</p><p>生成：“用 Harbor 图片工具生成蓝色圆形，保存到 generated.png。”编辑：“把 generated.png 的圆形改成红色，保存到 edited.png。”输出路径必须在工作区内且文件尚不存在；检查图片可打开，并核对网关调用记录。</p><p>若仍提示“没有 image2 工具”或“缺少 OPENAI_API_KEY”，先检查是否加载了 harbor_image、Node 路径、工作区和环境变量；不要因此申请独立 API Key。超时或取消可能已消耗订阅额度，不自动重试。</p><p class="hint">远程连接请使用 HTTPS。停用时移除 MCP 配置并重启客户端。</p></div>`;
 }
 function renderChat(showMessages=true){return showMessages&&chat.length?chat.map(m=>`<div class="message ${m.role==='user'?'user':''}"><span class="role">${m.role==='user'?'YOU':chatModel.toUpperCase()}</span>${esc(m.content)}</div>`).join(''):empty('暂无测试消息');}
 let loginPoll,loginAccount='',loginView=0,officialLoginWatch=null;
@@ -2631,10 +2903,10 @@ async function openMemberBatchHistory(before=''){
   try{const result=await api('/api/admin/member-config-batches?'+new URLSearchParams({limit:dialogPageSize('batch-history'),...(before?{before}:{})}),'GET',undefined,'',controller.signal);if(!typeCurrent(view))return;$('#modal-content').innerHTML=`<h2>近7天配置记录</h2>${result.items.map(item=>`<div class="mini-row"><span>${beijingDate(item.created)} · ${esc(batchStates[item.status]||item.status)} · ${fmt(item.members)}人 · ${item.direction==='undo'?'撤销':'应用'}</span>${button('member-batch-open','查看逐人结果','secondary',item.id)}</div>`).join('')||empty('暂无配置记录')}<div class="pager">${result.has_more?button('member-batch-history','更早记录','secondary',result.before):''}${pageSizeControl('batch-history',dialogPageSize('batch-history'))}</div><div class="dialog-actions">${button('member-batch-history','回到最新','secondary')}${button('close','关闭','primary')}</div>`;}catch(error){if(typeCurrent(view))$('#modal-content').innerHTML=`<h2>配置记录暂不可用</h2><p>${esc(error.message)}</p>`;}
 }
 
-const consumptionPolicyLabels={inherit:'跟随现有分配',api_only:'仅 API Key',subscription_only:'仅订阅',api_first:'API Key 优先'};
+const consumptionPolicyLabels={inherit:'订阅优先（默认）',api_only:'仅 API Key',subscription_only:'仅订阅',api_first:'API Key 优先',department_api_first:'部门 Key 优先'};
 function supportsConsumptionPolicy(){return state?.capabilities?.consumptionPolicy===true;}
 function validConsumptionPolicy(key){return Object.hasOwn(consumptionPolicyLabels,key?.consumption_policy)&&Number.isSafeInteger(key?.consumption_policy_version)&&key.consumption_policy_version>=0;}
-function consumptionPolicyFields(policy='inherit'){return supportsConsumptionPolicy()?`<label>消耗来源<select name="consumption_policy" required>${Object.entries(consumptionPolicyLabels).map(([value,label])=>`<option value="${value}" ${policy===value?'selected':''}>${label}</option>`).join('')}</select></label><p class="hint">API Key 优先时，系统自动使用有额度的 API 账号。</p>` : '';}
+function consumptionPolicyFields(policy='inherit'){return supportsConsumptionPolicy()?`<label>消耗来源<select name="consumption_policy" required>${Object.entries(consumptionPolicyLabels).filter(([value])=>value!=='department_api_first'||state?.capabilities?.apiKeyBudgets===true).map(([value,label])=>`<option value="${value}" ${policy===value?'selected':''}>${label}</option>`).join('')}</select></label><p class="hint">修改对新受理的请求生效。部门 Key 优先会先使用本部门可用 Key，没有可用 Key 时回退公司池。备用账号须支持当前模型和接口。受保护会话只走内部订阅。</p>` : '';}
 function consumptionPolicyBody(form,version,enabled=supportsConsumptionPolicy()){if(enabled!==supportsConsumptionPolicy())throw Error('权限配置能力已变化，请重新打开后确认');if(!enabled)return {};const policy=form.get('consumption_policy');if(!Object.hasOwn(consumptionPolicyLabels,policy))throw Error('请选择消耗来源');return {consumption_policy:policy,...(version===undefined?{}:{expected_consumption_policy_version:version})};}
 async function memberModelCatalog(signal,{forLimits=false}={}){
   const team=managementIdentity&&departmentView!=='global';
@@ -2643,7 +2915,8 @@ async function memberModelCatalog(signal,{forLimits=false}={}){
     state?.capabilities?.geminiSubscription?api('/api/admin/platform/catalog','GET',undefined,'',signal).catch(()=>null):null
   ]);
   if(team&&!Array.isArray(catalog.models))throw Error('模型目录尚不可用，请刷新后重试');
-  const visibleCodex=model=>platformEnabled('openai')&&visibleCodexModel(model)&&!visiblePlatformModel(model);
+  const external=new Set(catalog.external_models??[]);
+  const visibleCodex=model=>platformEnabled('openai')&&(external.has(model)||visibleCodexModel(model)&&!visiblePlatformModel(model));
   if(forLimits){
     const livePlatformModels=new Set(platform?.models??[]);
     const visibleRate=model=>visibleCodex(model)||state?.capabilities?.geminiSubscription&&typeof model==='string'&&
@@ -2801,7 +3074,7 @@ async function openMemberLimits(identifier,{combined=false}={}){
 function renderMemberDetail(memberId){
   const m=knownMember(memberId);if(!m)return toast('员工已变化，请刷新后重试');
   const keys=pagedPeople()?(memberDetailData?.member?.id===memberId?memberDetailData.rows:[]):state.keys.filter(k=>k.member_id===memberId),limits=m.usage_limits,keyTotal=pagedPeople()?memberDetailData.pagination.total:keys.length,batchKeys=state.capabilities?.memberActions&&keyTotal>1;
-  modal(`<div class="member-heading"><div class="member-identity-heading"><h2>${esc(m.name)}</h2><span class="badge ${m.enabled?'':'off'}">${m.enabled?'已启用':'已停用'}</span></div>${button('edit-member','修改名称','text-button',m.id)}</div>
+  modal(`<div class="member-heading"><div class="member-identity-heading"><h2>${esc(m.name)}</h2>${memberAccessBadge(m,keys,keyTotal)}</div>${button('edit-member','修改名称','text-button',m.id)}</div>
     ${state.capabilities?.memberTypes?`<div class="member-type-row"><p class="hint">使用类型：${m.usage_type_code?esc(m.usage_type_code+' · '+m.usage_type_name):'未分类'}</p><div class="actions">${button('change-member-type','调整类型','text-button',m.id)}${button('member-batch-settings','应用类型配置','text-button',m.id)}</div></div>`:''}
     <div class="member-budget-row"><div><strong>${isEmployeeTotal(limits?.rules)?'员工总限额':'员工共享限额'}</strong><p class="hint">${limits?limits.enabled?'已开启 · '+fmt(limits.rules.length)+' 条规则':'未开启':'待查看'} · 全部 Key 共用</p></div>${button(supportsEmployeeTotal()?'member-config':'member-limits',supportsEmployeeTotal()?'权限与限额':'设置限额','secondary',m.id)}</div>
     <section class="member-keys-section" aria-labelledby="member-keys-heading"><div class="member-section-heading"><h3 id="member-keys-heading">访问 Key <span class="muted">（${pagedPeople()?memberDetailData.pagination.total:keys.length}）</span></h3>${button('new-key','新增 Key','secondary',m.id)}</div>
@@ -3057,6 +3330,33 @@ async function downloadRecordingExport(){
  catch(error){if(recordingTaskView===view&&recordingDialogCurrent(view))view.error=error.message;}
  finally{if(objectUrl)setTimeout(()=>URL.revokeObjectURL(objectUrl),1000);view.busy=false;if(recordingTaskView===view&&recordingDialogCurrent(view))renderRecordingTask(view);}
 }
+function archiveExecutionHint(execution){
+ if(!execution)return '';
+ const {worker}=execution;
+ const reasons={archive_inactive:execution.activated?'迁移服务尚未读取冷库激活状态':'冷库尚未激活',archive_connection_missing:'迁移服务未配置冷库连接',
+  recording_worker_disabled:'正文迁移服务已关闭',usage_storage_missing:'用量迁移尚未就绪',scheduler_stopped:'调度器已停止'};
+ const details=[];
+ if(execution.mode==='external'){
+  if(!execution.paired)details.push('主库尚未配对冷库');
+  else details.push(execution.activated?'主库已配对，冷库已激活':'主库已配对，冷库尚未激活');
+  if(!execution.gateway_configured)details.push('网关未配置冷库连接');
+ }
+ if(worker?.started===false){
+  const reason=Object.hasOwn(reasons,worker.reason)?reasons[worker.reason]:'调度器未启动';
+  if(!details.some(text=>text.includes(reason)))details.push(reason);
+  details.push('排队任务暂不执行');
+ }else if(worker?.started===true)details.push('迁移调度已启动');
+ else details.push('未收到近期调度状态，暂时无法确认任务能否执行');
+ return '<p class="hint" role="status">'+esc(details.join('。'))+'。</p>';
+}
+const archiveDate=at=>at===0?new Date(at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):beijingDate(at);
+function archiveRunSummary(run){
+ const status={pending:'排队中',running:'进行中',completed:'已完成',failed:'失败'};
+ const parts=[status[run.status]||'状态待确认'];
+ if(run.error_code&&run.status!=='completed')parts.push(run.status==='failed'?'请检查迁移日志':'正在等待重试');
+ if(run.id)parts.push('任务 '+run.id);
+ return parts.join(' · ');
+}
 async function openHistoryArchive(kind='body'){
  if(!companyOverview()||!state?.capabilities?.historyArchive||!['body','usage'].includes(kind))return;
  const body=kind==='body',path='/api/admin/history-archive/'+kind,title='历史数据迁移';
@@ -3065,7 +3365,8 @@ async function openHistoryArchive(kind='body'){
  const current=()=>admin&&authEpoch===epoch&&dialogVersion===version&&dialogOpen()&&companyOverview();
  const parse=value=>value?Date.parse(value+'+08:00'):null;
  try{
-  const {settings,preview}=await api(path);
+  const {settings,preview,runs=[],execution}=await api(path);
+  const ongoing=runs.filter(run=>['pending','running'].includes(run.status));
   if(!current())return;
   const weekdays=['周一','周二','周三','周四','周五','周六','周日'];
   const days=Number.isSafeInteger(settings.cutoff_days)?settings.cutoff_days:7;
@@ -3073,6 +3374,7 @@ async function openHistoryArchive(kind='body'){
    <option value="body" ${body?'selected':''}>会话正文和上下文</option>
    <option value="usage" ${body?'':'selected'}>旧请求、计费和摘要</option>
   </select></label>
+  ${archiveExecutionHint(execution)}
   <section class="archive-settings-card" aria-labelledby="archive-auto-heading">
    <div class="archive-auto-actions"><h3 id="archive-auto-heading">自动迁移</h3>
    <label class="check-row"><input type="checkbox" name="enabled" ${settings.enabled?'checked':''}>启用每周自动迁移</label></div>
@@ -3102,7 +3404,8 @@ async function openHistoryArchive(kind='body'){
      <div><span>实际迁移截止</span><time id="archive-preview">—</time></div>
      <div id="archive-protection" hidden><span>保护窗口起点</span><time id="archive-protected-date"></time></div>
     </div>
-    <p class="hint" id="archive-manual-hint">留空按当前时间计算。${body?'只迁移早于实际截止的已完成记录。':'最近 168 小时及待结算记录留在 SSD。'}</p>
+    <p class="hint" id="archive-manual-hint">留空优先沿用进行中的同类任务，否则按当前时间计算。${body?'只迁移早于实际截止的已完成记录。':'最近 168 小时及待结算记录留在 SSD。'}</p>
+    <p class="hint archive-result" id="archive-result" role="status" aria-live="polite"></p>
    </section>
 `;
   formModal(title,'',values,async(form,stillCurrent)=>{
@@ -3128,26 +3431,29 @@ async function openHistoryArchive(kind='body'){
    const requested=Math.max(0,slot-days*day);
    const cutoff=Math.min(requested,Math.max(0,slot-7*day));
    requestedRow.hidden=requested===cutoff;
-   requestedDate.dateTime=new Date(requested).toISOString();requestedDate.textContent=beijingDate(requested);
-   autoNext.dateTime=new Date(slot).toISOString();autoNext.textContent=beijingDate(slot);
-   autoCutoff.dateTime=new Date(cutoff).toISOString();autoCutoff.textContent=beijingDate(cutoff);
+   requestedDate.dateTime=new Date(requested).toISOString();requestedDate.textContent=archiveDate(requested);
+   autoNext.dateTime=new Date(slot).toISOString();autoNext.textContent=archiveDate(slot);
+   autoCutoff.dateTime=new Date(cutoff).toISOString();autoCutoff.textContent=archiveDate(cutoff);
   };
   ['enabled','weekday','minute','cutoff_days'].forEach(name=>autoField(name).oninput=updateAutoPreview);
   updateAutoPreview();
   const manualCutoff=$('#archive-manual-cutoff'),previewLine=$('#archive-preview');
   const protection=$('#archive-protection'),protectedDate=$('#archive-protected-date');
+  const result=$('#archive-result');
   const updatePreview=()=>{
-   const requested=parse(manualCutoff.value)??preview?.at,protectedFrom=preview?.protected_from;
+   const reuse=!manualCutoff.value?ongoing[0]:ongoing.find(run=>run.cutoff_at===parse(manualCutoff.value));
+   result.textContent=reuse?'预计沿用现有任务 · '+archiveRunSummary(reuse):'';
+   const requested=reuse?.effective_cutoff_at??parse(manualCutoff.value)??preview?.at,protectedFrom=preview?.protected_from;
    const hasProtection=Number.isSafeInteger(protectedFrom);
    const effective=hasProtection?Math.min(requested,protectedFrom):requested;
    if(!Number.isSafeInteger(effective)){
     previewLine.textContent='—';previewLine.dateTime='';protection.hidden=true;return;
    }
-   previewLine.textContent=beijingDate(effective);
+   previewLine.textContent=archiveDate(effective);
    previewLine.dateTime=new Date(effective).toISOString();
    protection.hidden=!hasProtection||effective===protectedFrom;
    if(!protection.hidden){
-    protectedDate.textContent=beijingDate(protectedFrom);
+    protectedDate.textContent=archiveDate(protectedFrom);
     protectedDate.dateTime=new Date(protectedFrom).toISOString();
    }
   };
@@ -3157,10 +3463,27 @@ async function openHistoryArchive(kind='body'){
    const button=event.currentTarget;
    button.disabled=true;
    try{
-    await api(path+'/run','POST',{cutoff:parse($('#archive-manual-cutoff').value)});
-    if(active()){toast('已创建迁移任务');await openHistoryArchive(kind);}
-   }catch(error){if(active())$('#form-error').textContent=error.message;}
-   finally{button.disabled=false;}
+    manualCutoff.disabled=true;
+    $('#form-error').textContent='';
+    result.textContent='正在提交迁移请求…';
+    const run=await api(path+'/run','POST',{cutoff:parse(manualCutoff.value)});
+    if(!active())return;
+    if(['pending','running'].includes(run.status)){
+     const index=ongoing.findIndex(item=>item.id===run.id);
+     if(index!==-1)ongoing.splice(index,1);
+     ongoing.push(run);
+     ongoing.sort((a,b)=>b.created_at-a.created_at);
+     ongoing.length=Math.min(ongoing.length,12);
+    }
+    if(Number.isSafeInteger(run.effective_cutoff_at)){
+     previewLine.textContent=archiveDate(run.effective_cutoff_at);
+     previewLine.dateTime=new Date(run.effective_cutoff_at).toISOString();
+    }
+    const label=run.reused===true?'已沿用现有任务':run.reused===false?'已创建迁移任务':'已返回迁移任务';
+    const earlier=run.reused===true&&Number.isSafeInteger(run.effective_cutoff_at)&&run.effective_cutoff_at<run.requested_effective_cutoff_at;
+    result.textContent=label+' · '+archiveRunSummary(run)+(earlier?'。后续区间未追加，本次请求截止到 '+archiveDate(run.requested_effective_cutoff_at)+'。':'');
+   }catch(error){if(active()){updatePreview();$('#form-error').textContent=error.message;}}
+   finally{button.disabled=false;manualCutoff.disabled=false;}
   };
  }catch(error){if(current())$('#modal-content').innerHTML=`<h2>${title}</h2><p class="notice warn">${esc(error.message)}</p>`;}
 }
@@ -3213,16 +3536,16 @@ function packageBudgetMarkup(budget,{brief=false}={}){if(!budget)return '<span c
 async function loadPackageCatalog(){if(!admin||!platformEnabled('openai')||!state?.capabilities?.accountPackages)return;packageCatalogController?.abort();const controller=new AbortController(),version=++packageCatalogVersion,epoch=authEpoch;packageCatalogController=controller;try{const value=await api('/api/admin/account-packages','GET',undefined,'',controller.signal);if(!admin||epoch!==authEpoch||version!==packageCatalogVersion)return;if(!Array.isArray(value.items)||!value.policy)throw Error('套餐目录响应无效');packageCatalog=value;if(tab==='accounts'&&!dialogOpen()&&!['INPUT','SELECT','TEXTAREA'].includes(document.activeElement?.tagName))render();}catch(error){if(!controller.signal.aborted&&epoch===authEpoch)toast(error.message);}finally{if(packageCatalogController===controller)packageCatalogController=null;}}
 let accountManagementId='';
 function openAccountManagement(identifier){
- const account=state?.accounts.find(row=>row.id===identifier);if(!account||companyOverview()&&!companyPoolAccount(identifier))return;
+ const account=state?.accounts.find(row=>row.id===identifier);if(!account||groupedAccountPools()&&!visibleAccountProvider(account)||companyOverview()&&!companyPoolAccount(identifier))return;
  const publicPackages=companyPoolAccount(identifier)&&companyPackageManagement();
  const platform=account.auth_mode==='platform',isApi=apiAccount(account),packages=state.capabilities?.accountPackages||publicPackages;
- const connection=platform?button('platform-check','检查连接','secondary',identifier)+(account.kind==='gemini'&&account.enabled&&account.state==='ready'?button('platform-quota','刷新官方额度','secondary',identifier):'')+button(['workbuddy','gemini'].includes(account.kind)?'platform-login':'platform-credential',['workbuddy','gemini'].includes(account.kind)?'官方登录':'更新凭据','secondary',identifier):button('check-account',isApi?'检查Key':'检查登录','secondary',identifier)+(isApi?button('api-account-settings','API 设置','secondary',identifier):button('login-account',account.state==='offline'?'官方登录':'重新登录','secondary',identifier));
+ const connection=platform?button('platform-check','检查连接','secondary',identifier)+(account.kind==='gemini'&&account.enabled&&account.state==='ready'?button('platform-quota','刷新官方额度','secondary',identifier):'')+button(['workbuddy','gemini'].includes(account.kind)?'platform-login':'platform-credential',['workbuddy','gemini'].includes(account.kind)?'官方登录':'更新凭据','secondary',identifier):button('check-account',isApi?(account.route_block==='quota_exhausted'?'验证额度（小额调用）':'检查Key'):'检查登录','secondary',identifier)+(isApi?button('api-account-settings','API 设置','secondary',identifier):button('login-account',account.state==='offline'?'官方登录':'重新登录','secondary',identifier));
  const extraSwitch=typeof account.auto_extra_usage==='boolean'?`<button type="button" class="secondary" role="switch" aria-label="自动消耗额外额度" title="自动消耗额外额度" aria-checked="${account.auto_extra_usage}" data-action="account-auto-extra" data-id="${esc(identifier)}">额外额度 · ${account.auto_extra_usage?'开':'关'}</button>`:'';
  const monthlyPrice=account.kind==='gemini'&&platform||account.kind==='codex'&&account.auth_mode==='subscription';
  const subscriptionOwner=pagedPeople()&&state.capabilities?.companyPool&&account.kind==='codex'&&account.auth_mode==='subscription'&&!companyPoolRow(account)
    ?button('subscription-owner','订阅使用范围','secondary',identifier):'';
- const allocation=((monthlyPrice||packages&&!isApi)?button('package-account',monthlyPrice?'订阅月费':'套餐设置','secondary',identifier):'')+(publicPackages&&!isApi&&account.kind==='codex'?button('package-account-advanced','套餐设置','secondary',identifier):'')+(isApi&&!companyOverview()?button('create-fixed-session','创建固定会话','secondary',identifier,!account.enabled||account.state!=='ready'||!!account.route_block):'')+subscriptionOwner+extraSwitch;
- modal(`<div class="account-management-heading"><div><h2>${esc(account.name)}</h2><p class="hint">${esc(platform?platformNames[account.kind]||account.kind:isApi?'OpenAI API Key':account.kind==='claude'?'Claude 订阅':'Codex 订阅')}</p></div>${accountConnectionBadge(account)}</div>${account.last_error||account.quota_error?`<p class="notice warn">${esc(account.last_error||account.quota_error)}</p>`:''}${packages&&!isApi&&!platform&&(account.package?.recognition?.status==='conflict'||packagePolicyState().enabled&&account.package?.mode==='unknown')?`<p class="notice warn">${account.package?.recognition?.status==='conflict'?'官方识别冲突':'未知套餐，容量待确认'}</p>`:''}<div class="account-management-grid"><section class="account-management-section"><h3>连接与认证</h3><div class="actions">${connection}</div></section>${allocation?`<section class="account-management-section"><h3>本账号设置</h3><div class="actions account-setting-actions">${allocation}</div></section>`:''}<section class="account-management-section"><h3>账号状态</h3><div class="actions">${button('toggle-account',account.enabled?'停用账号':'启用账号',account.enabled?'text-button danger':'secondary',identifier)}${button('remove-account','移除账号','text-button danger',identifier)}</div></section></div>`);
+ const allocation=(monthlyPrice?button('package-account','订阅月费','secondary',identifier):'')+(isApi&&!companyOverview()?button('create-fixed-session','创建固定会话','secondary',identifier,!account.enabled||account.state!=='ready'||!!account.route_block):'')+subscriptionOwner+extraSwitch;
+ modal(`<div class="account-management-heading"><div><h2>${esc(account.name)}</h2><p class="hint">${esc(platform?platformNames[account.kind]||account.kind:isApi?(groupedAccountPools()?accountTypeLabel(account):externalApiAccount(account)?'外部 API':'OpenAI API Key'):account.kind==='claude'?'Claude 订阅':'Codex 订阅')}</p></div>${accountConnectionBadge(account)}</div>${account.last_error||account.quota_error?`<p class="notice warn">${esc(account.last_error||account.quota_error)}</p>`:''}${packages&&!isApi&&!platform&&(account.package?.recognition?.status==='conflict'||packagePolicyState().enabled&&account.package?.mode==='unknown')?`<p class="notice warn">${account.package?.recognition?.status==='conflict'?'官方识别冲突':'未知套餐，容量待确认'}</p>`:''}<div class="account-management-grid"><section class="account-management-section"><h3>连接与认证</h3><div class="actions">${connection}</div></section>${allocation?`<section class="account-management-section"><h3>本账号设置</h3><div class="actions account-setting-actions">${allocation}</div></section>`:''}<section class="account-management-section"><h3>账号状态</h3><div class="actions">${button('toggle-account',account.enabled?'停用账号':'启用账号',account.enabled?'text-button danger':'secondary',identifier)}${button('remove-account','移除账号','text-button danger',identifier)}</div></section></div>`);
  accountManagementId=identifier;$('#modal').classList.add('account-dialog');if(extraEnabled())void loadExtraPool();
 }
 function updateAccountManagement(identifier,version){if(accountManagementId===identifier&&version===dialogVersion&&admin&&dialogOpen())openAccountManagement(identifier);}
@@ -3236,7 +3559,12 @@ function packageAccountRows(accounts=state.accounts){const f=accountPoolFilters;
 function packageEffectiveWeight(weight,strategy=state.balancing?.strategy){if(weight?.extra?.reason==='ordinary_subscription_available')return '0%（包内订阅优先）';if(weight?.extra?.mode==='auto_extra'||weight?.effective!=null&&['package','package_compatibility'].includes(weight?.extra?.mode))return weightPercent(weight.effective);if(strategy?.source==='legacy'||strategy?.source==='legacy_compatibility'&&!strategy.effective)return '原兼容策略（不使用百分比）';return weightPercent(weight?.effective);}
 function accountQuotaSummary(account){
  if(account.auth_mode==='platform'&&account.kind!=='gemini')return '<span class="hint">独立文本通道</span>';
- if(apiAccount(account))return '<span class="hint">余额未提供</span>';
+ if(apiAccount(account)){
+  const balance=account.external_api_balance;
+  if(balance?.currency==='USD'&&Number.isFinite(balance.amount))
+   return `<strong title="余额更新于 ${esc(date(balance.checked_at))}">${esc(referenceMoney(balance.amount))}</strong><small>上游余额</small>`;
+  return '<span class="hint">余额未提供</span>';
+ }
  const quota=accountDisplayedQuota(account);
  if(!quota?.windows?.length)return '<span class="hint">官方额度未知</span>';
  const stale=packageQuotaStale(quota);
@@ -3245,6 +3573,10 @@ function accountQuotaSummary(account){
  return `${stale?'<small class="hint">'+esc(snapshotLabel)+'</small>':''}${quota.windows.map(window=>{const absolute=window.absolute,known=absolute?.source==='official'&&Number.isFinite(absolute.remaining)&&absolute.unit;return `<div class="account-quota-window"><strong>${Number.isFinite(window.used)?(stale?'上次剩余 ':'剩余 ')+packageNumber(100-window.used)+'%':'比例未知'}</strong><small>${account.kind==='gemini'?(window.group==='gemini'?'Gemini':'Claude / GPT')+' · '+(window.minutes===10080?'每周':'5 小时'):packageNumber(window.minutes/60)+'小时'} · 重置 ${beijingDate(window.reset)}</small>${known?`<small>${stale?'上次官方绝对剩余量':'官方绝对剩余量'} ${packageNumber(absolute.remaining)} ${esc(absolute.unit)}</small>`:''}</div>`;}).join('')}`;
 }
 function accountWeightSummary(account){
+ if(apiAccount(account)){
+  if(!account.enabled||account.route_block||!['ready','degraded'].includes(account.state))return weightPercent(0);
+  return weightPercent(account.api_effective_weight);
+ }
  if(account.kind==='gemini'){
   const weights=account.gemini_effective_weights;
   if(Number.isFinite(weights?.gemini)&&Number.isFinite(weights?.claude_gpt))
@@ -3259,7 +3591,6 @@ function accountWeightSummary(account){
   return weight.manualApi?weightPercent(weight.effective):packageEffectiveWeight(weight,pool.strategy);
  }
  if(account.routing_weight)return packageEffectiveWeight(account.routing_weight,account.routing_weight.strategy);
- if(apiAccount(account))return weightPercent(account.api_weight);
  const weight=state.balancing?.weights?.accounts.find(row=>row.id===account.id);
  if(state.balancingPending&&!weight)return '待更新';
  return state.capabilities?.accountPackages?packageEffectiveWeight(weight):weightPercent(weight?.effective);
@@ -3269,7 +3600,9 @@ function accountAppliedWeight(account){
   const row=pool?.accounts?.find(weight=>weight.id===account.id)??account.routing_weight;
   const applied=row?.applied_weight;
   if(!applied)return state.balancingPending||company&&!pool?'待更新':'暂无';
-  return `${esc(weightPercent(applied.percent))}<small>${esc(beijingDate(applied.applied_at))}（北京时间）</small>`;
+  const time=applied.applied_at==null?'':beijingDate(applied.applied_at)+'（北京时间）';
+  const detail=[applied.source==='manual'?'手动设置':'',time].filter(Boolean).join(' · ');
+  return `${esc(weightPercent(applied.percent))}<small>${esc(detail)}</small>`;
 }
 function accountConnectionBadge(account){
  const labels={verified:['已连接',''],rejected:['登录已失效','bad'],not_logged_in:['未登录','off'],unverified:['登录待核验','warn']};
@@ -3383,39 +3716,100 @@ function companyAccountRows(accounts,matching=null){
   return [{...row,standard:{total,known:sum('known'),unmetered:sum('unmetered'),unpriced:sum('unpriced'),expired:sum('expired'),estimated}}];
  });
 }
+const poolAccountNameOrder=new Intl.Collator('zh-CN',{numeric:true,sensitivity:'base'});
+function comparePoolAccounts(a,b){
+ const type=account=>!apiAccount(account)?0:externalApiAccount(account)&&!account.official_key?2:1;
+ const status=account=>!account.enabled?2:account.route_block||!['ready','degraded'].includes(account.state)?1:0;
+ return type(a)-type(b)||status(a)-status(b)||poolAccountNameOrder.compare(a.name,b.name)||a.id.localeCompare(b.id);
+}
 function poolListAccounts(){
  return state.accounts.filter(account=>visibleAccountProvider(account)&&(!companyOverview()||companyPoolRow(account)));
 }
 function packagePoolTable(){
- const google=accountPoolFilters.list==='google',keyList=accountPoolFilters.list==='keys',subscription=!google&&!keyList;
+ const google=accountPoolFilters.list==='google',keyList=accountPoolFilters.list==='keys',claude=accountPoolFilters.list==='claude';
+ const grouped=groupedAccountPools(),subscription=!google&&!keyList&&!claude;
  const weightLabel=subscription?'实时负载':'生效权重';
- const pool=poolListAccounts(),accounts=pool.filter(account=>google?account.kind==='gemini':account.kind==='codex'&&apiAccount(account)===keyList),matching=packageAccountRows(accounts);
- const rows=companyOverview()?companyAccountRows(accounts,new Set(matching)):matching;
+ const pool=poolListAccounts(),accounts=pool.filter(account=>grouped?accountProvider(account)===(google?'gemini':claude?'claude':'openai'):google?account.kind==='gemini':account.kind==='codex'&&apiAccount(account)===keyList),matching=packageAccountRows(accounts);
+ const rows=(companyOverview()?companyAccountRows(accounts,new Set(matching)):matching).sort(comparePoolAccounts);
  const totalPages=Math.max(1,Math.ceil(rows.length/accountPoolFilters.pageSize)),showPackage=!keyList&&!!state.capabilities?.accountPackages&&packagePolicyState().enabled&&accounts.some(account=>!apiAccount(account)&&account.auth_mode!=='platform');accountPoolFilters.page=Math.min(accountPoolFilters.page,totalPages);const page=accountPoolFilters.page,visible=rows.slice((page-1)*accountPoolFilters.pageSize,page*accountPoolFilters.pageSize);
  if(!keyList&&managementIdentity&&departmentView!=='global'&&accounts.length===0){
   const companyQuota=state.company_pool_policy?.company>0;
-  const title=pool.length?(google?'本团队暂无 Google 账号':'本团队暂无 OpenAI 订阅账号'):
+  const title=pool.length?(grouped?'本团队暂无该平台账号':google?'本团队暂无 Google 账号':'本团队暂无 OpenAI 订阅账号'):
     companyQuota?'当前额度由公司提供':'暂无团队账号';
   return `<div class="table-wrap account-pool-wrap"><table class="account-pool-table"><tbody><tr><td class="team-pool-empty"><strong>${title}</strong><p>如需使用团队自有账号，可在这里添加。</p></td></tr></tbody></table></div>`;
  }
- return `<div class="table-wrap account-pool-wrap"><table class="account-pool-table"><thead><tr><th>账户</th><th>状态</th>${showPackage?'<th>套餐</th>':''}${keyList?'':'<th>官方额度与重置</th><th>额外额度</th><th>重置卡</th>'}${subscription?'<th title="当前用于分配新会话的比例">实时负载</th><th title="上次成功应用的定时调整比例，时间为该次应用时间">整体负载</th>':'<th>生效权重</th>'}<th>滚动7天参考USD</th><th>管理</th></tr></thead><tbody>${visible.map(account=>`<tr><td data-label="账户"><strong>${esc(account.name)}</strong><small>${esc(platformNames[account.kind]||account.kind)} · ${esc(apiAccount(account)?'API Key':'订阅')}${!apiAccount(account)&&account.subscription_monthly_usd!=null?' '+referenceMoney(account.subscription_monthly_usd)+'/月':''}</small></td><td data-label="状态"><div class="account-status-line">${accountConnectionBadge(account)}${accountIssueBadge(account)}</div></td>${showPackage?`<td data-label="套餐">${esc(packageSelectionLabel(account))}</td>`:''}${keyList?'':`<td data-label="官方额度">${accountQuotaSummary(account)}</td><td data-label="额外额度">${accountEntitlementSummary(account,'credits')}</td><td data-label="重置卡">${accountEntitlementSummary(account,'reset')}</td>`}<td data-label="${weightLabel}">${esc(accountWeightSummary(account))}${globalDepartmentView()&&account.routing_weight?`<small>${esc(account.routing_weight.department_name||'团队归属待核对')} · 团队内权重</small>`:''}</td>${subscription?`<td data-label="整体负载">${accountAppliedWeight(account)}</td>`:''}<td data-label="参考USD">${referenceTotal(account.standard)}${coverageMarkup(account.standard)}</td><td data-label="管理"><div class="account-table-actions">${button('manage-account','管理','secondary',account.id)}</div></td></tr>`).join('')}</tbody></table></div>${!visible.length?empty(keyList?'没有符合条件的 API Key':'没有符合条件的账号'):''}<div class="pager">${button('account-pool-page','上一页','secondary',page-1,page<=1)}<span>第 ${page}／${totalPages} 页 · ${fmt(rows.length)} ${keyList?'个 Key':'个账户'}</span>${button('account-pool-page','下一页','secondary',page+1,page>=totalPages)}${pageSizeControl('accounts',accountPoolFilters.pageSize)}</div>`;
+ return `<div class="table-wrap account-pool-wrap"><table class="account-pool-table"><thead><tr><th>账户</th>${grouped?'<th>类型</th>':''}<th>状态</th>${showPackage?'<th>套餐</th>':''}${keyList?'':'<th>官方额度与重置</th><th>额外额度</th><th>重置卡</th>'}${subscription?'<th title="当前用于分配新会话的比例">实时负载</th><th title="手动设置生效时显示当前比例，自动模式下显示上次定时应用的比例">整体负载</th>':'<th>生效权重</th>'}<th>滚动7天参考USD</th><th>管理</th></tr></thead><tbody>${visible.map(account=>`<tr><td data-label="账户"><strong>${esc(account.name)}</strong>${!grouped||!apiAccount(account)&&account.subscription_monthly_usd!=null?`<small>${grouped?'':externalApiAccount(account)?'外部 API':esc(platformNames[account.kind]||account.kind)+' · '+(apiAccount(account)?'API Key':'订阅')}${!apiAccount(account)&&account.subscription_monthly_usd!=null?' '+referenceMoney(account.subscription_monthly_usd)+'/月':''}</small>`:''}</td>${grouped?'<td data-label="类型">'+accountTypeLabel(account)+'</td>':''}<td data-label="状态"><div class="account-status-line">${accountConnectionBadge(account)}${accountIssueBadge(account)}</div></td>${showPackage?`<td data-label="套餐">${esc(packageSelectionLabel(account))}</td>`:''}${keyList?'':`<td data-label="官方额度">${accountQuotaSummary(account)}</td><td data-label="额外额度">${accountEntitlementSummary(account,'credits')}</td><td data-label="重置卡">${accountEntitlementSummary(account,'reset')}</td>`}<td data-label="${weightLabel}">${esc(accountWeightSummary(account))}${globalDepartmentView()&&account.routing_weight?`<small>${esc(account.routing_weight.department_name||'团队归属待核对')} · 团队内权重</small>`:''}</td>${subscription?`<td data-label="整体负载">${apiAccount(account)?'—':accountAppliedWeight(account)}</td>`:''}<td data-label="参考USD">${referenceTotal(account.standard)}${coverageMarkup(account.standard)}</td><td data-label="管理"><div class="account-table-actions">${button('manage-account','管理','secondary',account.id)}</div></td></tr>`).join('')}</tbody></table></div>${!visible.length?empty(keyList?'没有符合条件的 API Key':'没有符合条件的账号'):''}<div class="pager">${button('account-pool-page','上一页','secondary',page-1,page<=1)}<span>第 ${page}／${totalPages} 页 · ${fmt(rows.length)} ${keyList?'个 Key':'个账户'}</span>${button('account-pool-page','下一页','secondary',page+1,page>=totalPages)}${pageSizeControl('accounts',accountPoolFilters.pageSize)}</div>`;
+}
+function groupedTypes(provider){
+ if(provider==='gemini')return [['subscription','订阅']];
+ return [['subscription','订阅'],['official','官方 Key'],['external_api','第三方 Key']];
+}
+function openGroupedAccountCreation(company){
+ const panels=accountPoolTabs();
+ const active=panels.find(([id])=>id===accountPoolFilters.list)??panels[0];
+ if(!active)return;
+ formModal(company?'添加公司公共账号':'添加账户','',
+  `<label>平台<select name="provider_family" id="grouped-account-platform">${panels.map(([,label,id])=>`<option value="${esc(id)}">${esc(label)}</option>`).join('')}</select></label>
+  <label>类型<select name="auth_mode" id="grouped-account-type"></select></label>
+  <label>名称<input name="name" required maxlength="60"></label>
+  <label id="grouped-account-price">订阅月费（USD）<input name="subscription_monthly_usd" type="number" min="0.01" step="0.01"></label>
+  <fieldset id="grouped-api-fields">${externalUrlControl()}${company?'':apiUsageScopeControl()}<label>API Key<input name="api_key" id="grouped-account-key" type="password" autocomplete="new-password" maxlength="4096"></label></fieldset>`,
+  async(form,current)=>{
+   const provider=form.get('provider_family'),type=form.get('auth_mode'),name=form.get('name');
+   if(!panels.some(([, ,id])=>id===provider)||!groupedTypes(provider).some(([id])=>id===type))throw Error('请选择可用的平台和账号类型');
+   let path=company?'/api/admin/company-pool/accounts':'/api/admin/accounts',body;
+   if(provider==='gemini'&&type==='subscription'){
+    if(!company)path='/api/admin/platform/accounts';
+    body=company?{name,kind:'gemini'}:{name,provider:'gemini'};
+   }else if(type==='subscription'){
+    body={name,kind:provider==='claude'?'claude':'codex',auth_mode:'subscription'};
+    if(provider==='openai'&&form.get('subscription_monthly_usd'))body.subscription_monthly_usd=Number(form.get('subscription_monthly_usd'));
+   }else{
+    const mode=type==='official'?(provider==='claude'?'claude_api':'openai_api'):'external_api';
+    body={name,kind:'codex',auth_mode:mode,provider_family:provider,api_key:form.get('api_key')};
+    if(!company)Object.assign(body,apiUsageScopeFields(form));
+    if(type==='external_api')Object.assign(body,{base_url:form.get('base_url'),external_protocol:form.get('external_protocol')});
+   }
+   await api(path,'POST',body);
+   if(current()){close();await refresh(false);}
+  });
+ const platform=$('#grouped-account-platform'),type=$('#grouped-account-type');
+ platform.value=active[2];
+ const showType=()=>{
+  const api=type.value!=='subscription',fields=$('#grouped-api-fields'),price=$('#grouped-account-price');
+  fields.hidden=!api;fields.disabled=!api;$('#grouped-account-key').required=api;
+  price.hidden=api||platform.value!=='openai';price.querySelector('input').disabled=price.hidden;
+  syncExternalUrl(type.value);
+ };
+ const selectPlatform=()=>{
+  type.innerHTML=groupedTypes(platform.value).map(([id,label])=>`<option value="${id}">${label}</option>`).join('');
+  type.value='subscription';$('#external-api-protocol').value=platform.value==='claude'?'messages':'responses';
+  showType();
+ };
+ platform.onchange=selectPlatform;type.onchange=showType;selectPlatform();
 }
 function openCompanyPoolCreation(){
  if(!companyPoolAvailable())return;
+ if(groupedAccountPools())return openGroupedAccountCreation(true);
  formModal('添加公司公共账号','',`<label>名称<input name="name" required maxlength="60"></label>
-   <label>接入方式<select name="auth_mode" id="company-account-mode">${platformEnabled('openai')?'<option value="subscription">Codex 订阅</option><option value="openai_api">官方 API Key</option>':''}${platformEnabled('gemini')&&state.capabilities?.geminiSubscription?'<option value="gemini">Gemini 订阅</option>':''}</select></label>
-   <label id="company-account-key-field" hidden>官方 API Key<input name="api_key" type="password" autocomplete="new-password" maxlength="4096"></label>`,
+   <label>接入方式<select name="auth_mode" id="company-account-mode">${platformEnabled('openai')?'<option value="subscription">Codex 订阅</option><option value="openai_api">官方 API Key</option>'+externalApiOption():''}${platformEnabled('gemini')&&state.capabilities?.geminiSubscription?'<option value="gemini">Gemini 订阅</option>':''}</select></label>
+   <label id="company-price-field">Codex 订阅月费（USD）<input id="company-monthly-price" name="subscription_monthly_usd" type="number" min="0.01" step="0.01" placeholder="例如 200"></label>
+   <label id="company-account-url-field" hidden>服务地址（Base URL）<input id="company-external-api-url" type="url" name="base_url" placeholder="https://service.example/v1"></label>
+   <label id="company-account-key-field" hidden>API Key<input name="api_key" type="password" autocomplete="new-password" maxlength="4096"></label>`,
    async(form,current)=>{
     const mode=form.get('auth_mode'),payload={name:form.get('name'),kind:mode==='gemini'?'gemini':'codex'};
     if(mode!=='gemini')payload.auth_mode=mode;
-    if(mode==='openai_api')payload.api_key=form.get('api_key');
+    if(mode==='subscription'&&form.get('subscription_monthly_usd'))payload.subscription_monthly_usd=Number(form.get('subscription_monthly_usd'));
+    if(mode==='openai_api'||mode==='external_api')payload.api_key=form.get('api_key');
+    if(mode==='external_api')payload.base_url=form.get('base_url');
     await api('/api/admin/company-pool/accounts','POST',payload);
     if(current()){close();await refresh(false);}
    });
  const select=$('#company-account-mode'),field=$('#company-account-key-field'),key=field.querySelector('input');
  if(accountPoolFilters.list==='google')select.value='gemini';
  if(accountPoolFilters.list==='keys')select.value='openai_api';
- select.onchange=()=>{const apiKey=select.value==='openai_api';field.hidden=!apiKey;key.required=apiKey;key.disabled=!apiKey;};
+ const urlField=$('#company-account-url-field'),url=$('#company-external-api-url');
+ select.onchange=()=>{const price=$('#company-price-field');price.hidden=select.value!=='subscription';$('#company-monthly-price').disabled=price.hidden;const external=select.value==='external_api',apiKey=external||select.value==='openai_api';field.hidden=!apiKey;key.required=apiKey;key.disabled=!apiKey;urlField.hidden=!external;url.required=external;url.disabled=!external;};
  select.onchange();
 }
 async function openPoolPolicyEditor(id,{fromList=false,row}={}){
@@ -3462,14 +3856,44 @@ async function openDepartmentPoolAccountImpact(account,{remove=false}={}){
    <div class="dialog-actions">${button('close','取消','secondary')}${button(confirm,'确认'+action,'primary',account.id)}</div>`);
  }catch(error){if(current())$('#modal-content').innerHTML=`<h2>${action} ${esc(account.name)}</h2><p class="notice warn">${esc(error.message)}</p>`;}
 }
+async function openFileRoutingSettings(){
+ if(!companyPoolAvailable()||!state?.capabilities?.externalApi)return;
+ const path='/api/admin/company-pool/file-routing',epoch=authEpoch,config=await api(path);
+ if(epoch!==authEpoch||!companyOverview())return;
+ const rows=config.accounts,types=config.file_type_options;
+ const reserveFor=row=>config.account_reserves[row.id]??(row.reserve_ids??[row.id]).map(id=>config.account_reserves[id]).find(value=>value!=null)??'';
+ const fields=`<label>会话保护<select name="protect_files"><option value="true" ${config.protect_files!==false?'selected':''}>开启</option><option value="false" ${config.protect_files===false?'selected':''}>关闭</option></select></label>
+ <fieldset id="file-protection-options" ${config.protect_files===false?'hidden disabled':''}>
+ <label>默认预留比例（%）<input type="number" name="reserve_percent" min="0" max="100" step="any" value="${esc(config.reserve_percent)}" required></label>
+
+ <fieldset><legend>保护的文件类型</legend>${types.map(({id:key,label,extensions})=>`<label><input type="checkbox" name="file_types" value="${key}" ${config.file_types.includes(key)?'checked':''}>${esc(label)} <small>${esc(extensions.join("、"))}</small></label>`).join('')}</fieldset>
+ <fieldset><legend>公司订阅账号预留（%）</legend><p class="muted">留空使用默认比例。普通会话用到预留线后，剩余额度优先留给受保护会话。</p>${rows.map(row=>`<label>${esc(row.name)}${row.enabled?"":"（已停用）"}<input name="reserve_${esc(row.id)}" type="number" min="0" max="100" step="any" placeholder="默认 ${esc(config.reserve_percent)}%" value="${esc(reserveFor(row))}"></label>`).join('')||'<p>公司池暂无订阅账号，添加后可在这里设置预留比例。</p>'}</fieldset></fieldset>`;
+ formModal('会话分流','',fields,async(form,current)=>{
+   const protect=form.get('protect_files')==='true';
+   const account_reserves={...config.account_reserves};
+   if(protect)for(const row of rows){const val=form.get('reserve_'+row.id);for(const id of row.reserve_ids??[row.id]){if(val==='')delete account_reserves[id];else account_reserves[id]=Number(val);}}
+   await api(path,'PATCH',{version:config.version,protect_files:protect,file_types:protect?form.getAll('file_types'):config.file_types,reserve_percent:protect?Number(form.get('reserve_percent')):config.reserve_percent,account_reserves});
+   if(current()){close();toast('分流配置已生效');}
+ });
+ const toggle=$('#dialog-form [name="protect_files"]'),options=$('#file-protection-options');
+ toggle.onchange=()=>{options.hidden=options.disabled=toggle.value!=='true';};
+}
 function accountPoolActions(){
  const company=companyOverview(),google=accountPoolFilters.list==='google';
  if(company&&!companyPoolAvailable()||google&&!state?.capabilities?.geminiSubscription)return '';
  const pool=!company&&state?.capabilities?.companyPool&&state.company_pool_policy
   ?button('department-own-pool-edit','池占比','secondary',departmentView):'';
- const balance=google?'gemini-pool-weights':company?'company-pool-weights':'account-pool-settings';
- const packages=company&&!google&&companyPackageManagement()?button('package-catalog','公共池套餐模板','secondary'):'';
- return `<div class="actions account-pool-toolbar">${pool}${button(balance,'负载均衡','secondary')}${packages}${button(company?'company-pool-add':'create-account','＋ 添加账户','primary')}</div>`;
+ const balance=google?'gemini-pool-weights':accountPoolFilters.list==='claude'?'pool-key-settings':company?'company-pool-weights':'account-pool-settings';
+
+ return `<div class="actions account-pool-toolbar">${pool}${button(balance,'负载均衡','secondary')}${company&&!google&&state.capabilities?.externalApi?button('file-routing-settings','会话分流','secondary'):''}${button(company?'company-pool-add':'create-account','＋ 添加账户','primary')}</div>`;
+}
+function openPoolKeySettings(){
+ if(!admin||!groupedAccountPools()||!platformEnabled('claude')||accountPoolFilters.list!=='claude')return;
+ const company=companyPoolAvailable();
+ if(companyOverview()&&!company)return;
+ if(globalDepartmentView()&&!company)return chooseBusinessDepartment();
+ modal(`<h2>${company?'公司公共池':'部门池'}负载均衡</h2><p class="hint">本池各平台共用 API Key 开关，额度按 Key 单独设置。</p>${poolKeyControls()}`);
+ return bindPoolKeyControls(company);
 }
 async function openGeminiPoolWeights(){
  if(!state?.capabilities?.geminiSubscription)return;
@@ -3559,7 +3983,7 @@ function bindBalancingForm(settings,transfers,weightedReadOnly,base='/api/admin/
  save.onclick=async()=>{if(busy||mainSaving||!current())return;busy=true;save.disabled=true;picker.disabled=true;status.className='hint';status.textContent='正在保存…';try{const result=await api(base+'/schedule','PATCH',{times:checkedTransferTimes(times.value),expected_version:scheduleVersion});if(!current())return;if(!Number.isSafeInteger(result.version)||!Array.isArray(result.times))throw Error('时点保存结果无效，请重新读取');scheduleVersion=result.version;savedTimes=result.times;paint(result.times);$('#balancing-transfer-title').textContent='执行时点：'+result.times.join('、');status.textContent='时点已保存';const refreshed=await refresh(false);if(!current())return;if(!refreshed)status.textContent='时点已保存，状态刷新失败';}catch(error){if(current()){status.className='inline-error';status.textContent=error.message;}}finally{busy=false;if(current()){save.disabled=false;picker.disabled=false;}}};
 }
 function accountAllocationTabs(active){
- return `<div class="account-allocation-tabs" role="group" aria-label="负载均衡">${button('routing-weights','订阅权重',active==='weights'?'primary':'secondary')}${button('api-weights','API 账号',active==='api'?'primary':'secondary')}${button('balancing-settings','均衡规则',active==='balancing'?'primary':'secondary')}${button('routing-explanation','调度依据','text-button')}${state.capabilities?.accountPackages&&packagePolicyState().enabled?button('package-policy','既有容量策略','text-button'):''}</div>`;}
+ return `<div class="account-allocation-tabs" role="group" aria-label="负载均衡">${button('routing-weights','订阅权重',active==='weights'?'primary':'secondary')}${button('balancing-settings','均衡规则',active==='balancing'?'primary':'secondary')}${button('routing-explanation','调度依据','text-button')}</div>`;}
 function openAccountPoolSettings(){return openSubscriptionWeights();}
 async function readAccountConfiguration(retryAction){
  if(!state?.capabilities?.accountListMetadata)return state;
@@ -3607,8 +4031,8 @@ async function openSubscriptionWeights({companyPool=false}={}){
    .map(a=>[a.id,a])).values()];
  const headerActions=companyPool?'':accountAllocationTabs('weights');
  if(!accounts.length&&!companyPool){
-  modal(`<h2>${title}</h2>${headerActions}<p class="hint">暂无 Codex 订阅账号</p>`);
-  return;
+  modal(`<h2>${title}</h2>${headerActions}<p class="hint">暂无 Codex 订阅账号</p>${poolKeyControls()}`);
+  return bindPoolKeyControls(false);
  }
  const cfg=w.configuration;
  const seeds=accounts.map(a=>({a,automatic:w.accounts.find(row=>row.id===a.id)?.automatic}));
@@ -3629,16 +4053,17 @@ async function openSubscriptionWeights({companyPool=false}={}){
  const activationHint=!weightState.balancing.settings.weighted&&!packagePolicyState().enabled
    ?'<p class="hint">新权重尚未开启。请在负载均衡中开启，使临时设置生效。</p>':'';
  const deadline=cfg.mode==='manual'&&cfg.expires?'下次定时调整：'+date(cfg.expires):'定时调整关闭时，手动比例持续保留';
- return formModal(title,caption,
+ formModal(title,caption,
   `<h3>Codex 账号池权重</h3><p class="hint">权重合计须为100%，保持至下次定时调整。</p>${activationHint}
    ${seeds.map(({a,automatic,value})=>`<label>${esc(a.name)}（系统 ${esc(weightPercent(automatic))}）<input name="weight_${esc(a.id)}" type="number" min="0" max="100" step="0.01" value="${value}" required></label>`).join('')}
-   <p class="hint">${esc(deadline)}</p><button type="button" class="secondary" data-action="routing-auto" data-weight-version="${cfg.version}">恢复自动</button>`,
+   <p class="hint">${esc(deadline)}</p><button type="button" class="secondary" data-action="routing-auto" data-weight-version="${cfg.version}">恢复自动</button>${poolKeyControls()}`,
   async (f,formCurrent)=>{
    const weights=Object.fromEntries(accounts.map(a=>[a.id,Number(f.get('weight_'+a.id))]));
    await api(base+'/weights','PATCH',{mode:'manual',weights,expected_version:cfg.version});
    if(!formCurrent())return;
    close();await refresh();toast('临时权重已保存');
   },{headerActions});
+ return bindPoolKeyControls(false);
 }
 function companyLoadBalanceForm(config,seeds){
  const {nightly,transfers,configuration}=config;
@@ -3646,7 +4071,7 @@ function companyLoadBalanceForm(config,seeds){
  const manual=seeds.map(({a,value})=>`<label>${esc(a.name)}（%）<input name="weight_${esc(a.id)}" type="number" min="0" max="100" step="0.01" value="${value}" required></label>`).join('');
  formModal('公司公共池负载均衡','',`<label>定时自动调整<select id="company-balance-mode" name="nightly"><option value="true" ${nightly?'selected':''}>开启</option><option value="false" ${nightly?'':'selected'}>关闭</option></select></label>
  <details id="company-balance-schedule" class="balancing-transfer-editor" ${nightly?'':'hidden'}><summary id="balancing-transfer-title">执行时点：${esc(transfers.times.join('、'))}</summary>${transferTimeFields(transfers.times)}<p class="hint">${config.manualExpiresAt?'下一时点：'+beijingDate(config.manualExpiresAt):''}</p></details>
- <fieldset id="company-manual-weights" ${nightly?'hidden disabled':''}><legend>手动权重</legend>${manual?manual+'<p class="hint">各账号权重合计须为 100%。</p>':'暂无 Codex 订阅账号'}</fieldset>`,async(f,current)=>{
+ <fieldset id="company-manual-weights" ${nightly?'hidden disabled':''}><legend>手动权重</legend>${manual?manual+'<p class="hint">各账号权重合计须为 100%。</p>':'暂无 Codex 订阅账号'}</fieldset>${poolKeyControls()}`,async(f,current)=>{
   const enabled=f.get('nightly')==='true',payload={nightly:enabled};
   if(enabled){
    const times=checkedTransferTimes($('#balancing-transfer-times').value);
@@ -3668,15 +4093,59 @@ function companyLoadBalanceForm(config,seeds){
  const {picker}=bindTransferTimePicker();
  function showMode(enabled){schedule.hidden=!enabled;picker.disabled=!enabled;weights.hidden=enabled;weights.disabled=enabled;}
  showMode(nightly);mode.onchange=()=>showMode(mode.value==='true');
+ return bindPoolKeyControls(true);
 }
-function openApiWeights(){
- const accounts=state.accounts.filter(apiAccount);
- const status=account=>!account.enabled?'已停用':account.route_block==='quota_exhausted'?'额度耗尽':
-   account.route_block||!['ready','degraded'].includes(account.state)?'待检查':'可用';
- const rows=accounts.map(account=>`<tr><td>${esc(account.name)}</td><td>${status(account)}</td></tr>`).join('');
- modal(`<h2>负载均衡</h2>${accountAllocationTabs('api')}${rows?`<div class="table-wrap"><table><thead><tr><th>API 账号</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div>`:'<p class="hint">暂无 API Key 账号</p>'}`);
+function poolKeyControls(){
+ return '<section id="pool-key-controls" class="pool-key-settings"><p role="status">正在读取 API Key 设置…</p></section>';
 }
-
+async function bindPoolKeyControls(company,{open=false}={}){
+ const host=$('#pool-key-controls'),version=dialogVersion,epoch=authEpoch,navigation=navigationVersion;
+ const current=()=>dialogOpen()&&version===dialogVersion&&epoch===authEpoch&&navigation===navigationVersion;
+ const path=(company?'/api/admin/company-pool':'/api/admin')+'/balancing/api-keys';
+ try{
+  const {configuration,accounts,budgets_available}=await api(path);
+  if(!current())return;
+  if(typeof configuration?.enabled!=='boolean')throw Error('无法读取 API Key 开关');
+  const budgets=budgets_available&&accounts.length;
+  const rows=budgets?accounts.map((account,i)=>`<tr><td>${esc(account.name)}</td>
+    <td><input id="pool-key-limit-${i}" type="number" min="0.01" step="0.01" value="${esc(account.limit_usd??'')}" aria-label="${esc(account.name)} USD 上限" placeholder="不限"></td>
+    <td>$${esc(decimal(account.spent_usd))}${Number(account.reserved_usd)>0?`<small>待结算 $${esc(decimal(account.reserved_usd))}</small>`:''}</td>
+    <td><label class="check-row"><input type="checkbox" id="pool-key-reset-${i}">重置用量</label></td></tr>`).join(''):'';
+  host.innerHTML=`<label class="pool-key-switch">启用本池 API Key<input type="checkbox" role="switch" id="pool-key-enabled" ${configuration.enabled?'checked':''}></label>
+    <p class="hint">可用 Key 自动均分新会话。开关对新受理的请求生效，已排队的请求仍可能使用原 Key。</p>
+    ${budgets?`<details id="pool-key-budgets" class="balancing-transfer-editor" ${open?'open':''}><summary>每把 Key 的额度</summary>
+    <fieldset id="pool-key-budget-fields" class="pool-key-budget-fields"><div class="table-wrap"><table>
+    <thead><tr><th>Key</th><th>USD 上限</th><th>累计用量</th><th>用量操作</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <button type="button" class="secondary" id="pool-key-budget-save">保存 Key 额度</button></fieldset></details>`:''}`;
+  const toggle=$('#pool-key-enabled'),fields=budgets?$('#pool-key-budget-fields'):null;
+  const busy=value=>{toggle.disabled=value;if(fields)fields.disabled=value;};
+  toggle.onchange=async()=>{
+   busy(true);
+   try{
+    const next=await api(path,'PATCH',{enabled:toggle.checked,expected_version:configuration.version});
+    if(current()){configuration.enabled=toggle.checked;configuration.version=next.version;toast('账号池 Key 开关已更新');}
+   }catch(error){if(current()){toggle.checked=configuration.enabled;toast(error.message);}}
+   finally{if(current())busy(false);}
+  };
+  if(fields)$('#pool-key-budget-save').onclick=async()=>{
+   const reset=[],limits={};
+   for(const [i,account] of accounts.entries()){
+    const input=$('#pool-key-limit-'+i),resetRequested=$('#pool-key-reset-'+i).checked;
+    if(!input.reportValidity())return;
+    if(resetRequested)reset.push(account.id);
+    if((input.value||null)!==(account.limit_usd??null)||resetRequested)limits[account.id]=input.value||null;
+   }
+   if(!Object.keys(limits).length)return;
+   if(reset.length&&!window.confirm('重置所选 Key 的累计用量？待结算请求仍会扣除。'))return;
+   busy(true);
+   try{
+    await api(path,'PATCH',{enabled:configuration.enabled,limits,reset,expected_version:configuration.version});
+    if(current()){toast('Key 额度已保存');await bindPoolKeyControls(company,{open:true});}
+   }catch(error){if(current())toast(error.message);}
+   finally{if(current())busy(false);}
+  };
+ }catch(error){if(current())host.textContent='API Key 设置读取失败：'+error.message;}
+}
 function packagePoolSection(){const f=accountPoolFilters,tabs=accountPoolTabs();
  if(!tabs.length)return panel('账号池','<p>公司尚未启用接入平台。</p>');
  if(!tabs.some(([id])=>id===f.list)){f.list=tabs[0][0];f.page=1;f.package='';}
@@ -3715,7 +4184,7 @@ async function openSubscriptionPrice(accountId){
  const view={epoch:authEpoch,dialog:dialogVersion,controller:new AbortController(),accountId,busy:false};packageAccountView=view;
  const path=(companyPoolAccount(accountId)?'/api/admin/company-pool/accounts/':'/api/admin/accounts/')+encodeURIComponent(accountId)+'/subscription';
  try{const value=await api(path,'GET',undefined,'',view.controller.signal);if(packageAccountView!==view||!packageCurrent(view))return;view.version=value.version;
-  $('#subscription-price-content').innerHTML=`<form id="subscription-price-form"><label>订阅月费（USD）<input name="monthly_usd" type="number" min="0.01" step="0.01" required value="${esc(value.monthly_usd===null?'':Number(value.monthly_usd).toFixed(2))}" placeholder="例如 200"></label><p class="hint">月费用于标注订阅档位；额度以官方快照为准。</p><p id="subscription-price-error" class="inline-error"></p><div class="dialog-actions"><button type="submit" class="primary">保存</button>${button('manage-account','取消','secondary',accountId)}</div></form>`;
+  $('#subscription-price-content').innerHTML=`<form id="subscription-price-form"><label>订阅月费（USD）<input name="monthly_usd" type="number" min="0.01" step="0.01" required value="${esc(value.monthly_usd===null?'':Number(value.monthly_usd).toFixed(2))}" placeholder="例如 200"></label><p class="hint">${account.kind==='codex'?'后台优先使用官方可比较的剩余容量。仅有剩余百分比时，按后台当前的套餐系数折算。':'月费用于标注订阅档位。'}</p><p id="subscription-price-error" class="inline-error"></p><div class="dialog-actions"><button type="submit" class="primary">保存</button>${button('manage-account','取消','secondary',accountId)}</div></form>`;
   $('#subscription-price-form').onsubmit=async event=>{event.preventDefault();if(view.busy||packageAccountView!==view||!packageCurrent(view))return;const input=event.target.querySelector('input'),submit=event.target.querySelector('[type=submit]');view.busy=true;input.disabled=true;submit.disabled=true;
    try{await api(path,'PATCH',{monthly_usd:Number(input.value),expected_version:view.version},'',view.controller.signal);if(packageAccountView!==view||!packageCurrent(view))return;await refresh();if(packageAccountView!==view||!packageCurrent(view))return;openAccountManagement(accountId);toast('订阅月费已保存');}
    catch(error){if(packageAccountView===view&&packageCurrent(view)){$('#subscription-price-error').textContent=error.message;if(error.status===409){submit.textContent='重新读取';submit.type='button';submit.onclick=()=>openSubscriptionPrice(accountId);}}}
@@ -3743,17 +4212,18 @@ function renderAccountPackage(view){
 }
 async function rereadAccountPackage(){const view=packageAccountView;if(!view||!packageCurrent(view)||view.busy)return;const form=new FormData($('#package-account-form')),definition=selectedAccountDefinition(view);view.reason=String(form.get('reason')||'');view.confirm=false;view.override=form.get('override_enabled')==='on'?{reason:view.reason,confirmed:true,capacities:Object.fromEntries((definition?.windows||[]).map(window=>[window.id,form.get('override_'+window.id)]).filter(([,value])=>value!==''&&value!==null).map(([id,value])=>[id,Number(value)]))}:null;view.busy=true;renderAccountPackage(view);try{const value=await api('/api/admin/accounts/'+view.accountId+'/package','GET',undefined,'',view.controller.signal);if(packageAccountView!==view||!packageCurrent(view))return;view.detail=value;view.conflicted=false;view.error='已读取当前账号配置 v'+value.selection.revision+'、套餐 '+(value.selection.template_id??'未知')+' v'+(value.selection.template_version??'未知')+' 及官方识别；你的容量草稿保留，但人工确认已清除，请重新核对后明确确认。';}catch(error){if(packageAccountView===view&&packageCurrent(view))view.error=error.message;}finally{view.busy=false;if(packageAccountView===view&&packageCurrent(view))renderAccountPackage(view);}}
 async function openPackageAccountCreation(){
- modal('<h2>添加账户</h2><p>正在读取套餐固定版本…</p>',true);const view={epoch:authEpoch,dialog:dialogVersion,controller:new AbortController(),busy:false};packageCreationView=view;
- try{const catalog=await api('/api/admin/account-packages','GET',undefined,'',view.controller.signal);if(packageCreationView!==view||!packageCurrent(view))return;view.catalog=catalog;packageCatalog=catalog;renderPackageAccountCreation(view);}catch(error){if(packageCreationView===view&&packageCurrent(view))$('#modal-content').innerHTML=`<h2>无法读取套餐目录</h2><p>${esc(error.message)}</p>${button('create-account','重新读取','secondary')}`;}
+ modal('<h2>添加账户</h2>',true);
+ const view={epoch:authEpoch,dialog:dialogVersion,controller:new AbortController(),busy:false};
+ packageCreationView=view;renderPackageAccountCreation(view);
 }
 function renderPackageAccountCreation(view){
  if(packageCreationView!==view||!packageCurrent(view))return;
- $('#modal-content').innerHTML=`<h2>添加账户</h2><form id="package-create-account-form"><label>接入类型<select name="auth_mode" id="new-account-auth">${accountEntryOptions()}</select></label><label>账户名称<input name="name" required maxlength="60"></label><fieldset id="new-subscription-fields"><label id="new-subscription-price">订阅月费（USD）<input id="new-subscription-monthly-usd" name="subscription_monthly_usd" type="number" min="0.01" step="0.01" placeholder="例如 200"></label></fieldset><fieldset id="new-api-fields" disabled><p class="hint">默认不分配新会话；占比在“负载均衡”中设置。</p>${apiUsageScopeControl()}<label>官方OpenAI API Key<input name="api_key" id="new-api-key" type="password" autocomplete="new-password" maxlength="4096"></label></fieldset><div id="package-create-error" class="inline-error"></div><div class="dialog-actions"><button class="primary" type="submit">保存账户</button>${button('close','取消','secondary')}</div></form>`;
- const updateMode=()=>{const mode=$('#new-account-auth').value;for(const [id,value] of [['new-subscription-fields','subscription'],['new-api-fields','openai_api']]){const field=$('#'+id);field.disabled=value!==mode;field.classList.toggle('hidden',value!==mode);}$('#new-api-key').required=mode==='openai_api';$('#new-subscription-monthly-usd').required=mode==='subscription';};
+ $('#modal-content').innerHTML=`<h2>添加账户</h2><form id="package-create-account-form"><label>接入类型<select name="auth_mode" id="new-account-auth">${accountEntryOptions()}</select></label><label>账户名称<input name="name" required maxlength="60"></label><fieldset id="new-subscription-fields"><label id="new-subscription-price">订阅月费（USD）<input id="new-subscription-monthly-usd" name="subscription_monthly_usd" type="number" min="0.01" step="0.01" placeholder="例如 200"></label></fieldset><fieldset id="new-api-fields" disabled>${externalUrlControl()}<p class="hint">默认不分配新会话；占比在“负载均衡”中设置。</p>${apiUsageScopeControl()}<label>官方OpenAI API Key<input name="api_key" id="new-api-key" type="password" autocomplete="new-password" maxlength="4096"></label></fieldset><div id="package-create-error" class="inline-error"></div><div class="dialog-actions"><button class="primary" type="submit">保存账户</button>${button('close','取消','secondary')}</div></form>`;
+ const updateMode=()=>{const mode=$('#new-account-auth').value;for(const [id,value] of [['new-subscription-fields','subscription'],['new-api-fields','openai_api']]){const field=$('#'+id);const active=value===(isApiEntry(mode)?'openai_api':mode);field.disabled=!active;field.classList.toggle('hidden',!active);}$('#new-api-key').required=isApiEntry(mode);syncExternalUrl(mode);$('#new-subscription-monthly-usd').required=mode==='subscription';};
  if(accountPoolFilters.list==='google')$('#new-account-auth').value='platform';
  if(accountPoolFilters.list==='keys')$('#new-account-auth').value='openai_api';
  $('#new-account-auth').onchange=updateMode;updateMode();
- $('#package-create-account-form').onsubmit=async event=>{event.preventDefault();if(view.busy||!packageCurrent(view))return;const f=new FormData(event.target),mode=f.get('auth_mode');if(mode==='subscription'){const price=Number(f.get('subscription_monthly_usd'));if(!Number.isFinite(price)||price<=0||!Number.isSafeInteger(Math.round(price*100))||Number(price.toFixed(2))!==price){$('#package-create-error').textContent='请填写大于0、最多两位小数的订阅月费';return;}}const body=mode==='platform'?{name:f.get('name'),provider:'gemini'}:{name:f.get('name'),auth_mode:mode,kind:'codex',...(mode==='openai_api'?{api_key:f.get('api_key'),api_weight:0,...apiUsageScopeFields(f)}:{subscription_monthly_usd:Number(f.get('subscription_monthly_usd'))})};view.busy=true;const controls=[...document.querySelectorAll('#package-create-account-form input,#package-create-account-form select,#package-create-account-form textarea')].map(input=>[input,input.disabled]);for(const [input] of controls)input.disabled=true;const submit=event.target.querySelector('[type=submit]');submit.disabled=true;
+ $('#package-create-account-form').onsubmit=async event=>{event.preventDefault();if(view.busy||!packageCurrent(view))return;const f=new FormData(event.target),mode=f.get('auth_mode');if(mode==='subscription'){const price=Number(f.get('subscription_monthly_usd'));if(!Number.isFinite(price)||price<=0||!Number.isSafeInteger(Math.round(price*100))||Number(price.toFixed(2))!==price){$('#package-create-error').textContent='请填写大于0、最多两位小数的订阅月费';return;}}const body=mode==='platform'?{name:f.get('name'),provider:'gemini'}:{name:f.get('name'),auth_mode:mode,kind:'codex',...(isApiEntry(mode)?apiEntryPayload(f,mode):{subscription_monthly_usd:Number(f.get('subscription_monthly_usd'))})};view.busy=true;const controls=[...document.querySelectorAll('#package-create-account-form input,#package-create-account-form select,#package-create-account-form textarea')].map(input=>[input,input.disabled]);for(const [input] of controls)input.disabled=true;const submit=event.target.querySelector('[type=submit]');submit.disabled=true;
   try{const value=await api(mode==='platform'?'/api/admin/platform/accounts':'/api/admin/accounts','POST',body,'',view.controller.signal);if(packageCreationView!==view||!packageCurrent(view))return;const identifier=value.id,sourceTab=tab;close();const closedVersion=dialogVersion;await refresh();if(!admin||authEpoch!==view.epoch||dialogVersion!==closedVersion||dialogOpen()||tab!==sourceTab)return;modal(`<h2>账户已保存</h2><p>${mode==='subscription'?'人工记录月费：'+referenceMoney(Number(f.get('subscription_monthly_usd')))+'/月':mode==='openai_api'?'计费方式：按量付费／人工预算':'请完成 Google 官方授权'}。</p><div class="dialog-actions">${mode==='subscription'?button('login-account','开始官方登录','primary',identifier):mode==='platform'?button('platform-login','开始官方登录','primary',identifier):button('check-account','检查连接','primary',identifier)}${button('close','稍后处理','secondary')}</div>`);}catch(error){if(packageCreationView===view&&packageCurrent(view))$('#package-create-error').textContent=error.message;}finally{view.busy=false;submit.disabled=false;for(const [input,disabled] of controls)input.disabled=disabled;}
  };
 }
@@ -3841,10 +4311,24 @@ async function editKeyDevicePolicy(){
 }
 function currentAccessBatch(view){return accessBatchView===view&&typeCurrent(view);}
 const accessResultLabels={preview:'待确认',queued:'排队执行',completed:'已完成',cancelled:'已取消',pending:'待执行',success:'已完成',unchanged:'无需修改',skipped:'跳过',failed:'失败'};
-const accessReasons={member_removed:'员工已移除',state_changed:'状态已变化',renewal_target_expired:'目标续期时间已过',admin_cancelled:'管理员取消',execution_interrupted:'执行中断',operation_failed:'操作失败'};
+const accessReasons={weekly_limit_not_enabled:'未启用 7 天限额',member_removed:'员工已移除',state_changed:'状态已变化',renewal_target_expired:'目标续期时间已过',admin_cancelled:'管理员取消',execution_interrupted:'执行中断',operation_failed:'操作失败'};
 async function previewMemberAccess(enabled){
  if(!state?.capabilities?.memberActions||!memberSelection.size)return;const selected=[...memberSelection.values()];let view;
  formModal(enabled?'批量恢复员工访问':'批量停用员工访问',`固定已选 ${selected.length} 名员工。员工启停不改变各Key自身的启停状态；已经派发的请求继续完成。`, '<p>下一步生成逐人预览，确认执行前不会修改员工。执行时发生版本变化的对象跳过。</p>',async()=>{if(!typeCurrent(view)||view.busy)return;view.busy=true;try{const result=await api('/api/admin/member-action-batches/preview','POST',{kind:'member_access',enabled,member_ids:selected.map(row=>row.id),...(selected.every(row=>Number.isSafeInteger(row.access_version))?{member_versions:selected.map(({id,access_version,usage_type_version,defaults_version})=>({id,access_version,usage_type_version,defaults_version}))}:{})},'',view.controller.signal);if(typeCurrent(view))await openAccessBatch(result.id);}catch(error){if(typeCurrent(view))throw error;}finally{view.busy=false;}});view={epoch:authEpoch,dialog:dialogVersion,controller:new AbortController(),busy:false};typeController=view.controller;
+}
+function previewWeeklyLimitReset(){
+ if(!canResetMemberReferenceUsage()||!state?.capabilities?.memberActions||!memberSelection.size)return;
+ const ids=[...memberSelection.keys()];let view;
+ formModal('批量重置 7 天限额',`固定已选 ${ids.length} 名员工。`,
+  '<p>个人 7 天额度恢复至各自上限，并从执行时间起重新计算 7 天。参考用量和部门滚动额度保持原值。</p>',async()=>{
+   if(!typeCurrent(view)||view.busy)return;
+   view.busy=true;
+   try{
+    const result=await api('/api/admin/member-action-batches/preview','POST',{kind:'weekly_limit_reset',member_ids:ids},'',view.controller.signal);
+    if(typeCurrent(view))await openAccessBatch(result.id);
+   }catch(error){if(typeCurrent(view))throw error;}finally{view.busy=false;}
+  },{submitLabel:'生成预览'});
+ view={epoch:authEpoch,dialog:dialogVersion,controller:new AbortController(),busy:false};typeController=view.controller;
 }
 function previewKeyRenewal(forMembers=false){
  const selection=forMembers?memberSelection:keyRenewalSelection;
@@ -3873,8 +4357,8 @@ async function openAccessBatch(id){modal('<h2>访问操作预览与结果</h2><d
 function renderAccessBatch(view){
  if(!currentAccessBatch(view))return;const record=view.record,disabled=view.loading||view.busy||!!view.error,actionDisabled=disabled||view.syncing||!!view.syncError;
  if(!record){$('#access-batch-content').innerHTML=`<p>${esc(view.error||'正在读取固定目标与结果…')}</p>${button('access-batch-refresh','重新读取','secondary')}`;return;}
- const terminal=['completed','cancelled'].includes(record.status),counts=record.counts||{};
- $('#access-batch-content').innerHTML=`<p><strong>${esc(accessResultLabels[record.status]||record.status)}</strong> · ${record.direction==='undo'?'撤销预览／结果':record.operation.kind==='key_renewal'?(record.operation.target==='members'?'批量续期key':'续期选定Key'):record.operation.enabled?'恢复员工访问':'停用员工访问'}</p><p class="hint">${Object.entries(counts).map(([key,count])=>esc(accessResultLabels[key]||key)+' '+fmt(count)).join(' · ')}${record.execution_failed?'后台执行中断，可只重试失败项。':''}</p>${batchExecutionFeedback(view)}${view.error?`<p class="notice warn">${esc(view.error)}。上次快照仅供核对，请重新读取。</p>`:''}${batchMemberSyncMarkup(view)}<div class="member-batch-items">${record.items.map(item=>`<article class="member-key-card"><h3>${esc(item.member_name)} <span class="badge">${esc(accessResultLabels[item.status]||item.status)}</span></h3>${record.operation.kind==='member_access'?`<p>员工访问：${item.before_state.member.enabled?'启用':'停用'} → ${item.desired_state.member.enabled?'启用':'停用'}；各Key自身启停保持。</p>`:`<p>固定选定 ${fmt(item.selected_keys?.length)} 个 Key；未选Key不修改。</p>${item.desired_state.keys.filter(key=>item.selected_keys.includes(key.id)).map(key=>{const before=item.before_state.keys.find(row=>row.id===key.id);return `<p class="hint">Key ${esc(key.id.slice(-8))}：${before?.expires?beijingDate(before.expires):'永久'} → ${key.expires?beijingDate(key.expires):'永久'}</p>`;}).join('')}`}<p class="hint">${item.reason?esc(accessReasons[item.reason]||item.reason):''}${item.notes?.length?' · '+esc(item.notes.map(note=>(typeof note==='object'?'Key '+note.key_id.slice(-8)+'：':'')+({already_permanent:'已永久有效',same_expiry:'有效期相同',already_longer:'原有效期更长',make_permanent:'改为永久',extend:'延长有效期'}[typeof note==='string'?note:note.reason]||'待核对')).join('；')):''}</p></article>`).join('')}</div><div class="pager">${button('access-batch-page','上一页','secondary','prev',disabled||view.page===0)}<span>第 ${view.page+1} 页</span>${button('access-batch-page','下一页','secondary','next',disabled||!record.has_more)}${pageSizeControl('access-batch',dialogPageSize('access-batch'))}</div><div class="dialog-actions">${record.status==='preview'?button('access-batch-execute','确认执行固定目标','primary','',actionDisabled||record.expires<=Date.now()):''}${['preview','queued'].includes(record.status)?button('access-batch-cancel','取消剩余操作','text-button danger','',actionDisabled):''}${terminal&&counts.failed||record.execution_failed?button('access-batch-retry','只重试失败项（先预览）','secondary','',actionDisabled):''}${terminal&&record.direction!=='undo'&&counts.success?button('access-batch-undo','安全撤销成功项（先预览）','secondary','',actionDisabled):''}${button('access-batch-refresh','刷新结果','secondary','',view.loading||view.busy)}</div>`;
+ const terminal=['completed','cancelled'].includes(record.status),counts=record.counts||{},weeklyReset=record.operation.kind==='weekly_limit_reset';
+ $('#access-batch-content').innerHTML=`<p><strong>${esc(accessResultLabels[record.status]||record.status)}</strong> · ${record.direction==='undo'?'撤销预览／结果':weeklyReset?'批量重置 7 天限额':record.operation.kind==='key_renewal'?(record.operation.target==='members'?'批量续期key':'续期选定Key'):record.operation.enabled?'恢复员工访问':'停用员工访问'}</p><p class="hint">${Object.entries(counts).map(([key,count])=>esc(accessResultLabels[key]||key)+' '+fmt(count)).join(' · ')}${record.execution_failed?'后台执行中断，可只重试失败项。':''}</p>${batchExecutionFeedback(view)}${view.error?`<p class="notice warn">${esc(view.error)}。上次快照仅供核对，请重新读取。</p>`:''}${batchMemberSyncMarkup(view)}<div class="member-batch-items">${record.items.map(item=>`<article class="member-key-card"><h3>${esc(item.member_name)} <span class="badge">${esc(accessResultLabels[item.status]||item.status)}</span></h3>${weeklyReset?(item.before_state.weekly?`<p>${item.before_state.weekly.rules.map(rule=>esc(memberLimitRuleLabel(rule))+'恢复至 '+referenceMoney(Number(rule.limit_usd))).join('<br>')}</p><p class="hint">${item.after_state?.weekly?'下次自动重置 '+esc(beijingDate(item.after_state.weekly.next_reset_at))+'（北京时间）':'确认后从执行时间起重新计算 7 天'}</p>`:''):record.operation.kind==='member_access'?`<p>员工访问：${item.before_state.member.enabled?'启用':'停用'} → ${item.desired_state.member.enabled?'启用':'停用'}；各Key自身启停保持。</p>`:`<p>固定选定 ${fmt(item.selected_keys?.length)} 个 Key；未选Key不修改。</p>${item.desired_state.keys.filter(key=>item.selected_keys.includes(key.id)).map(key=>{const before=item.before_state.keys.find(row=>row.id===key.id);return `<p class="hint">Key ${esc(key.id.slice(-8))}：${before?.expires?beijingDate(before.expires):'永久'} → ${key.expires?beijingDate(key.expires):'永久'}</p>`;}).join('')}`}<p class="hint">${item.reason?esc(accessReasons[item.reason]||item.reason):''}${item.notes?.length?' · '+esc(item.notes.map(note=>(typeof note==='object'?'Key '+note.key_id.slice(-8)+'：':'')+({already_permanent:'已永久有效',same_expiry:'有效期相同',already_longer:'原有效期更长',make_permanent:'改为永久',extend:'延长有效期'}[typeof note==='string'?note:note.reason]||'待核对')).join('；')):''}</p></article>`).join('')}</div><div class="pager">${button('access-batch-page','上一页','secondary','prev',disabled||view.page===0)}<span>第 ${view.page+1} 页</span>${button('access-batch-page','下一页','secondary','next',disabled||!record.has_more)}${pageSizeControl('access-batch',dialogPageSize('access-batch'))}</div><div class="dialog-actions">${record.status==='preview'?button('access-batch-execute','确认执行固定目标','primary','',actionDisabled||record.expires<=Date.now()||weeklyReset&&!counts.pending):''}${['preview','queued'].includes(record.status)?button('access-batch-cancel','取消剩余操作','text-button danger','',actionDisabled):''}${terminal&&counts.failed||record.execution_failed?button('access-batch-retry','只重试失败项（先预览）','secondary','',actionDisabled):''}${terminal&&!weeklyReset&&record.direction!=='undo'&&counts.success?button('access-batch-undo','安全撤销成功项（先预览）','secondary','',actionDisabled):''}${button('access-batch-refresh','刷新结果','secondary','',view.loading||view.busy)}</div>`;
 }
 async function loadAccessBatch(view,automatic=false){
  if(!currentAccessBatch(view)||view.loading||view.busy)return;view.loading=true;if(!automatic)renderAccessBatch(view);
@@ -3901,7 +4385,7 @@ async function actAccessBatch(action){
 }
 async function openAccessHistory(before=''){
  modal('<h2>近7天访问操作记录</h2><div id="access-history-content">正在读取…</div>',true);const view={epoch:authEpoch,dialog:dialogVersion,controller:new AbortController()};typeController=view.controller;historyListView={...view,kind:'access-history'};
- try{const result=await api('/api/admin/member-action-batches?'+new URLSearchParams({limit:dialogPageSize('access-history'),...(before?{before}:{})}),'GET',undefined,'',view.controller.signal);if(!typeCurrent(view))return;$('#access-history-content').innerHTML=`${result.items.map(row=>`<article class="member-key-card"><p>${beijingDate(row.created)} · ${esc(accessResultLabels[row.status]||row.status)} · ${row.operation.kind==='key_renewal'?(row.operation.target==='members'?'批量续期key':'Key续期'):row.operation.enabled?'恢复员工':'停用员工'} · ${fmt(row.members)} 人</p>${button('access-batch-open','查看固定目标与结果','secondary',row.id)}</article>`).join('')||empty('暂无记录')}<div class="pager">${before?button('access-history','返回最新','secondary'):''}${result.has_more?button('access-history','更早一页','secondary',result.before):''}${pageSizeControl('access-history',dialogPageSize('access-history'))}</div>`;}catch(error){if(typeCurrent(view))$('#access-history-content').textContent=error.message;}
+ try{const result=await api('/api/admin/member-action-batches?'+new URLSearchParams({limit:dialogPageSize('access-history'),...(before?{before}:{})}),'GET',undefined,'',view.controller.signal);if(!typeCurrent(view))return;$('#access-history-content').innerHTML=`${result.items.map(row=>`<article class="member-key-card"><p>${beijingDate(row.created)} · ${esc(accessResultLabels[row.status]||row.status)} · ${row.operation.kind==='weekly_limit_reset'?'批量重置 7 天限额':row.operation.kind==='key_renewal'?(row.operation.target==='members'?'批量续期key':'Key续期'):row.operation.enabled?'恢复员工':'停用员工'} · ${fmt(row.members)} 人</p>${button('access-batch-open','查看固定目标与结果','secondary',row.id)}</article>`).join('')||empty('暂无记录')}<div class="pager">${before?button('access-history','返回最新','secondary'):''}${result.has_more?button('access-history','更早一页','secondary',result.before):''}${pageSizeControl('access-history',dialogPageSize('access-history'))}</div>`;}catch(error){if(typeCurrent(view))$('#access-history-content').textContent=error.message;}
 }
 
 function testSubscriptionOptions(directory){
@@ -3964,7 +4448,7 @@ async function checkKey(){
    if(result.status!=='fulfilled'||!Array.isArray(result.value?.data))continue;
    const route=entries[index][0];
    for(const row of result.value.data){
-    if(!platformModelEnabled(row.id)||!(route==='platform'?visiblePlatformModel(row.id):visibleCodexModel(row.id))||!row.id||row.id==='codex'||allowed.some(item=>item.id===row.id))continue;
+    if(!(route==='responses'&&row.owned_by==='external_api')&&(!platformModelEnabled(row.id)||!(route==='platform'?visiblePlatformModel(row.id):visibleCodexModel(row.id)))||!row.id||row.id==='codex'||allowed.some(item=>item.id===row.id))continue;
     allowed.push({id:row.id,route});
    }
   }
@@ -4038,6 +4522,7 @@ document.addEventListener('click',async e=>{
     if(managementSecretPending&&(action==='close'||action.startsWith('department-')))return toast('请等待管理 Key 生成完成');
     if(action.startsWith('department-'))return await departmentAction(action,identifier);
     if(action==='account-reset-credit')return await openResetCredit(identifier);
+    if(action==='file-routing-settings')return openFileRoutingSettings();
     if(action==='company-pool-add')return openCompanyPoolCreation();
     const editablePublic=companyAccountActions.has(action)&&companyPoolAccount(identifier)||
       companyPackageActions.has(action)&&companyPackageManagement();
@@ -4046,6 +4531,7 @@ document.addEventListener('click',async e=>{
     if(action==='download-codex-setup'){el.disabled=true;return await downloadCodexSetup(identifier);}
     if(action==='download-platform-guide')return downloadPlatformGuide();
     if(action==='platform-access')return openPlatformAccess();
+    if(action==='pool-key-settings')return openPoolKeySettings();
     if(action==='gemini-pool-weights')return openGeminiPoolWeights();
     if(action==='account-pool-settings')return openAccountPoolSettings();
     if(action==='session-counts-retry'){
@@ -4064,6 +4550,8 @@ document.addEventListener('click',async e=>{
     if(action==='requests-reload')return await loadRequests();
     if(action==='requests-page'){if(requestsLoading||!requestsData)return;const page=Number(identifier),p=requestsData.pagination,hasNext=p.nextCursor===undefined?p.page<p.totalPages:!!p.nextCursor;if(!Number.isInteger(page)||page<1||page>p.page&&(page!==p.page+1||!hasNext))return;requestsFilters.page=page;return await loadRequests('',{preservePage:true,pageTurn:true});}
     if(action==='record-view'){if(!['sessions','usage','requests',...(canReadUsageTypes()?['types']:[]),...(canManageRecordingPage()&&state?.capabilities?.recordingHistory?['recordings']:[])].includes(identifier))return;if(identifier==='sessions')return setTab('sessions');if(identifier==='requests'&&companyOverview())requestStatisticsTab='list';if(tab!=='requests'){recordView=identifier;return setTab('requests');}if(dialogNeedsCleanup||dialogOpen())close();navigationVersion++;stopRecordingPage();stopTypeStatistics();stopPeople();stopRequestReads();recordView=identifier;reconcilePageReadDependencies();syncPageReadFeedback();historyVersion++;historyLoading=false;requestsVersion++;requestsLoading=false;if(identifier==='recordings')resetRecordingPage();render();if(identifier==='recordings')return;if(identifier==='types'){void loadTypeCatalog();return await loadTypeStatistics();}if(identifier==='requests'&&state?.capabilities?.typeStatistics)void loadTypeCatalog();if(identifier==='requests')return await loadRequests('',{preservePage:true});if(identifier==='usage'&&pagedPeople())return await loadKeyUsage();return;}
+    if(action==='trend-period'){trendPeriod=identifier==='30'?30:60;render();document.querySelector('[data-action="trend-period"][aria-pressed="true"]')?.focus?.();return;}
+    if(action==='trend-retry'){if(currentTrend())trendRead.revision=-1;refreshOverviewMetrics();return;}
     if(action==='overview-quota-retry')return await loadOverviewQuota({retry:true});
     if(action==='overview-counts-retry'){overviewCountsKey='';return await loadOverviewCounts();}
     if(action==='overview-cost-retry'){overviewCostKey='';return await loadOverviewCost();}
@@ -4079,7 +4567,7 @@ document.addEventListener('click',async e=>{
     if(action==='nightly-history'){modal('<h2>定时批次</h2><p>正在读取…</p>',true);const version=dialogVersion,epoch=authEpoch,r=await api('/api/admin/history/nightly/'+identifier);if(admin&&epoch===authEpoch&&version===dialogVersion&&dialogOpen())$('#modal-content').innerHTML=nightlyHistory(r);return;}
     if(action==='usage-help')return downloadPlatformGuide();
     if(action==='close')return close();if(action.startsWith('go-'))return setTab(action.slice(3));
-    if(tab==='members'&&membersRefreshStale&&['members-toggle-select','members-select-page','members-select-all','members-configure-selected','members-configure-type','members-access-enable','members-access-disable','members-renew-keys'].includes(action))return;
+    if(tab==='members'&&membersRefreshStale&&['members-toggle-select','members-select-page','members-select-all','members-configure-selected','members-configure-type','members-access-enable','members-access-disable','members-renew-keys','members-reset-weekly-limits'].includes(action))return;
     if(action==='members-toggle-select'){if(membersLoading)return;const row=membersData?.rows.find(row=>row.id===identifier);if(!row)return;if(memberSelection.has(identifier))memberSelection.delete(identifier);else memberSelection.set(identifier,{id:row.id,access_version:row.access_version,usage_type_version:row.usage_type_version,defaults_version:row.defaults_version});render();return;}
     if(action==='members-reload')return loadMembers();
     if(action==='members-page'){if(membersLoading)return;const page=Number(identifier);if(!Number.isInteger(page)||page<1||page>(membersData?.pagination.totalPages||1))return;memberFilters.page=page;return loadMembers();}
@@ -4126,6 +4614,7 @@ document.addEventListener('click',async e=>{
     if(action==='key-renew-select'){const key=knownKey(identifier);if(!key)return;keyRenewalSelection.has(identifier)?keyRenewalSelection.delete(identifier):keyRenewalSelection.set(identifier,{id:key.id,access_version:key.access_version,model_policy_version:key.model_policy_version});return renderMemberDetail(key.member_id);}
     if(action==='keys-clear-selection'){keyRenewalSelection.clear();if(memberDetailData?.member)return renderMemberDetail(memberDetailData.member.id);return;}
     if(action==='members-renew-keys')return previewKeyRenewal(true);
+    if(action==='members-reset-weekly-limits')return previewWeeklyLimitReset();
     if(action==='keys-renew-selected')return previewKeyRenewal();
     if(action==='access-history')return openAccessHistory(identifier);
     if(action==='access-batch-open')return openAccessBatch(identifier);
@@ -4167,7 +4656,7 @@ document.addEventListener('click',async e=>{
     if(action==='recording-retention-refresh')return loadRecordingRetention(recordingRetentionView);
     if(action==='recording-retention-repreview'){const view=recordingRetentionView;if(recordingDialogCurrent(view))return openRecordingRetention(view.plan.days);return;}
     if(action==='account-pool-list'){
-      if(tab!=='accounts'||!['openai','google','keys'].includes(identifier)||identifier===accountPoolFilters.list)return;
+      if(tab!=='accounts'||!accountPoolTabs().some(([id])=>id===identifier)||identifier===accountPoolFilters.list)return;
       accountPoolFilters={...accountPoolFilters,list:identifier,q:'',package:'',status:'',quota:'',issue:'',page:1};
       render();return;
     }
@@ -4216,7 +4705,7 @@ document.addEventListener('click',async e=>{
       const memberDepartment=departmentView,first=weekly[0];
       const snapshot={confirmation:extraNonce(),expected_version:member.usage_limits.version,next_reset_at:first.next_reset_at,previous_reset_at:first.previous_reset_at};
       return formModal('重置 7 天限额',esc(member.name),
-        `<p>${weekly.map(rule=>esc(memberLimitRuleLabel(rule))+' 将恢复至 '+referenceMoney(Number(rule.limit_usd))).join('<br>')}</p><p>下次自动重置：${esc(beijingDate(first.next_reset_at))}（北京时间）。参考用量保留原值。新结算从恢复后的余额扣减，部门额度继续滚动计算。</p>`,async (_,current)=>{
+        `<p>${weekly.map(rule=>esc(memberLimitRuleLabel(rule))+' 将恢复至 '+referenceMoney(Number(rule.limit_usd))).join('<br>')}</p><p>下次自动重置为执行时间的 7 天后。参考用量保留原值。新结算从恢复后的余额扣减，部门额度继续滚动计算。</p>`,async (_,current)=>{
           if(!canResetMemberReferenceUsage()||departmentView!==memberDepartment)return;
           await api('/api/admin/members/'+encodeURIComponent(identifier)+'/usage-limits/reset','POST',snapshot);
           if(!current())return;
@@ -4238,8 +4727,8 @@ document.addEventListener('click',async e=>{
     if(action==='use-secret'){setTestKey($('#new-secret').textContent);close();connectionView='test';setTab('playground');return;}
     if(action==='ips'||action==='key-ips'){const epoch=authEpoch,view=dialogVersion,key=action==='key-ips'?knownKey(identifier):null;const rows=await api('/api/admin/ips?member='+(key?key.member_id:identifier)+(key?'&key='+key.id:''));if(!admin||epoch!==authEpoch||view!==dialogVersion)return;return modal(`<h2>${key?'此 Key 的':'员工全部 Key 的'}来源 IP</h2><p class="hint">IP 数量不等于设备数。本机测试通常显示 127.0.0.1。</p>${rows.length?rows.map(r=>`<div class="mini-row"><div><strong class="mono">${esc(r.ip)}</strong><small>首次 ${date(r.first_seen)}<br>最近 ${date(r.last_seen)}<br>${esc(r.agent)}</small></div><span>${r.requests} 次</span></div>`).join(''):empty('暂无记录')}<div class="dialog-actions">${button('close','关闭','primary')}</div>`);}
     if(action==='routing-weights')return openSubscriptionWeights();
+    if(action==='cny-estimate')return await openCnyEstimate();
     if(action==='company-pool-weights')return openSubscriptionWeights({companyPool:true});
-    if(action==='api-weights')return openApiWeights(identifier);
     if(action==='routing-auto'||action==='company-pool-routing-auto'){
       const companyPool=action==='company-pool-routing-auto';
       if(companyPool&&!companyPoolAvailable())return;
@@ -4306,18 +4795,19 @@ document.addEventListener('click',async e=>{
       return openAccountManagement(identifier);
     }
     if(action==='create-account'){
-      formModal('添加账户','',`<label>接入类型<select name="auth_mode" id="new-account-auth" required>${accountEntryOptions()}</select></label><label>账号名称<input name="name" required maxlength="60"></label><fieldset id="new-subscription-fields"></fieldset><fieldset id="new-api-fields">${apiUsageScopeControl()}<label>官方API Key<input id="new-api-key" name="api_key" type="password" autocomplete="new-password" maxlength="4096"></label><p class="hint">默认占比为0，可在“负载均衡”中调整。</p></fieldset>`,async f=>{
-        const mode=f.get('auth_mode');if(mode==='platform'){await api('/api/admin/platform/accounts','POST',{name:f.get('name'),provider:'gemini'});close();await refresh();toast('平台账号已创建，请完成官方登录或检查连接');return;}await api('/api/admin/accounts','POST',{name:f.get('name'),auth_mode:mode,kind:'codex',...(mode==='openai_api'?{api_key:f.get('api_key'),api_weight:0,...apiUsageScopeFields(f)}:{})});close();await refresh();toast(mode==='openai_api'?'已保存，请检查连接并设置分配占比':'账号已创建，请完成官方登录');
-      });const showType=mode=>{for(const [id,type] of [['new-api-fields','openai_api'],['new-subscription-fields','subscription']]){const field=$('#'+id);field.classList.toggle('hidden',mode!==type);field.disabled=mode!==type;}$('#new-api-key').required=mode==='openai_api';};$('#new-account-auth').onchange=e=>showType(e.target.value);showType($('#new-account-auth').value||(platformEnabled('openai')?'subscription':'platform'));return;
+      if(groupedAccountPools())return openGroupedAccountCreation(false);
+      formModal('添加账户','',`<label>接入类型<select name="auth_mode" id="new-account-auth" required>${accountEntryOptions()}</select></label><label>账号名称<input name="name" required maxlength="60"></label><fieldset id="new-subscription-fields"></fieldset><fieldset id="new-api-fields">${externalUrlControl()}${apiUsageScopeControl()}<label>官方API Key<input id="new-api-key" name="api_key" type="password" autocomplete="new-password" maxlength="4096"></label><p class="hint">默认占比为0，可在“负载均衡”中调整。</p></fieldset>`,async f=>{
+        const mode=f.get('auth_mode');if(mode==='platform'){await api('/api/admin/platform/accounts','POST',{name:f.get('name'),provider:'gemini'});close();await refresh();toast('平台账号已创建，请完成官方登录或检查连接');return;}await api('/api/admin/accounts','POST',{name:f.get('name'),auth_mode:mode,kind:'codex',...(isApiEntry(mode)?apiEntryPayload(f,mode):{})});close();await refresh();toast(mode==='openai_api'?'已保存，请检查连接并设置分配占比':'账号已创建，请完成官方登录');
+      });const showType=mode=>{for(const [id,type] of [['new-api-fields','openai_api'],['new-subscription-fields','subscription']]){const field=$('#'+id);const active=type===(isApiEntry(mode)?'openai_api':mode);field.classList.toggle('hidden',!active);field.disabled=!active;}$('#new-api-key').required=isApiEntry(mode);syncExternalUrl(mode);};$('#new-account-auth').onchange=e=>showType(e.target.value);showType($('#new-account-auth').value||(platformEnabled('openai')?'subscription':'platform'));return;
     }
     if(action==='api-account-settings'){
       let a=state.accounts.find(x=>x.id===identifier);if(!apiAccount(a))return;
-      if(state.capabilities?.apiAccountScope&&!Number.isSafeInteger(a.api_scope_version)){
+      if(state.capabilities?.externalApi||state.capabilities?.apiAccountScope&&!Number.isSafeInteger(a.api_scope_version)){
         modal('<h2>API 账号设置</h2>'+loadingRegion('',true,'正在读取账号设置…'),true);const epoch=authEpoch,version=dialogVersion,scope=departmentView;
         try{const value=await api('/api/admin/accounts/'+identifier);if(!admin||epoch!==authEpoch||version!==dialogVersion||scope!==departmentView)return;a={...a,...value};}
         catch(error){if(admin&&epoch===authEpoch&&version===dialogVersion&&scope===departmentView)modal(`<h2>API 账号设置</h2><p class="notice warn">${esc(error.message)}</p><div class="actions">${button('api-account-settings','重试','primary',identifier)}${button('manage-account','返回','secondary',identifier)}</div>`);return;}
       }
-      return formModal('API 账号设置','',`${apiUsageScopeControl(a)}<label>新官方 Key<input name="api_key" type="password" autocomplete="new-password" maxlength="4096" placeholder="留空保持不变"></label>`,async (f,formCurrent)=>{const key=f.get('api_key').trim(),body={...apiUsageScopeFields(f,a),...(key?{api_key:key}:{})};if(!Object.keys(body).length)return;await api('/api/admin/accounts/'+identifier,'PATCH',body);if(!formCurrent())return;await refresh();if(!formCurrent())return;openAccountManagement(identifier);toast(key?'已保存，请检查连接':'使用范围已保存');},{cancelAction:'manage-account',cancelId:identifier});
+      return formModal('API 账号设置','',`<label>名称<input name="name" maxlength="60" required value="${esc(a.name)}"></label>${apiUsageScopeControl(a)}${groupedAccountPools()&&a.base_url&&!a.official_key?providerFamilyControl(a):''}${a.base_url&&!a.official_key?'<label>服务地址（Base URL）<input type="url" name="base_url" required value="'+esc(a.base_url)+'"></label>'+externalProtocolControl(a.external_protocol):''}<label>新 API Key<input name="api_key" type="password" autocomplete="new-password" maxlength="4096" placeholder="留空保持不变"></label>`,async (f,formCurrent)=>{const key=f.get('api_key').trim(),newName=(f.get('name')??a.name).trim(),scope=apiUsageScopeFields(f,a),body={...(scope.api_usage_scope!==a.api_usage_scope?scope:{}),...(newName!==a.name?{name:newName}:{}),...(a.base_url&&!a.official_key&&a.base_url!==f.get('base_url')?{base_url:f.get('base_url')}:{}),...(a.base_url&&!a.official_key&&f.get('provider_family')&&f.get('provider_family')!==accountProvider(a)?{provider_family:f.get('provider_family')}:{}),...(a.base_url&&f.get('external_protocol')&&f.get('external_protocol')!==(a.external_protocol||'responses')?{external_protocol:f.get('external_protocol')}:{}),...(key?{api_key:key}:{})};if(!Object.keys(body).length)return;await api('/api/admin/accounts/'+identifier,'PATCH',body);if(!formCurrent())return;await refresh();if(!formCurrent())return;openAccountManagement(identifier);toast(key?'已保存，请检查连接':'已保存');},{cancelAction:'manage-account',cancelId:identifier});
     }
     if(action==='fixed-member-search'||action==='fixed-member-page'){const view=fixedMemberChoice;if(!view||!typeCurrent(view)||view.busy)return;return (view.load??openPagedFixedSession)(view.accountId,action==='fixed-member-search'?$('#fixed-member-search').value:view.q,action==='fixed-member-search'?1:Number(identifier));}
     if(action==='subscription-owner')return openSubscriptionOwner(identifier);
@@ -4388,6 +4878,7 @@ document.addEventListener('click',async e=>{
       const message={verified:account?.enabled?'官方订阅登录已验证':'官方订阅登录已验证，账号仍停用',
         rejected:'登录已失效，请重新登录',not_logged_in:'未检测到订阅登录，请先登录',
         unverified:'暂时无法确认官方订阅登录，请重试'}[result.login_status];
+      if(result.verified_responses_model)return toast('API 认证与 '+(result.external_protocol==='messages'?'Messages':'Responses')+' 流式调用通过，验证模型 '+result.verified_responses_model);
       return toast(message??(result.ready?(apiAccount(account)?'官方Key认证检查通过；余额仍请在官方核对':'已检测到本地订阅登录'):'未检测到订阅登录'));
     }
     if(action==='remove-account'){const account=state.accounts.find(x=>x.id===identifier);if(!account)return;

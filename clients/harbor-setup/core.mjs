@@ -106,6 +106,26 @@ export function wrapImageMcp(image,{wrapperPath,nodePath,baseUrl,localTokenEnv})
  image.command=nodePath;image.args=[wrapperPath];image.env={...image.env,HARBOR_BASE_URL:baseUrl};delete image.env.HARBOR_API_KEY;
  image.env_vars=[...new Set([...(image.env_vars||[]).filter(v=>v!=='HARBOR_API_KEY'),...(localTokenEnv?[localTokenEnv]:[])])];
 }
+export async function installImageMcp(parsed,{dir,home,root,conn,auth}){
+  // Supply the managed image tool on a fresh install and retain custom launch settings.
+  parsed.mcp_servers??={};
+  const managedLaunch={command:process.execPath,args:[path.join(dir,'image-mcp.mjs')],workspaceFromClient:true};
+  const existing=parsed.mcp_servers.harbor_image;
+  const image=existing??(parsed.mcp_servers.harbor_image={command:managedLaunch.command,args:managedLaunch.args});
+  image.tool_timeout_sec??=600;
+   if(typeof image.command!=='string'||!Array.isArray(image.args)||image.args.some(a=>typeof a!=='string'))throw Error('现有图片 MCP 配置不完整，原配置未修改');
+   let launch=existing?{command:image.command,args:image.args}:managedLaunch;
+   const previous=image.args[0];
+   if(typeof previous==='string'&&path.basename(previous)==='image-wrapper.mjs'&&path.dirname(path.dirname(path.resolve(previous)))===path.join(home,'harbor-setup')){
+    const saved=JSON.parse(await readFile(path.join(path.dirname(previous),'image-settings.json'),'utf8'));
+    if(typeof saved.command!=='string'||!Array.isArray(saved.args)||saved.args.some(a=>typeof a!=='string'))throw Error('旧图片 MCP 启动信息损坏，原配置未修改');launch=saved.workspaceFromClient===true?managedLaunch:{command:saved.command,args:saved.args};
+   }
+   if(launch.workspaceFromClient)await writeFile(path.join(dir,'image-mcp.mjs'),await readFile(path.join(root,'image-mcp.mjs')),{flag:'wx',mode:0o600});
+   const localTokenEnv=conn.localTokenEnv;
+   const saved={...launch,baseUrl:conn.baseUrl,auth,...(conn.device?{localTokenEnv}:{})};
+   await writeFile(path.join(dir,'image-settings.json'),JSON.stringify(saved),{flag:'wx',mode:0o600});await writeFile(path.join(dir,'image-wrapper.mjs'),await readFile(path.join(root,'image-wrapper.mjs')),{flag:'wx',mode:0o600});
+   wrapImageMcp(image,{nodePath:process.execPath,wrapperPath:path.join(dir,'image-wrapper.mjs'),baseUrl:conn.baseUrl,localTokenEnv:conn.device?localTokenEnv:undefined});
+  }
 export const digest=text=>createHash('sha256').update(text).digest('hex');
 async function safeFile(file){try{const s=await lstat(file);if(!s.isFile()||s.isSymbolicLink())throw Error('配置路径必须是普通文件');}catch(e){if(e.code!=='ENOENT')throw e;}}
 export async function loadOriginal(home){try{const stat=await lstat(home);if(!stat.isDirectory()||stat.isSymbolicLink())throw Error('CODEX_HOME 必须是普通目录');}catch(e){if(e.code!=='ENOENT')throw e;}const file=path.join(home,'config.toml');await safeFile(file);try{return await readFile(file,'utf8');}catch(e){if(e.code==='ENOENT')return '';throw e;}}
@@ -157,3 +177,24 @@ export async function restoreSetup(home,backup){
  }finally{await rm(temp,{force:true});}
 }
 export {parse,stringify};
+
+function quotaHookCommand(file){
+  const quote=value=>"'"+value.replaceAll("'",process.platform==='win32'?"''":"'\\''")+"'";
+  const args=quote(process.execPath)+' --disable-warning=ExperimentalWarning '+quote(file);
+  if(process.platform!=='win32')return args;
+  return 'powershell.exe -NoProfile -NonInteractive -EncodedCommand '+Buffer.from('& '+args,'utf16le').toString('base64');
+}
+export async function installQuotaHook(config,{dir,home,root,conn,auth}){
+  const script=path.join(dir,'quota-hook.mjs'),provider=config.model_providers[conn.providerId];
+  const settings={baseUrl:conn.baseUrl,remoteBase:conn.remoteBase,auth,headers:provider.http_headers??{},envHeaders:provider.env_http_headers??{}};
+  await writeFile(script,await readFile(path.join(root,'quota-hook.mjs')),{flag:'wx',mode:0o600});
+  await writeFile(path.join(dir,'quota-settings.json'),JSON.stringify(settings),{flag:'wx',mode:0o600});
+  config.hooks??={};
+  const groups=config.hooks.Stop??=[];
+  const previous=config.mcp_servers?.harbor_image?.args?.[0];
+  if(typeof previous==='string'&&path.basename(previous)==='image-wrapper.mjs'&&path.dirname(path.dirname(previous))===path.join(home,'harbor-setup')){
+    const old=quotaHookCommand(path.join(path.dirname(previous),'quota-hook.mjs'));
+    config.hooks.Stop=groups.map(group=>({...group,hooks:group.hooks.filter(handler=>handler.command!==old)})).filter(group=>group.hooks.length);
+  }
+  config.hooks.Stop.push({hooks:[{type:'command',command:quotaHookCommand(script),async:true,timeout:55}]});
+}

@@ -314,6 +314,26 @@ test('公司账号表每个官方身份只有一个管理入口，仅列出当�
  assert.match(teamKeys,/合成 API/);assert.doesNotMatch(teamKeys,/公司自有 Key/);
 });
 
+test('账号表分页前按类型、可用状态和自然名称分组排序',async()=>{
+ const page=await ui(()=>response({}));
+ const account=(id,name,fields={})=>({id,name,department_id:'department-company-pool',kind:'codex',auth_mode:'subscription',enabled:1,state:'ready',...fields});
+ const external={auth_mode:'openai_api',access_method:'external_api'};
+ const accounts=[
+   account('key-ten','Key 10',external),
+   account('subscription-off','A subscription',{enabled:0}),
+   account('key-block','A Key',{...external,route_block:'quota_exhausted'}),
+   account('key-two','Key 2',external),
+   account('subscription-on','Z subscription'),
+   account('key-official','B official',{auth_mode:'openai_api'}),
+ ];
+ page.run('admin=true;managementIdentity={role:"super_admin",company_management:true};departmentView="global";state='+JSON.stringify({accounts,capabilities:{companyPool:true,accountProviderGroups:true}}));
+ page.run("accountPoolFilters.list='openai';accountPoolFilters.pageSize=3;accountPoolFilters.page=1");
+ const visible=()=>[...page.run('packagePoolTable()').matchAll(/data-action="manage-account"[^>]*data-id="([^"]+)"/g)].map(m=>m[1]);
+ assert.deepEqual(visible(),['subscription-on','subscription-off','key-official']);
+ page.run('accountPoolFilters.page=2');
+ assert.deepEqual(visible(),['key-two','key-ten','key-block']);
+});
+
 test('同一官方身份使用当前账号管理，待核实重置卡保持绑定原操作账号',async()=>{
  const page=await ui(()=>response({}));
  const snapshot=[{id:'old',company_canonical_id:'primary',reset_credit:{status:'pending'}},{id:'primary',company_canonical_id:'primary'}];
@@ -348,4 +368,37 @@ test('公司公共池启用 Gemini 后可创建并从公司范围发起官方登
  await page.click('platform-login','company-gemini');
  assert.equal(page.calls.at(-1).path,'/api/admin/company-pool/accounts/company-gemini/platform/login');
  assert.match(page.node('#modal-content').innerHTML,/Gemini 官方订阅登录/);
+});
+
+test('总览同一快照呈现两张双轴图，切换粒度不重查，读取失败可重试且不跨团队',async()=>{
+ const start=Date.parse('2026-12-09T01:30:00+08:00'),end=start+604800000;
+ const point={requests:6,usd:'0.63',pending:0,success:5,from:end-5400000};
+ const data={view:'overview-trends',start,end,totals:{...point,requests:4857,usd:'499.06'},
+  daily:[{...point,from:start},point],hourly:[point,{...point,from:end-1800000}],
+  halfHourly:[point,{...point,from:end-3600000},{...point,from:end-1800000}],
+  quota:{window_end:end,used_usd:'499.06',limit_usd:'800',available_usd:'300.94'}};
+ let calls=0;
+ const page=await ui(path=>{
+  assert.match(path,/view=overview-trends/);
+  return response(++calls===1?{}:data);
+ });
+ page.run("admin=true;applyManagementIdentity({role:'department_admin',department_id:'department-a',department_name:'A'});tab='overview';state={accounts:[],members:[],daily:[],overviewCountsPending:true,capabilities:{departmentDailyQuota:true,overviewCost:true,overviewTrends:true}};render()");
+ await new Promise(setImmediate);
+ assert.match(page.node('#content').innerHTML,/统计更新失败/);
+ await page.click('trend-retry');await new Promise(setImmediate);
+ const html=()=>page.node('#content').innerHTML;
+ assert.equal((html().match(/class="trend-plot"/g)||[]).length,2);
+ assert.match(html(),/4,857/);assert.match(html(),/剩余 \$300.94/);
+ assert.match(html(),/今日趋势/);assert.match(html(),/今日 <b>\$0.63/);
+ assert.match(html(),/今日 <b>6 次/);
+ assert.match(html(),/trend-partial/);
+ assert.match(html(),/更新于 12\/16 01:30/);
+ assert.doesNotMatch(html(),/虚线|stroke-dasharray/);
+ assert.doesNotMatch(html(),/NaN|undefined/);
+ await page.click('trend-period','30');
+ assert.match(html(),/data-id="30" aria-pressed="true"/);
+ assert.equal((html().match(/class="trend-point"/g)||[]).length,5);
+ assert.equal(calls,2);
+ page.run("departmentView='department-b'");
+ assert.equal(page.run('currentTrend()'),null);
 });

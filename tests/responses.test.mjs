@@ -5,10 +5,11 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createGateway} from '../server.mjs';
 import {Store} from '../store.mjs';
-import {createResponsesTransport,validateResponses} from '../responses.mjs';
+import {createOversizedRetryCache} from '../upstream-http.mjs';
+import {createAnthropicMessagesTransport,createResponsesTransport,validateResponses} from '../responses.mjs';
 const model='fixture-model';
 const output={type:'function_call',id:'fc_fixture',call_id:'call_fixture',name:'read_file',arguments:'{"path":"fixture.txt"}',status:'completed'};
-const complete=(items=[output])=>({type:'response.completed',response:{id:'resp_fixture',object:'response',status:'completed',model,output:items,usage:{input_tokens:80,output_tokens:10,input_tokens_details:{cached_tokens:20}}}});
+const complete=(items=[output],id='resp_fixture')=>({type:'response.completed',response:{id,object:'response',status:'completed',model,output:items,usage:{input_tokens:80,output_tokens:10,input_tokens_details:{cached_tokens:20}}}});
 const frame=e=>'event: '+e.type+'\ndata: '+JSON.stringify(e)+'\n\n';
 const eventStream=events=>new Response(events.map(frame).join(''),{headers:{'Content-Type':'text/event-stream'}});
 function fixtureTransport(responder){
@@ -77,7 +78,7 @@ test('Responses preserves function calls, replayed results, metadata and scoped 
 });
 test('SSE is incremental and accounting finishes before completed is exposed',async t=>{
  let release;const gate=new Promise(r=>release=r);
- const app=await setup(t,()=>new Response(new ReadableStream({async start(c){c.enqueue(Buffer.from(frame({type:'response.created',response:{id:'r'}})));await gate;c.enqueue(Buffer.from(frame(complete())));c.close();}}),{headers:{'Content-Type':'text/event-stream'}}));
+ const app=await setup(t,()=>new Response(new ReadableStream({async start(c){c.enqueue(Buffer.from(frame({type:'response.created',response:{id:'resp_fixture'}})));await gate;c.enqueue(Buffer.from(frame(complete())));c.close();}}),{headers:{'Content-Type':'text/event-stream'}}));
  const m=app.member();const r=await app.send(m,{stream:true});assert.equal(r.status,200);const reader=r.body.getReader();const first=await reader.read();assert.match(new TextDecoder().decode(first.value),/response.created/);assert.equal(app.store.get('SELECT status FROM requests').status,'running');release();let tail='';while(true){const x=await reader.read();if(x.done)break;tail+=new TextDecoder().decode(x.value);}assert.match(tail,/response.completed/);assert.equal(app.store.get('SELECT status FROM requests').status,'ok');
 });
 test('protocol validation rejects unsupported transport modes; model names are routed to the upstream',async t=>{
@@ -205,7 +206,7 @@ test('five SSE conversations all begin streaming before any conversation complet
   const n=Number(JSON.parse(options.body).input[0].content);
   return new Response(new ReadableStream({start(c){
    c.enqueue(Buffer.from(frame({type:'response.created',response:{id:'stream-'+n}})));
-   let done=false;releases[n]=()=>{if(done)return;done=true;c.enqueue(Buffer.from(frame({type:'response.output_text.delta',delta:'output-'+n})+frame(complete())));c.close();};
+   let done=false;releases[n]=()=>{if(done)return;done=true;c.enqueue(Buffer.from(frame({type:'response.output_text.delta',delta:'output-'+n})+frame(complete([output],'stream-'+n))));c.close();};
   }}),{headers:{'Content-Type':'text/event-stream'}});
  }),m=app.member();
  try{
@@ -257,6 +258,42 @@ test('large upstream SSE events are forwarded without the old 8MiB ceiling',asyn
  const result=await transport.run({binary:'unused',home:'fixture',payload:validateResponses({model,input:[]}),sessionId:'fixture',onEvent:async e=>events.push(e)});
  assert.equal(events[0].delta.length,text.length);assert.equal(result.input,80);
 });
+test('Claude rate limits carry only a valid upstream Retry-After',async()=>{
+ for(const [header,retryAfter] of [['7','7'],['invalid',undefined]]){
+  const transport=createAnthropicMessagesTransport({
+   credentials:async()=>({baseUrl:'https://synthetic.example/v1',token:'synthetic-only'}),
+   fetchImpl:async()=>Response.json({error:{type:'rate_limit_error'}},{status:429,headers:{'retry-after':header}})
+  });
+  await assert.rejects(transport.run({home:'fixture',payload:{model}}),{status:429,code:'upstream_rate_limit',retryAfter,upstreamHttpStatus:429});
+ }
+});
+test('recent upstream 413 applies only to the exact payload and expires',()=>{
+ let at=0;
+ const cache=createOversizedRetryCache({clock:()=>at});
+ cache.record('session-a','same length');
+ assert.equal(cache.matches('session-a','same length'),true);
+ assert.equal(cache.matches('session-a','same longer'),false);
+ assert.equal(cache.matches('session-b','same length'),false);
+ at=60000;
+ cache.record('session-a','same longer');
+ assert.equal(cache.matches('session-a','same length'),true);
+ assert.equal(cache.matches('session-a','same longer'),true);
+ at=120000;
+ assert.equal(cache.matches('session-a','same length'),false);
+ assert.equal(cache.matches('session-a','same longer'),true);
+ at=180000;
+ assert.equal(cache.matches('session-a','same longer'),false);
+});
+
+test('413 retry capacity is shared across scopes and counts individual payloads',()=>{
+ const cache=createOversizedRetryCache();
+ for(let index=0;index<256;index++)cache.record('session-a',String(index));
+ cache.record('session-b','next');
+ assert.equal(cache.matches('session-a','0'),false);
+ assert.equal(cache.matches('session-a','1'),true);
+ assert.equal(cache.matches('session-a','255'),true);
+ assert.equal(cache.matches('session-b','next'),true);
+});
 test('upstream 413 remains distinguishable from authentication and network failure',async t=>{
  const app=await setup(t,()=>new Response('fixture-private-error',{status:413})),m=app.member();const r=await app.send(m);
  assert.equal(r.status,413);const b=await r.json();assert.equal(b.error.type,'upstream_payload_too_large');assert.ok(!JSON.stringify(b).includes('fixture-private-error'));
@@ -298,8 +335,8 @@ for(const stream of [false,true])test('overload '+(stream?'after SSE starts':'be
  const error={code:'server_is_overloaded',type:'service_unavailable_error',message:'fixture-private-overload'};
  const app=await setup(t,()=>eventStream([...(stream?[{type:'response.output_text.delta',delta:'synthetic partial output'}]:[]),{...error,type:'error'},{type:'response.failed',response:{status:'failed',error}}])),m=app.member();
  const response=await app.send(m,{stream}),text=await response.text();assert.equal(response.status,stream?200:503);
- assert.match(text,/upstream_overloaded/);assert.match(text,/上游服务当前过载，请稍后重试/);assert.doesNotMatch(text,/fixture-private-overload|server_is_overloaded|service_unavailable_error|upstream_incomplete/);
- if(stream){const events=text.split('\n').filter(line=>line.startsWith('data: ')).map(line=>JSON.parse(line.slice(6)));assert.equal(events[0].type,'response.output_text.delta');assert.deepEqual(events.at(-1),{type:'error',error:{type:'upstream_overloaded',message:'上游服务当前过载，请稍后重试'}});}
+ assert.match(text,/server_is_overloaded/);assert.match(text,/上游服务当前过载，请稍后重试/);assert.doesNotMatch(text,/fixture-private-overload|upstream_overloaded|service_unavailable_error|upstream_incomplete/);
+ if(stream){const events=text.split('\n').filter(line=>line.startsWith('data: ')).map(line=>JSON.parse(line.slice(6)));assert.equal(events[0].type,'response.output_text.delta');assert.deepEqual(events.at(-1),{type:'error',error:{type:'server_is_overloaded',message:'上游服务当前过载，请稍后重试'}});}
  assert.equal(app.calls.length,1);assert.equal(JSON.parse(app.calls[0].options.body).model,model);
  const account=app.store.get('SELECT state,last_error,route_block FROM accounts');assert.equal(account.state,'ready');assert.equal(account.last_error,null);assert.equal(account.route_block,null);
  const request=app.store.get('SELECT status,error FROM requests');assert.equal(request.status,'unknown');assert.equal(request.error,'上游服务当前过载，请稍后重试');assert.equal(app.store.get('SELECT unmetered FROM keys').unmetered,1);

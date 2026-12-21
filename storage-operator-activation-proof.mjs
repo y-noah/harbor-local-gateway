@@ -7,7 +7,7 @@ import {withVerifiedStorageOperatorBaseline,revalidateStorageOperatorBaseline,st
 import {withPendingStorageOperatorBackup,inspectPendingStorageOperatorBackup} from './storage-operator-backup-binding.mjs';
 import {createPendingPostgresBackupContext,closePostgresBackupContext,postgresBackupContext,verifyPostgresBackupPendingBinding} from './postgres-backup-context.mjs';
 import {verifyPostgresBackup} from './postgres-backup.mjs';
-import {backupMachineIdentity} from './postgres-backup-handoff.mjs';
+import {backupMachineIdentity} from './postgres-backup-handoff-files.mjs';
 import {verifyStorageReceiverApplicationAttestation} from './storage-receiver-application-attestation.mjs';
 import {validateStorageActivationFacts} from './storage-activation-receipt.mjs';
 import {PostgresStore} from './postgres-store.mjs';

@@ -1,6 +1,8 @@
+import {apiSettings,validateApiConfiguration} from './configuration-api-policy.mjs';
 import {companyPoolDepartmentId} from './department-access.mjs';
 import {subscriptionOwnersSetting} from './postgres-subscription-owners.mjs';
 import {platformAccessSetting,validPlatformAccess} from './platform-access.mjs';
+import {coefficientSetting,validPlanCoefficientOverrides} from './codex-plan-coefficients.mjs';
 import {createHash,createCipheriv,createDecipheriv,randomBytes,randomUUID} from 'node:crypto';
 import {lstat,readFile,writeFile,link,unlink,open,opendir} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
@@ -19,8 +21,9 @@ export const configurationTables=Object.freeze({
  member_types:fields('id code name description enabled version default_version updated department_id'),
  member_type_templates:fields('type_id version created allowed_models usage_limits department_id'),
  members:fields('id name quota enabled created removed_at usage_limits usage_limits_version usage_type_id usage_type_version default_models default_models_set defaults_version configuration_source access_version device_mode device_policy_version department_id'),
- keys:fields('id member_id digest prefix expires enabled created secret_cipher allowed_models model_policy_version quota removed_at model_source access_version device_ids device_policy_version consumption_policy consumption_policy_version department_id'),
- accounts:fields('id name kind enabled auth_mode api_weight api_secret_cipher api_secret_digest token_budget tokens_per_percent platform_config platform_models route_epoch quota_identity_epoch department_id'),
+ keys:fields('id member_id digest prefix expires enabled created secret_cipher allowed_models model_policy_version quota removed_at model_source access_version device_ids device_policy_version consumption_policy consumption_policy_version department_id api_department_first'),
+ accounts:fields('id name kind enabled auth_mode api_weight api_secret_cipher api_secret_digest token_budget tokens_per_percent platform_config platform_models route_epoch quota_identity_epoch department_id external_api_base_url'),
+ api_key_budgets:fields('account_id limit_atoms changed_at'),
  company_pool_account_grants:fields('account_id department_id identity_epoch enabled version updated_at'),
  department_admin_keys:fields('id department_id digest prefix label enabled version created revoked_at'),
  department_admin_key_secrets:fields('department_id key_id secret_cipher secret_digest'),
@@ -33,12 +36,12 @@ export const configurationTables=Object.freeze({
  device_credentials:fields('fingerprint device_id generation certificate issued expires revoked department_id'),
 });
 const dedicatedApiSetting='routing.dedicated-api-key';
-const settingNames=[platformAccessSetting,dedicatedApiSetting,subscriptionOwnersSetting,'pricing.state','pricing.settings','pricing.official','device.instance_scope','balancing','routing_strategy','routing_weights','routing_weights.gemini','api_account_scope','transfer_schedule','account_package_policy','extra_usage_policy','handoff_policy','request_handoff_policy',...companyCredentialSettings,'quota.daily-usd',
+const settingNames=[...apiSettings,platformAccessSetting,coefficientSetting,dedicatedApiSetting,subscriptionOwnersSetting,'pricing.state','pricing.settings','pricing.official','device.instance_scope','balancing','routing_strategy','routing_weights','routing_weights.gemini','api_account_scope','transfer_schedule','account_package_policy','extra_usage_policy','handoff_policy','request_handoff_policy',...companyCredentialSettings,'quota.daily-usd',
  'routing.company-pool-policy','routing.company-pool-allocation','recording.retention','recording.retention.company'];
 const accountSettingPattern=/^(?:subscription_monthly_usd|account_auto_extra):[a-zA-Z0-9-]{1,100}$/;
 const allowedSetting=name=>settingNames.includes(name)||accountSettingPattern.test(name);
 const materialRole=role=>['application_key','admin_settings','device_ca_certificate','device_ca_key','device_server_certificate','device_server_key'].includes(role)||/^codex_auth:[a-zA-Z0-9-]{1,100}$/.test(role);
-const primary={company_pool_account_grants:['account_id'],extra_usage_policy:['singleton'],account_extra_usage:['account_id'],gateway_settings:['name'],department_settings:['department_id','name'],member_type_templates:['type_id','version'],department_admin_key_secrets:['department_id','key_id'],account_package_versions:['template_id','version'],account_package_selections:['account_id'],device_credentials:['fingerprint']};
+export const configurationPrimaryKeys={api_key_budgets:['account_id'],company_pool_account_grants:['account_id'],extra_usage_policy:['singleton'],account_extra_usage:['account_id'],gateway_settings:['name'],department_settings:['department_id','name'],member_type_templates:['type_id','version'],department_admin_key_secrets:['department_id','key_id'],account_package_versions:['template_id','version'],account_package_selections:['account_id'],device_credentials:['fingerprint']};
 const digest=value=>createHash('sha256').update(value).digest('hex');
 const identifier=value=>typeof value==='string'&&/^[a-zA-Z0-9-]{1,100}$/.test(value);
 export async function configurationSchema(store){
@@ -113,7 +116,7 @@ export async function collectConfiguration(store,{dataDir,runtimeDir,maxRows=100
   const schema=await configurationSchema(store),tables={};
   const deferred=new Set(['pricing_versions','member_type_templates','account_package_versions']);
   const select=async(table,where='',args=[])=>{tables[table]=await store.all('SELECT '+schema[table].join(',')+' FROM harbor.'+table+where+' LIMIT $'+(args.length+1),...args,maxRows+1);if(tables[table].length>maxRows)fail('row_capacity');};
-  for(const table of Object.keys(schema)){if(deferred.has(table))continue;if(['gateway_settings','department_settings'].includes(table))await select(table,' WHERE name=ANY($1::text[]) OR name ~ $2',[settingNames,accountSettingPattern.source]);else{const where=table==='keys'?' WHERE removed_at IS NULL AND member_id IN (SELECT id FROM harbor.members WHERE removed_at IS NULL)':table==='employee_devices'?' WHERE member_id IN (SELECT id FROM harbor.members WHERE removed_at IS NULL)':table==='device_credentials'?' WHERE device_id IN (SELECT d.id FROM harbor.employee_devices d JOIN harbor.members m ON m.id=d.member_id WHERE m.removed_at IS NULL)':['company_pool_account_grants','account_extra_usage','account_package_selections'].includes(table)?' WHERE account_id IN (SELECT id FROM harbor.accounts WHERE removed_at IS NULL)':['accounts','members'].includes(table)?' WHERE removed_at IS NULL':'';await select(table,where);}}
+  for(const table of Object.keys(schema)){if(deferred.has(table))continue;if(['gateway_settings','department_settings'].includes(table))await select(table,' WHERE name=ANY($1::text[]) OR name ~ $2',[settingNames,accountSettingPattern.source]);else{const where=table==='keys'?' WHERE removed_at IS NULL AND member_id IN (SELECT id FROM harbor.members WHERE removed_at IS NULL)':table==='employee_devices'?' WHERE member_id IN (SELECT id FROM harbor.members WHERE removed_at IS NULL)':table==='device_credentials'?' WHERE device_id IN (SELECT d.id FROM harbor.employee_devices d JOIN harbor.members m ON m.id=d.member_id WHERE m.removed_at IS NULL)':['company_pool_account_grants','account_extra_usage','account_package_selections','api_key_budgets'].includes(table)?' WHERE account_id IN (SELECT id FROM harbor.accounts WHERE removed_at IS NULL)':['accounts','members'].includes(table)?' WHERE removed_at IS NULL':'';await select(table,where);}}
   const active=JSON.parse(tables.gateway_settings.find(row=>row.name==='pricing.state')?.value||'{}').active;
   if(schema.pricing_versions)await select('pricing_versions',' WHERE id=$1',[active??null]);
   if(schema.member_type_templates)await select('member_type_templates'," WHERE type_id || ':' || version::text=ANY($1::text[])",[[...requiredTypeVersions(tables)]]);
@@ -132,17 +135,18 @@ export async function collectConfiguration(store,{dataDir,runtimeDir,maxRows=100
   const materials=[],sourceDigests=new Map();let size=0;for(const [role,path] of Object.entries(sources)){if(!materialRole(role))fail('material_role');let bytes=await file(path,maxBytes);sourceDigests.set(role,digest(bytes));if(role==='admin_settings'){const value=JSON.parse(bytes.toString('utf8'));bytes=Buffer.from(JSON.stringify(Object.fromEntries(['port','codexBinary','claudeBinary','adminPasswordHash','adminCookieName','companyRecordingPermissions'].filter(key=>Object.hasOwn(value,key)).map(key=>[key,value[key]]))));}size+=bytes.length;if(size>maxBytes)fail('material_capacity');materials.push({role,bytes:bytes.toString('base64'),sha256:digest(bytes)});}
   if(materials.find(row=>row.role==='application_key')?.bytes.length!==44)fail('application_key');
   for(const row of materials)if(digest(await file(sources[row.role],maxBytes))!==sourceDigests.get(row.role))fail('material_changed');
-  const bundle={format:'harbor-configuration',version:1,created:Date.now(),schema,tables,materials,accountAuth};validateConfiguration(bundle,{maxRows,maxBytes});return bundle;
+  const bundle={format:'harbor-configuration',version:2,created:Date.now(),schema,tables,materials,accountAuth};validateConfiguration(bundle,{maxRows,maxBytes});return bundle;
  },{level:'REPEATABLE READ',readOnly:true});
 }
 export function validateConfiguration(bundle,{maxRows=10000,maxBytes=16*1024*1024}={}){
- if(!bundle||bundle.format!=='harbor-configuration'||bundle.version!==1||!Number.isSafeInteger(bundle.created)||!bundle.schema||!bundle.tables||!Array.isArray(bundle.materials)||Object.keys(bundle).some(key=>!['format','version','created','schema','tables','materials','accountAuth'].includes(key)))fail('format');
+ if(!bundle||bundle.format!=='harbor-configuration'||![1,2].includes(bundle.version)||!Number.isSafeInteger(bundle.created)||!bundle.schema||!bundle.tables||!Array.isArray(bundle.materials)||Object.keys(bundle).some(key=>!['format','version','created','schema','tables','materials','accountAuth'].includes(key)))fail('format');
  if(!['accounts','members','keys','gateway_settings'].every(table=>Array.isArray(bundle.tables[table])))fail('required_tables');
  if(canonical(Object.keys(bundle.schema).sort())!==canonical(Object.keys(bundle.tables).sort()))fail('table_set');
- for(const [table,rows] of Object.entries(bundle.tables)){const columns=bundle.schema[table];if(!configurationTables[table]||!Array.isArray(columns)||new Set(columns).size!==columns.length||columns.some(column=>!configurationTables[table].includes(column))||!Array.isArray(rows)||rows.length>maxRows)fail('table_invalid');const seen=new Set();for(const row of rows){if(!row||Array.isArray(row)||canonical(Object.keys(row).sort())!==canonical([...columns].sort()))fail('row_invalid');if(['id','member_id','account_id','department_id','type_id','key_id','template_id'].some(name=>row[name]!==undefined&&row[name]!==null&&!identifier(row[name])))fail('identifier');const key=canonical((primary[table]||['id']).map(name=>row[name]));if(seen.has(key))fail('row_duplicate');seen.add(key);}}
+ for(const [table,rows] of Object.entries(bundle.tables)){const columns=bundle.schema[table];if(!configurationTables[table]||!Array.isArray(columns)||new Set(columns).size!==columns.length||columns.some(column=>!configurationTables[table].includes(column))||!Array.isArray(rows)||rows.length>maxRows)fail('table_invalid');const seen=new Set();for(const row of rows){if(!row||Array.isArray(row)||canonical(Object.keys(row).sort())!==canonical([...columns].sort()))fail('row_invalid');if(['id','member_id','account_id','department_id','type_id','key_id','template_id'].some(name=>row[name]!==undefined&&row[name]!==null&&!identifier(row[name])))fail('identifier');const key=canonical((configurationPrimaryKeys[table]||['id']).map(name=>row[name]));if(seen.has(key))fail('row_duplicate');seen.add(key);}}
  let size=0;const roles=new Set();for(const material of bundle.materials){if(!material||Object.keys(material).some(key=>!['role','bytes','sha256'].includes(key))||typeof material.role!=='string'||!materialRole(material.role)||roles.has(material.role)||typeof material.bytes!=='string')fail('material_invalid');roles.add(material.role);const bytes=Buffer.from(material.bytes,'base64');if(bytes.toString('base64')!==material.bytes||digest(bytes)!==material.sha256)fail('material_digest');size+=bytes.length;}if(!roles.has('application_key')||Buffer.from(bundle.materials.find(row=>row.role==='application_key').bytes,'base64').length!==32)fail('application_key');
  if(!bundle.accountAuth||typeof bundle.accountAuth!=='object'||Array.isArray(bundle.accountAuth))fail('account_auth');
  for(const account of bundle.tables.accounts){if(account.auth_mode==='subscription'&&(!['included','absent'].includes(bundle.accountAuth[account.id])||roles.has('codex_auth:'+account.id)!==(bundle.accountAuth[account.id]==='included')))fail('account_auth');}
+ validateApiConfiguration(bundle);
  if(bundle.tables.department_settings?.some(row=>companyCredentialSettings.includes(row.name)))fail('setting_not_allowed');
  try{readCompanyCredentialSettings(bundle.tables.gateway_settings);}catch{fail('company_credentials');}
  const custodySetting=bundle.tables.gateway_settings.find(row=>row.name===companyAccountCustodySetting);
@@ -181,7 +185,7 @@ export function validateConfiguration(bundle,{maxRows=10000,maxBytes=16*1024*102
  references('keys','member_id','members');references('employee_devices','member_id','members');references('employee_devices','replaces_device_id','employee_devices',{optional:true});references('device_credentials','device_id','employee_devices');
  for(const table of ['members','keys','accounts','member_types','member_type_templates','department_settings','department_admin_keys','department_admin_key_secrets','account_extra_usage','account_package_templates','account_package_versions','account_package_selections','employee_devices','device_credentials'])references(table,'department_id','departments',{sameDepartment:false});
  references('member_type_templates','type_id','member_types');references('members','usage_type_id','member_types',{optional:true});references('department_admin_key_secrets','key_id','department_admin_keys');
- for(const table of ['company_pool_account_grants','account_extra_usage','account_package_selections'])references(table,'account_id','accounts');references('account_package_versions','template_id','account_package_templates');references('account_package_selections','template_id','account_package_templates',{optional:true});
+ for(const table of ['company_pool_account_grants','account_extra_usage','account_package_selections','api_key_budgets'])references(table,'account_id','accounts');references('account_package_versions','template_id','account_package_templates');references('account_package_selections','template_id','account_package_templates',{optional:true});
  const structured=value=>typeof value==='string'?JSON.parse(value):value;
  for(const device of bundle.tables.employee_devices||[]){for(const id of structured(device.allowed_key_ids)||[]){const key=bundle.tables.keys.find(row=>row.id===id);if(!key||key.member_id!==device.member_id)fail('device_reference');}}
  for(const key of bundle.tables.keys){for(const id of structured(key.device_ids)||[]){const device=(bundle.tables.employee_devices||[]).find(row=>row.id===id);if(!device||device.member_id!==key.member_id)fail('device_reference');}}
@@ -192,7 +196,13 @@ export function validateConfiguration(bundle,{maxRows=10000,maxBytes=16*1024*102
   try{enabled=JSON.parse(access.value);}catch{fail('platform_access');}
   if(!validPlatformAccess(enabled))fail('platform_access');
  }
- if((bundle.tables.department_settings||[]).some(row=>row.name===platformAccessSetting))fail('setting_not_allowed');
+ const coefficients=bundle.tables.gateway_settings.find(row=>row.name===coefficientSetting);
+ if(coefficients){
+  let overrides;
+  try{overrides=JSON.parse(coefficients.value);}catch{fail('codex_plan_coefficients');}
+  if(!validPlanCoefficientOverrides(overrides))fail('codex_plan_coefficients');
+ }
+ if((bundle.tables.department_settings||[]).some(row=>[platformAccessSetting,coefficientSetting].includes(row.name)))fail('setting_not_allowed');
  if(bundle.tables.gateway_settings.some(row=>row.name!==companyAccountCustodySetting&&!allowedSetting(row.name))||(bundle.tables.department_settings||[]).some(row=>!allowedSetting(row.name)))fail('setting_not_allowed');
  if(size>maxBytes||Buffer.byteLength(JSON.stringify(bundle))>maxBytes*2)fail('capacity');return bundle;
 }

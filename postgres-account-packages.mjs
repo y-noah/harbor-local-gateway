@@ -1,5 +1,6 @@
+import {routingMonthlyPriceSql} from './postgres-subscription-price.mjs';
 import {companyPoolDepartmentId} from './department-access.mjs';
-import {companyAccountSubjectJoin} from './postgres-company-account-directory.mjs';
+import {archivedCompanyAccountSubjectJoin,companyAccountGroupColumn,companyAccountSubjectJoin} from './postgres-company-account-directory.mjs';
 import {createAdminDepartments} from './postgres-admin-departments.mjs';
 import {createPostgresAudit} from './postgres-audit.mjs';
 import {createRoutingDepartments} from './postgres-routing-departments.mjs';
@@ -43,9 +44,9 @@ export function createPostgresAccountPackages(store,{readStore=store,queryQueue,
    return rows;
   }
   const groupIdentities=scope?.department_id===companyPoolDepartmentId&&store.verifiedExecutionAccounts;
-  const groupColumn=groupIdentities?'CASE WHEN b.subject_ref IS NOT NULL THEN MIN(a.id) OVER(PARTITION BY b.subject_ref) END AS company_account_group,':'';
-  const groupJoin=groupIdentities?companyAccountSubjectJoin:'';
-  const rows=await store.all(`SELECT a.*,${groupColumn}${selectionColumns.map(field=>'s.'+field+' AS _package_'+field).join(',')},v.definition AS _package_definition FROM (
+  const groupColumn=groupIdentities?companyAccountGroupColumn({history:true})+',':'';
+  const groupJoin=groupIdentities?companyAccountSubjectJoin+archivedCompanyAccountSubjectJoin:'';
+  const rows=await store.all(`SELECT a.*,${routingMonthlyPriceSql},${groupColumn}${selectionColumns.map(field=>'s.'+field+' AS _package_'+field).join(',')},v.definition AS _package_definition FROM (
     SELECT account_rows.*,COUNT(*) OVER() AS _package_pool_size FROM (
       SELECT a.* FROM harbor.accounts a WHERE a.kind='codex' AND a.removed_at IS NULL${scope?(sharedAccountIds.length?' AND (a.department_id=$2 OR a.id=ANY($3::text[]))':' AND a.department_id=$2'):''}${protocol==='responses'?'':" AND a.auth_mode='subscription'"} ORDER BY a.id${persist?' FOR SHARE OF a':''}
     ) account_rows

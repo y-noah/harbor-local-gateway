@@ -1,15 +1,16 @@
+import {employeeSevenDayWindow} from './member-limits.mjs';
+import {apiKeyBudgetsInstalled} from './postgres-api-key-budgets.mjs';
 import {createAdminDepartments} from './postgres-admin-departments.mjs';
 import {createPostgresAudit} from './postgres-audit.mjs';
 import {AppError,id,token,hash,modelAllowlist,storedModelAllowlist,encryptStoredKey} from './store.mjs';
-import {employeeSevenDayWindow} from './member-limits.mjs';
 import {integer,name,expiry,bool} from './admin-input.mjs';
 import {createPostgresQueryQueue} from './postgres-query-queue.mjs';
 import {createPostgresMemberTypes} from './postgres-member-types.mjs';
-import {createPostgresMemberLimits,postgresMemberLimitConfiguration,resetPostgresMemberRollingLimit} from './postgres-member-limits.mjs';
+import {createPostgresMemberLimits,postgresMemberWeeklyResetSnapshot,resetPostgresMemberRollingLimit} from './postgres-member-limits.mjs';
 import {createPostgresMemberBatches} from './postgres-member-batches.mjs';
 import {createPostgresMemberActions} from './postgres-member-actions.mjs';
 import {createPostgresMemberQueries,memberQuery,memberReferenceResetAction} from './postgres-member-query.mjs';
-import {normalizeConsumptionPolicy,normalizeConsumptionPolicyVersion} from './consumption-policy.mjs';
+import {normalizeConsumptionPolicy,normalizeConsumptionPolicyVersion,storedConsumptionPolicy} from './consumption-policy.mjs';
 import {createPostgresConsumptionPolicy,verifyConsumptionPolicyAvailability} from './postgres-consumption-policy.mjs';
 
 function consumptionInput(payload,{create=false}={}){
@@ -28,7 +29,7 @@ export function createPostgresMemberAdmin(store,{encryptionKey,readStore=store,c
   const departments=createAdminDepartments(store);
   const types=createPostgresMemberTypes(store,{readStore:store,clock,queryQueue:controlQueryQueue});
   const batches=createPostgresMemberBatches(store,{readStore:store,clock,queryQueue:controlQueryQueue,departmentActors});
-  const actions=createPostgresMemberActions(store,{readStore:store,clock,queryQueue:controlQueryQueue,departmentActors});
+  const actions=createPostgresMemberActions(store,{readStore:store,clock,queryQueue:controlQueryQueue,departmentActors,companyMode});
   const queries=createPostgresMemberQueries(readStore,{clock,encryptionKey,queryQueue});
   const controlQueries=readStore===store&&controlQueryQueue===queryQueue?queries:createPostgresMemberQueries(store,{clock,encryptionKey,queryQueue:controlQueryQueue});
   const limits=createPostgresMemberLimits(store,{clock}),readLimits=createPostgresMemberLimits(readStore,{clock});
@@ -63,9 +64,11 @@ export function createPostgresMemberAdmin(store,{encryptionKey,readStore=store,c
     if(allowedModels===undefined)allowedModels=inherited?storedModelAllowlist(owner.default_models):null;
     await store.departmentModelAccess?.requireAssignable(scope?.department_id,allowedModels);
     const modelSource=inherited?{...owner.configuration_source.models,kind:'employee',defaults_version:owner.defaults_version}:{kind:scope||owner.default_models_set?'custom':'legacy'},keyId=id(),secret=token();
-    const policy=source?.consumption_policy??'inherit';
+    const policy=source?.consumption_policy??'inherit',departmentFirst=policy==='department_api_first';
+    if(departmentFirst&&(!scope||!await apiKeyBudgetsInstalled(store)))throw new AppError(400,'请在团队里设置部门 Key 优先','department_api_preference_unavailable');
     await store.run('INSERT INTO harbor.keys(id,member_id,digest,prefix,expires,created,quota,secret_cipher,allowed_models,model_source'+(scope?',department_id':'')+(consumptionAvailable?',consumption_policy,consumption_policy_version':'')+') VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb'+(scope?',$11':'')+(consumptionAvailable?', $'+(scope?12:11)+',0':'')+')',
-      keyId,memberId,hash(secret),secret.slice(0,11),expires,clock(),quota,encryptStoredKey(encryptionKey,secret,keyId),allowedModels===null?null:JSON.stringify(allowedModels),JSON.stringify(modelSource),...(scope?[scope.department_id]:[]),...(consumptionAvailable?[policy]:[]));
+      keyId,memberId,hash(secret),secret.slice(0,11),expires,clock(),quota,encryptStoredKey(encryptionKey,secret,keyId),allowedModels===null?null:JSON.stringify(allowedModels),JSON.stringify(modelSource),...(scope?[scope.department_id]:[]),...(consumptionAvailable?[storedConsumptionPolicy(policy)]:[]));
+    if(departmentFirst)await store.run('UPDATE harbor.keys SET api_department_first=TRUE WHERE id=$1',keyId);
     await audit(scope,'key.create',keyId,{kind:'key',id:keyId});if(allowedModels!==null)await audit(scope,'key.models',{key:keyId,allowed_models:allowedModels},{kind:'key',id:keyId});
     if(source)await audit(scope,'key.consumption_policy',{key:keyId,member:memberId,previous:null,consumption_policy:policy,consumption_policy_version:0},{kind:'key',id:keyId});
     return {keyId,secret,...(consumptionAvailable?{consumption_policy:policy,consumption_policy_version:0}:{})};
@@ -83,19 +86,17 @@ export function createPostgresMemberAdmin(store,{encryptionKey,readStore=store,c
         !(previous_reset_at===null||Number.isSafeInteger(previous_reset_at))||Object.keys(payload).length!==4)
         throw new AppError(400,'请重新打开限额重置确认框');
       return {status:200,value:await store.transaction(async()=>{
-        const member=await activeMember(weeklyReset[1],trusted),limits=postgresMemberLimitConfiguration(member);
+        const member=await activeMember(weeklyReset[1],trusted);
         const name='member.limit_reset_confirmation.'+member.id;
         const previous=await store.get('SELECT value FROM harbor.gateway_settings WHERE name=$1',name);
         const receipt=previous&&JSON.parse(previous.value);
         if(receipt?.confirmation===confirmation)return receipt;
-        const at=clock(),cycle=employeeSevenDayWindow(member.created,at);
-        const old=await store.get('SELECT value FROM harbor.gateway_settings WHERE name=$1','member.rolling_limit_reset.'+member.id);
-        const cutoff=old&&Number(old.value)>=cycle.start?Number(old.value):null;
-        if(!limits.enabled||!limits.rules.some(rule=>rule.hours===168)||expected_version!==limits.version||
-          next_reset_at!==cycle.next_reset_at||previous_reset_at!==(cutoff??null)||(cutoff!=null&&cutoff>=at))
+        const at=clock(),current=await postgresMemberWeeklyResetSnapshot(store,member,at);
+        if(!current||expected_version!==current.expected_version||next_reset_at!==current.next_reset_at||
+          previous_reset_at!==current.previous_reset_at||(previous_reset_at!=null&&previous_reset_at>=at))
           throw new AppError(409,'员工周期、上限或重置记录已变化，请刷新后确认','member_limits_conflict');
         await resetPostgresMemberRollingLimit(store,member.id,at);
-        const result={confirmation,reset_at:at,next_reset_at};
+        const result={confirmation,reset_at:at,next_reset_at:employeeSevenDayWindow(at,at).next_reset_at};
         await store.run('INSERT INTO harbor.gateway_settings(name,value) VALUES($1,$2) ON CONFLICT(name) DO UPDATE SET value=EXCLUDED.value',name,JSON.stringify(result));
         await auditWriter.write(trusted,{action:'member.weekly_limit.reset',at,detail:result,subject:{kind:'member',id:member.id}});
         return result;

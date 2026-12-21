@@ -3,7 +3,9 @@ import {createPostgresQuotaSubjects,sharedOrdinaryQuotaStates} from './postgres-
 import {createRoutingDepartments} from './postgres-routing-departments.mjs';
 import {companyPoolDepartmentId} from './department-access.mjs';
 import {activeTemporaryWeights} from './transfer-schedule.mjs';
-import {AsyncLocalStorage} from 'node:async_hooks';
+import {withDispatchReads,registeredDispatchReader,canReuseDispatchReads,invalidateDispatchReads,
+ readExtraDispatchSettings,decorateExtraDispatchPackages} from './postgres-routing-lock.mjs';
+export {registerExtraDispatchPreferenceReader,noteExtraDispatchRoutingLock,readExtraDispatchSettings,decorateExtraDispatchPackages} from './postgres-routing-lock.mjs';
 import {codexQuotaDenials} from './codex-entitlements.mjs';
 import {isResponsesDispatchSource} from './responses.mjs';
 import {AppError} from './store.mjs';
@@ -15,18 +17,9 @@ import {autoExtraAccounts} from './postgres-account-auto-extra.mjs';
 export const EXTRA_USAGE_DISPATCH_CONTRACT='v1';
 export const dispatchRoutingSettings=Object.freeze([
   'balancing','routing_strategy','routing_weights','routing_auto','routing_schedule',
-  'routing_schedule.consumption_api','routing_schedule.consumption_subscription','account_package_policy','api_account_scope',
+  'routing_schedule.consumption_api','routing_schedule.consumption_subscription','account_package_policy','api_account_scope','api_key_allocation',
 ]);
 const fail=reason=>{throw new AppError(503,'账号当前不可分配，请检查手动权重和账号状态',reason);};
-const dispatchReads=new AsyncLocalStorage(),dispatchPreferenceReaders=new WeakSet();
-export function registerExtraDispatchPreferenceReader(reader){dispatchPreferenceReaders.add(reader);return reader;}
-// Only the current final-dispatch transaction may reuse routing-protected inputs.
-// Account rows, balances, permissions and time-dependent decisions never enter it.
-const readScope=store=>{const scope=dispatchReads.getStore(),transaction=store.context?.getStore();return scope?.reuse===true&&scope.store===store&&transaction?.open===true&&scope.transaction===transaction?scope:null;};
-const clearReads=scope=>{scope.settings=new Map();scope.selections=new Map();};
-export function noteExtraDispatchRoutingLock(store){const scope=dispatchReads.getStore();if(scope?.store===store){scope.transaction=store.context.getStore();clearReads(scope);}}
-export async function readExtraDispatchSettings(store,load,identity='legacy-global'){const scope=readScope(store);if(!scope)return load();if(!(scope.settings instanceof Map))scope.settings=new Map();if(!scope.settings.has(identity))scope.settings.set(identity,await load());return new Map([...scope.settings.get(identity)].map(([key,value])=>[key,structuredClone(value)]));}
-export async function decorateExtraDispatchPackages(store,packages,accounts){const scope=readScope(store);if(!scope)return packages.decorate(accounts);const key=JSON.stringify(accounts.map(account=>account.id));if(!scope.selections.has(key)){const decorated=await packages.decorate(accounts);scope.selections.set(key,new Map(decorated.map(account=>[account.id,structuredClone(account.package_selection)])));}const selections=scope.selections.get(key);return accounts.map(account=>({...account,package_selection:structuredClone(selections.get(account.id))}));}
 
 
 // The quota reader's existing five-minute freshness contract is shared here.
@@ -150,12 +143,23 @@ export function createPostgresExtraRuntime(store,{clock=Date.now,service=createP
   return {classifications,decisions,distribution:{...distribution,mode,eligible,weights,accounts:distribution.accounts.map(row=>({...row,effective:!tiered&&row.effective===null&&classifications.get(row.id)?.mode!=='auto_extra'?null:weights.get(row.id),extra:decisions.get(row.id).decision}))}};
  }
  async function admit({account,model,protocol,scope}){const selected=await classify(account,{model,protocol,scope});if(selected.mode==='blocked')fail(selected.reason);return {...selected,extraReserved:false};}
- function boundary({requestId,protocol,admittedExtra=false,fixed=false,packagePreference,prepare,validate,quotaSubjectOptions,scope:departmentScope}){
+ function boundary({requestId,protocol,admittedExtra=false,fixed=false,deferredWeight=false,packagePreference,prepare,validate,quotaSubjectOptions,scope:departmentScope}){
   const quotaSubjects=quotaSubjectOptions&&createPostgresQuotaSubjects(store,quotaSubjectOptions);
   let unusedReleased=false,used=false,attempted=false,grant=null,sent=false,uncertain=false,extra=admittedExtra,cleanupFailed=false;
-  const beforeDispatch=async()=>{if(attempted)fail('extra_duplicate_dispatch_authorization');attempted=true;try{grant=await dispatchReads.run({store,reuse:dispatchPreferenceReaders.has(packagePreference),transaction:null,settings:null,selections:new Map()},()=>service.authorizeRequestDispatch(requestId,{scope:departmentScope,allowExtraLedger:false,prepare:typeof prepare==='function'?async request=>{const department=await access.resolve(departmentScope,{member:{id:request.member_id,key_id:request.key_id,department_id:request.department_id},write:true,employeeOnly:true});if(department)access.same(department,request);const checked=await prepare(request),scope=dispatchReads.getStore();if(scope)clearReads(scope);return checked;}:prepare,assess:async(account,request)=>{const scope=dispatchReads.getStore();if(scope)clearReads(scope);await validate?.(account,request);if(scope)clearReads(scope);const options={model:request.model,protocol,scope:departmentScope,grantVersion:request.company_pool_grant_version};
+  const prepareDispatch=typeof prepare!=='function'?prepare:async request=>{
+    const department=await access.resolve(departmentScope,{member:{id:request.member_id,key_id:request.key_id,department_id:request.department_id},write:true,employeeOnly:true});
+    if(department)access.same(department,request);
+    const checked=await prepare(request);
+    invalidateDispatchReads();
+    return checked;
+  };
+  const assess=async(account,request)=>{
+    invalidateDispatchReads();
+    await validate?.(account,request);
+    invalidateDispatchReads();
+    const options={model:request.model,protocol,scope:departmentScope,grantVersion:request.company_pool_grant_version};
     let selected,currentPreference;
-    if(fixed&&readScope(store)&&dispatchPreferenceReaders.has(packagePreference)){
+    if(fixed&&canReuseDispatchReads(store,packagePreference)){
      // Fixed bindings cannot switch accounts. For a regular package without a manual
      // override, alternatives cannot affect this grant. Automatic extra still checks peers.
      selected=await classify(account,{...options,includeManual:true});
@@ -163,17 +167,34 @@ export function createPostgresExtraRuntime(store,{clock=Date.now,service=createP
     }
     if(!selected){
      currentPreference=packagePreference?await packagePreference(request):null;
-     if(packagePreference&&!dispatchPreferenceReaders.has(packagePreference)){
-      if(scope)clearReads(scope);
+     if(packagePreference&&!registeredDispatchReader(packagePreference)){
+      invalidateDispatchReads();
       currentPreference=await packagePreference(request);
      }
-     if(scope&&!dispatchPreferenceReaders.has(packagePreference))clearReads(scope);
+     if(!registeredDispatchReader(packagePreference))invalidateDispatchReads();
      selected=await classify(account,options);
     }
     await quotaSubjects?.beforeDispatch(requestId,{mode:selected.mode});
-    const retainsOrdinary=currentPreference?.retainOrdinaryBinding&&['package','package_compatibility'].includes(selected.mode);
+    const retainsOrdinary=(currentPreference?.retainOrdinaryBinding||deferredWeight&&currentPreference?.pausedCompanySubscription)&&['package','package_compatibility'].includes(selected.mode);
     if(selected.mode==='auto_extra'&&currentPreference?.packageAlternatives?.length&&!currentPreference.manualMixedExtraAllowed)throw new AppError(503,'已有可用的包内订阅，请使用包内账号','ordinary_subscription_available');
-    if(selected.mode!=='api'&&currentPreference?.manual&&!currentPreference.manualPositive&&!retainsOrdinary)fail('extra_manual_weight_zero');if(selected.mode==='manual_extra'&&currentPreference&&!currentPreference.manualPositive)fail('manual_positive_weight_required');if(selected.mode==='blocked')fail(selected.reason);return selected;}}));extra||=grant.mode==='extra';}catch(error){if(error.dispatchUncertain===true){uncertain=true;extra=true;}throw error;}};
+    if(selected.mode!=='api'&&currentPreference?.manual&&!currentPreference.manualPositive&&!retainsOrdinary)fail('extra_manual_weight_zero');
+    if(selected.mode==='manual_extra'&&currentPreference&&!currentPreference.manualPositive)fail('manual_positive_weight_required');
+    if(selected.mode==='blocked')fail(selected.reason);
+    return selected;
+  };
+  const beforeDispatch=async()=>{
+    if(attempted)fail('extra_duplicate_dispatch_authorization');
+    attempted=true;
+    try{
+      grant=await withDispatchReads(store,packagePreference,()=>service.authorizeRequestDispatch(requestId,{
+        scope:departmentScope,allowExtraLedger:false,prepare:prepareDispatch,assess,
+      }));
+      extra||=grant.mode==='extra';
+    }catch(error){
+      if(error.dispatchUncertain===true){uncertain=true;extra=true;}
+      throw error;
+    }
+  };
   const onDispatch=()=>{if(!grant)fail('extra_dispatch_source_unproven');service.markRequestDispatched(requestId,grant.permit);sent=true;};
   return Object.freeze({
    run:async(operation,{source}={})=>{

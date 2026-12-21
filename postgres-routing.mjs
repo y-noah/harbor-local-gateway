@@ -1,3 +1,8 @@
+import {isApiVerificationSession} from './postgres-api-verification.mjs';
+import {accountPlatform,externalProtocol} from './anthropic-messages.mjs';
+import {createPostgresPlatformAccess} from './postgres-platform-access.mjs';
+import {apiKeyBudgetsInstalled,hasApiKeyBudget,publicApiKeyBudget,readApiKeyBudgets,saveApiKeyBudget} from './postgres-api-key-budgets.mjs';
+import {apiKeyAllocationPolicy,apiKeyAllocationWeights,selectApiKey} from './api-key-allocation.mjs';
 import {readAppliedSubscriptionWeights} from './postgres-applied-subscription-weights.mjs';
 import {readSubscriptionOwners,subscriptionOwnerAllowed} from './postgres-subscription-owners.mjs';
 import {accountChoiceLabels,companyPoolOwnsAccount} from './postgres-company-account-directory.mjs';
@@ -11,8 +16,10 @@ import {companyPoolDepartmentId} from './department-access.mjs';
 import {AppError,hash,id,usageWindow} from './store.mjs';
 import {activeTemporaryWeights,transferSchedule,transferWindow,nextTransferReset} from './transfer-schedule.mjs';
 import {createPostgresAccountPackages} from './postgres-account-packages.mjs';
-import {createPostgresExtraRuntime,classifyExtraPackage,noteExtraDispatchRoutingLock,readExtraDispatchSettings,dispatchRoutingSettings,registerExtraDispatchPreferenceReader} from './postgres-extra-runtime.mjs';
-import {consumptionSource,consumptionCandidateGroups,normalizeConsumptionPolicy} from './consumption-policy.mjs';
+import {createPostgresExtraRuntime,classifyExtraPackage,dispatchRoutingSettings} from './postgres-extra-runtime.mjs';
+import {lockPostgresRouting,readExtraDispatchSettings,registerExtraDispatchPreferenceReader} from './postgres-routing-lock.mjs';
+export {lockPostgresRouting} from './postgres-routing-lock.mjs';
+import {consumptionSource,consumptionCandidateGroups,normalizeConsumptionPolicy,consumptionPolicies,isApiFirstPolicy,usesAutomaticApi} from './consumption-policy.mjs';
 import {automaticWeights,balanceSettings,routingAutoState,routingDistribution,routingAllocation} from './balancing.mjs';
 
 const failure=(status,message,code)=>{throw new AppError(status,message,code);};
@@ -39,42 +46,19 @@ export async function findPostgresResponseSession(store,member,payload,headers={
   if(fixed&&(!clientKey&&!catalog||clientKey&&session.client_key&&session.client_key!==clientKey))failure(409,'固定绑定已用于另一条客户端对话，请创建新的固定会话','session_route_conflict');
   return {session,clientKey,clientSessionId,fixed};
 }
-const lockedRoutingScopes=new WeakSet();
-const routingLockSql="SELECT pg_advisory_xact_lock(hashtextextended('harbor-routing-state',0))";
-// Every routing writer uses this transaction-scoped lock. It covers allocation
-// credits and binding changes, never body upload or the upstream model call.
-export async function lockPostgresRouting(store){
-  const scope=store.context.getStore();
-  if(!scope)failure(503,'路由必须在请求受理事务内执行','database_transaction_required');
-  const observeLock=scope.routingTiming?.firstLock();
-  // Locks held by an ancestor survive rollback to the current savepoint.
-  // Never promote a child acquisition: rolling that savepoint back releases it.
-  let owner=scope;
-  while(owner&&!lockedRoutingScopes.has(owner))owner=owner.parent;
-  if(owner&&scope.open&&typeof store.enqueue==='function'){
-    // Preserve the connection error check and ordering of preceding statements.
-    await store.enqueue(scope,()=>{
-      if(scope.client.getTransactionStatus?.()!=='T')return scope.client.query(routingLockSql);
-    });
-  }else{
-    await store.query(routingLockSql);
-    if(scope.open)lockedRoutingScopes.add(scope);
-  }
-  observeLock?.();noteExtraDispatchRoutingLock(store);
-}
 const consumptionScopes=new WeakMap();
 // Minted only by the authenticated consumption adapter, never from payload or
 // headers. Copy the candidate set so later callers cannot broaden the scope.
-export function createPostgresConsumptionRoutingScope({accountIds,source,rebind=false,expectedSession=null,excludeRequestId=null,resumeSession=false,apiPolicy='inherit'}={}){
-  if(!['inherit','api_only','api_first','subscription_only'].includes(apiPolicy)||!['api','subscription'].includes(source)||!(accountIds instanceof Set)||[...accountIds].some(value=>typeof value!=='string'||!value.length)||typeof rebind!=='boolean'||typeof resumeSession!=='boolean'||resumeSession&&!expectedSession||excludeRequestId!==null&&typeof excludeRequestId!=='string'||expectedSession!==null&&(!expectedSession.id||!expectedSession.account_id||!Number.isSafeInteger(expectedSession.route_version)))failure(503,'来源路由约束无效','consumption_scope_invalid');
-  const token=Object.freeze({});consumptionScopes.set(token,{accountIds:new Set(accountIds),source,rebind,resumeSession,apiPolicy,expectedSession:expectedSession&&{id:expectedSession.id,account_id:expectedSession.account_id,route_version:expectedSession.route_version},excludeRequestId});return token;
+export function createPostgresConsumptionRoutingScope({accountIds,source,rebind=false,expectedSession=null,excludeRequestId=null,resumeSession=false,internalRecovery=false,externalContinuation=false,apiPolicy='inherit'}={}){
+  if(!consumptionPolicies.includes(apiPolicy)||!['api','subscription'].includes(source)||!(accountIds instanceof Set)||[...accountIds].some(value=>typeof value!=='string'||!value.length)||typeof rebind!=='boolean'||typeof resumeSession!=='boolean'||resumeSession&&!expectedSession||excludeRequestId!==null&&typeof excludeRequestId!=='string'||expectedSession!==null&&(!expectedSession.id||!expectedSession.account_id||!Number.isSafeInteger(expectedSession.route_version)))failure(503,'来源路由约束无效','consumption_scope_invalid');
+  const token=Object.freeze({});consumptionScopes.set(token,{accountIds:new Set(accountIds),source,rebind,resumeSession,externalContinuation:externalContinuation===true&&rebind&&!!expectedSession,internalRecovery:internalRecovery===true&&source==='subscription'&&rebind&&!!expectedSession,apiPolicy,expectedSession:expectedSession&&{id:expectedSession.id,account_id:expectedSession.account_id,route_version:expectedSession.route_version},excludeRequestId});return token;
 }
 export const usablePinnedApiAccount=account=>account?.auth_mode==='openai_api'&&['ready','degraded'].includes(account.state)&&!account.route_block;
 export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),isStopping=()=>false,extraRuntime=createPostgresExtraRuntime(store,{clock})}={}){
   const access=createRoutingDepartments(store,{clock}),packages=createPostgresAccountPackages(store,{clock});
   const write=(name,value,scope)=>access.write(scope,name,value);
   const audit=(scope,action,detail,at,subject)=>createPostgresAudit(store,{clock}).write(scope,{action,detail,at,subject});
-  async function state(at,{protocol='responses',model,force=false,persist=true,persistAuto=true,accountIds,excludeAccountId,reservedAccountId,subscriptionOwners,subscriptionOnly=false,apiOnly=false,packagePolicyOverride,scheduleName='routing_schedule',scope,apiPolicy='inherit',modelSupported,discoverModels=false,companyAssetsOnly=false}={}){
+  async function state(at,{protocol='responses',model,force=false,persist=true,persistAuto=true,accountIds,excludeAccountId,reservedAccountId,subscriptionOwners,subscriptionOnly=false,apiOnly=false,packagePolicyOverride,scheduleName='routing_schedule',scope,apiPolicy='inherit',modelSupported,discoverModels=false,companyAssetsOnly=false,apiBudgetDemand}={}){
     const department=await access.resolve(scope,{write:persist});
     const saved=persist?await access.settings(department,dispatchRoutingSettings,{lock:true}):
       await readExtraDispatchSettings(store,()=>access.settings(department,dispatchRoutingSettings),access.identity(department));
@@ -88,10 +72,16 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
       ?{...account,company_pool_grant_version:versions.get(account.id)}:account):packageAccounts;
     const visibleAccounts=sharedPool&&companyAssetsOnly?tagged.filter(account=>companyPoolOwnsAccount(store,account)):tagged;
     let accounts=decorateApiAccountScope(visibleAccounts,{configuration:saved.get('api_account_scope'),policy:apiPolicy,allocation:true}).filter(account=>apiAccountScopeAllowed(account,apiPolicy));if(accountIds)accounts=accounts.filter(account=>accountIds.has(account.id));
+    // Apply the pool switch before discovery, fixed bindings and fallback selection.
+    if(saved.get('api_key_allocation')?.enabled!==true)accounts=accounts.filter(account=>account.auth_mode!=='openai_api');
     if(reservedAccountId)accounts=accounts.filter(account=>account.id!==reservedAccountId);
     if(subscriptionOwners)accounts=accounts.filter(account=>subscriptionOwnerAllowed(subscriptionOwners,account.id,department?.member_id));
     if(subscriptionOnly)accounts=accounts.filter(account=>consumptionSource(account)==='subscription');
     if(apiOnly)accounts=accounts.filter(account=>consumptionSource(account)==='api');
+    const budgets=await readApiKeyBudgets(store,accounts.filter(account=>account.auth_mode==='openai_api').map(account=>account.id));
+    if(budgets.size)accounts=accounts.map(account=>
+      account.route_block||hasApiKeyBudget(budgets.get(account.id),apiBudgetDemand)?account:{...account,route_block:'api_key_budget_exhausted'});
+
     if(excludeAccountId){
       const groupIds=sharedPool?companyWeightGroups(tagged).members:null;
       const group=groupIds?.get(excludeAccountId);
@@ -110,15 +100,19 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
     const temporarySharedWeights=sharedPool&&manualActive;
     const effectiveWeighted=sharedPool||settings.weighted||!!department&&manualActive||packagePolicy.enabled&&(!system.legacyCompatibility||manualActive);
     const baseDistribution=routingDistribution(accounts,{at,weighted:effectiveWeighted,system,configured}),extraView=await extraRuntime.routingView(accounts,{model,protocol,packagePolicy,distribution:baseDistribution,modelSupported,discoverModels,companyPool:sharedPool,requireExtraSwitch:!!department&&!sharedPool&&!settings.weighted&&!packagePolicy.enabled}),distribution=extraView.distribution;
-    if(['api_only','api_first'].includes(apiPolicy)&&accounts.every(account=>consumptionSource(account)==='api')){
+    if(usesAutomaticApi(apiPolicy)&&accounts.every(account=>consumptionSource(account)==='api')){
       const eligible=accounts.filter(account=>account.enabled&&usablePinnedApiAccount(account)&&(!modelSupported||modelSupported(account)));
-      const weights=new Map(eligible.map(account=>[account.id,1]));
+      const allocation=apiKeyAllocationPolicy(saved.get('api_key_allocation'));
+      if(!allocation)failure(503,'API Key 分流配置无效','api_key_allocation_invalid');
+      const weights=apiKeyAllocationWeights(allocation,eligible);
+      const automatic={...distribution,mode:'api_round_robin',eligible,weights};
       const select=async predicate=>{
-        const account=eligible.find(candidate=>!predicate||predicate(candidate));
-        if(!account)failure(503,'没有可用且支持当前模型的 API Key','no_account');
-        return account;
+        const candidates=predicate?eligible.filter(predicate):eligible;
+        const result=selectApiKey(allocation,automatic,candidates,saved.get(scheduleName)||{});
+        if(!result.selected)failure(503,'没有可用且支持当前模型的 API Key','no_account');
+        if(result.schedule&&persist)await write(scheduleName,result.schedule,department);
+        return result.selected;
       };
-      const automatic={...distribution,eligible,weights};
       return {settings,packagePolicy,effectiveWeighted:false,accounts,distribution:automatic,selectionDistribution:automatic,extraView,select};
     }
     const selectable=modelSupported?distribution.eligible.filter(modelSupported):distribution.eligible;
@@ -134,10 +128,11 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
     return {settings,packagePolicy,effectiveWeighted,temporarySharedWeights,accounts,distribution,selectionDistribution,extraView,select,schedule:saved.get(scheduleName)||{}};
   }
   async function consumerState(at,options){
-    const automaticApi=['api_first','api_only'].includes(options.apiPolicy);
+    const automaticApi=usesAutomaticApi(options.apiPolicy);
     const pools=store.companyPoolPolicy,scope=options.scope;
     if(!pools||scope?.role!=='employee')return state(at,options);
     const policy=await pools.forEmployee(scope);
+    const departmentFirst=options.apiPolicy==='department_api_first'&&policy.departmentApiFirst;
     const id=policy.dedicatedAccountId;
     if(automaticApi){
       // Department API credentials are available independently of subscription
@@ -146,9 +141,10 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
       if(!options.subscriptionOnly){
         const apiOptions={...options,apiOnly:true,reservedAccountId:policy.reservedAccountId,persistAuto:false};
         views.push(await state(at,apiOptions));
-        if(policy.company>0)views.push(await state(at,{...apiOptions,scope:pools.companyScope}));
+        if(policy.company>0||departmentFirst)
+          views.push(await state(at,{...apiOptions,scope:pools.companyScope}));
       }
-      if(!options.apiOnly&&options.apiPolicy==='api_first')views.push(await poolState(at,{...options,subscriptionOnly:true},pools,policy));
+      if(!options.apiOnly&&isApiFirstPolicy(options.apiPolicy))views.push(await poolState(at,{...options,subscriptionOnly:true},pools,departmentFirst&&policy.company===0?{...policy,company:100}:policy));
       const first=views[0]??await state(at,{...options,accountIds:new Set(),persistAuto:false});
       const selectionDistribution={...first.selectionDistribution,eligible:views.flatMap(view=>view.selectionDistribution.eligible)};
       return {...first,poolPolicy:policy,accounts:views.flatMap(view=>view.accounts),selectionDistribution,
@@ -167,7 +163,7 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
     if(!id)return poolState(at,options,pools,policy);
     const wantsDedicated=!options.accountIds||options.accountIds.has(id);
     const allowsFallback=policy.dedicatedFallback&&
-      (options.apiPolicy==='api_first'||options.apiPolicy===undefined&&options.persist===false);
+      (isApiFirstPolicy(options.apiPolicy)||options.apiPolicy===undefined&&options.persist===false);
     if(!allowsFallback||options.accountIds?.size===1&&wantsDedicated){
       const accountIds=new Set(wantsDedicated?[id]:[]);
       const view=await state(at,{...options,accountIds,persistAuto:false});
@@ -264,7 +260,7 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
       }
     }
   }
-  async function resolveBinding(member,payload,headers,{preparing:requestPreparing,protocol='responses',consumptionScope,scope:departmentScope,routeWait,modelSupported,capacity}={},fullAccounts){
+  async function resolveBinding(member,payload,headers,{preparing:requestPreparing,protocol='responses',consumptionScope,scope:departmentScope,routeWait,modelSupported,capacity,deferredWeightAccountId,imageViaResponses=false,apiBudgetDemand}={},fullAccounts){
     const select=(view,predicate)=>fullAccounts?.size
       ?view.select(account=>!fullAccounts.has(account.id)&&(!predicate||predicate(account)))
       :view.select(predicate);
@@ -276,9 +272,9 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
     if(!session&&scope?.resumeSession&&!fixed)session=await store.get("SELECT * FROM harbor.sessions WHERE id=$1 AND member_id=$2 AND protocol='responses' FOR UPDATE",scope.expectedSession.id,member.id);
     if(session)access.same(department,session);
     if(session&&!session.enabled)failure(403,'该会话已被禁止访问','session_disabled');
-    if(protocol==='images'&&session&&(await store.get('SELECT auth_mode FROM harbor.accounts WHERE id=$1',session.account_id))?.auth_mode==='openai_api')failure(400,'官方Key接入暂仅支持Responses会话','unsupported_api_route');
+    if(protocol==='images'&&!scope?.externalContinuation&&session&&(await store.get('SELECT auth_mode FROM harbor.accounts WHERE id=$1',session.account_id))?.auth_mode==='openai_api')failure(400,'官方Key接入暂仅支持Responses会话','unsupported_api_route');
     if(scope?.expectedSession&&(!session||['id','account_id','route_version'].some(field=>session[field]!==scope.expectedSession[field])))failure(409,'会话绑定已变化','session_route_conflict');
-    const routing=await consumerState(at,{scope:departmentScope,protocol,model:payload.model,modelSupported,...(scope?{accountIds:scope.accountIds,subscriptionOnly:scope.source==='subscription',persistAuto:false,scheduleName:'routing_schedule.consumption_'+scope.source,apiPolicy:scope.apiPolicy}:{})});let account=session?routing.accounts.find(a=>a.id===session.account_id&&(a.company_pool_grant_version??null)===(session.company_pool_grant_version??null)):null;
+    const routing=await consumerState(at,{scope:departmentScope,protocol,model:payload.model,modelSupported,apiBudgetDemand,...(scope?{accountIds:scope.accountIds,subscriptionOnly:scope.source==='subscription',persistAuto:false,scheduleName:'routing_schedule.consumption_'+scope.source,apiPolicy:scope.apiPolicy}:{})});let account=session?routing.accounts.find(a=>a.id===session.account_id&&(a.company_pool_grant_version??null)===(session.company_pool_grant_version??null)):null;
     const originalBound=(session&&routing.poolPolicy)?
       account??await store.get('SELECT id,department_id,kind,auth_mode,enabled,removed_at FROM harbor.accounts WHERE id=$1',session.account_id):null;
     const companyReassign=(originalBound?.department_id===companyPoolDepartmentId||session?.company_pool_grant_version!=null)&&session.company_reassign_requested!==null&&
@@ -286,14 +282,19 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
     const policyRebind=originalBound&&(companyReassign||!await store.companyPoolPolicy.owns(department,originalBound,session.company_pool_grant_version)||
       !originalBound.enabled||originalBound.removed_at!==null);
     if(policyRebind)account=null;
+    // A verification request may also resume by client thread, without the
+    // fixed header or the optional file routing adapter.
+    const apiVerification=await isApiVerificationSession(store,session);
+    if(apiVerification&&(!usablePinnedApiAccount(account)||!account.enabled||modelSupported&&!modelSupported(account)))
+      failure(503,'验证会话绑定的 API 账号不可用','session_account_unavailable');
     if((scope||policyRebind)&&session&&!account){
       if(policyRebind){
         const transferredBinding=session.transfer_origin_department_id===originalBound.department_id&&
           session.transfer_origin_department_id!==department.department_id;
-        if(fixed&&!transferredBinding)failure(409,'固定会话的额度来源已停用，请重新选择','company_pool_fixed_scope_changed');
-      }else if(fixed||!scope.rebind)failure(409,'固定会话或上下文不允许改变消耗来源','consumption_source_conflict');
+        if(fixed&&!transferredBinding&&!scope?.internalRecovery&&!scope?.externalContinuation)failure(409,'固定会话的额度来源已停用，请重新选择','company_pool_fixed_scope_changed');
+      }else if(fixed&&!scope.internalRecovery&&!scope.externalContinuation||!scope.rebind)failure(409,'固定会话或上下文不允许改变消耗来源','consumption_source_conflict');
       const busy=routeWait?.capture();const pending=await store.get("SELECT id FROM harbor.requests WHERE session_id=$1 AND status IN ('queued','running') AND ($2::text IS NULL OR id<>$2) LIMIT 1",session.id,scope?.excludeRequestId??null);if(pending)throw busy?busy(pending.id):routeAdmissionBusy(pending.id);
-      if(protocol==='responses'&&hasAccountScopedReferences(payload))failure(409,'本次请求引用了无法转移的上游状态','session_context_unsupported');
+      if(protocol==='responses'&&!scope?.internalRecovery&&!(imageViaResponses&&scope?.externalContinuation)&&hasAccountScopedReferences(payload))failure(409,'本次请求引用了无法转移的上游状态','session_context_unsupported');
       const dedicated=companyReassign?await state(at,{scope:store.companyPoolPolicy.companyScope,protocol,model:payload.model,
         excludeAccountId:session.account_id,accountIds:scope?.accountIds,apiPolicy:scope?.apiPolicy,persistAuto:false,modelSupported}):null;
       const target=await select(dedicated??routing),from=session.account_id;
@@ -315,9 +316,10 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
       const paused=ownerRouting.distribution.pausedSubscriptions?.has(account.id)===true;
       const scopedReferences=!!(weightedTarget||paused)&&hasAccountScopedReferences(payload);
       const manualTarget=weightedTarget&&!scopedReferences&&!fullAccounts?.has(weightedTarget.id)?weightedTarget:null;
-      if(paused&&scopedReferences)
+      const deferWeight=paused&&deferredWeightAccountId===account.id&&!policyRebind&&!blocked;
+      if(paused&&scopedReferences&&!deferWeight)
         failure(409,'绑定订阅已暂停，本次请求引用了原账号状态，请新建会话','company_subscription_weight_zero_context');
-      if(blocked&&!ownerRouting.settings.failover&&!manualTarget&&!paused)failure(503,'绑定账号已阻断，自动切换未开启','session_account_blocked');
+      if(blocked&&account.route_block!=='api_key_budget_exhausted'&&!ownerRouting.settings.failover&&!manualTarget&&!paused)failure(503,'绑定账号已阻断，自动切换未开启','session_account_blocked');
       const pinnedApi=usablePinnedApiAccount(account);
       const ownExtra=ownerRouting.extraView.decisions.get(account.id)?.decision,authorizedExtra=ownExtra?.allowed===true&&['manual_extra','auto_extra'].includes(ownExtra.mode),packagePreferred=ownExtra?.reason==='ordinary_subscription_available',extraDenied=packagePreferred||['extra','blocked'].includes(ownerRouting.extraView.classifications.get(account.id)?.mode)&&ownerRouting.extraView.classifications.get(account.id)?.reason!=='package_scope_mismatch'&&!authorizedExtra;
       // Keep healthy company subscriptions bound across ordinary rebalancing.
@@ -330,11 +332,11 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
       const uncertain=ownerRouting.packagePolicy.enabled&&ownerRouting.distribution.subscriptionMode!=='manual'&&ownerRouting.distribution.system.packages?.items.find(item=>item.id===account.id),insufficient=uncertain&&!uncertain.exhausted&&uncertain.reason!=='quota_exhausted'&&(!uncertain.eligible||ownerRouting.distribution.system.reason);
       const exhausted=ownerRouting.packagePolicy.enabled&&packageScope?.exhausted&&!authorizedExtra;
       const bindingFull=fullAccounts?.has(account.id)===true;
-      const normalRebind=!pinnedApi&&(paused||manualTarget||blocked||exhausted||extraDenied||
+      const normalRebind=!pinnedApi&&!deferWeight&&(paused||manualTarget||blocked||exhausted||extraDenied||
         ownerRouting.effectiveWeighted&&!ownerRouting.temporarySharedWeights&&!positive&&!insufficient);
-      const capacityRebind=bindingFull&&!fixed&&capacity.portableHistory&&!hasAccountScopedReferences(payload);
+      const capacityRebind=bindingFull&&!fixed&&!apiVerification&&capacity.portableHistory&&!hasAccountScopedReferences(payload);
       if(bindingFull&&!normalRebind&&!capacityRebind){
-        if(fixed)capacityFull(capacity);
+        if(fixed||apiVerification)capacityFull(capacity);
         failure(409,'绑定账号已满，而且本轮缺少可迁移的完整上下文，请稍后重试','session_capacity_context_required');
       }
       if(normalRebind||capacityRebind){
@@ -344,11 +346,11 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
         if(!manualTarget&&!paused&&packagePreferred){
           if(hasAccountScopedReferences(payload))failure(409,'本次请求引用了无法转移的上游状态','session_context_unsupported');
           const ordinary=new Set(ownerRouting.distribution.eligible.filter(candidate=>ownerRouting.distribution.weights.get(candidate.id)>0&&['package','package_compatibility'].includes(ownerRouting.extraView.classifications.get(candidate.id)?.mode)).map(candidate=>candidate.id));
-          destination=await consumerState(at,{scope:departmentScope,protocol,model:payload.model,modelSupported,accountIds:scope?new Set([...ordinary].filter(id=>scope.accountIds.has(id))):ordinary,persistAuto:false,...(scope?{apiPolicy:scope.apiPolicy,scheduleName:'routing_schedule.consumption_'+scope.source}:{})});
+          destination=await consumerState(at,{scope:departmentScope,protocol,model:payload.model,modelSupported,apiBudgetDemand,accountIds:scope?new Set([...ordinary].filter(id=>scope.accountIds.has(id))):ordinary,persistAuto:false,...(scope?{apiPolicy:scope.apiPolicy,scheduleName:'routing_schedule.consumption_'+scope.source}:{})});
         }else if(!manualTarget&&!paused&&ownerRouting.packagePolicy.enabled&&!api&&ownerRouting.distribution.subscriptionMode!=='manual'){
           const items=new Map(ownerRouting.distribution.system.packages.items.map(item=>[item.id,item])),source=items.get(account.id),legacy=account.package_selection?.mode==='legacy',legacyGroup=ownerRouting.distribution.system.snapshots.get(account.id)?.group;
           const compatible=new Set(ownerRouting.accounts.filter(candidate=>candidate.auth_mode==='openai_api'||ownerRouting.extraView.decisions.get(candidate.id)?.decision.mode==='extra'&&ownerRouting.extraView.decisions.get(candidate.id)?.decision.allowed||source?.comparison_key&&items.get(candidate.id)?.comparison_key===source.comparison_key||legacy&&legacyGroup&&candidate.package_selection?.mode==='legacy'&&ownerRouting.distribution.system.snapshots.get(candidate.id)?.group===legacyGroup).map(candidate=>candidate.id));
-          destination=await consumerState(at,{scope:departmentScope,protocol,model:payload.model,modelSupported,accountIds:scope?new Set([...compatible].filter(accountId=>scope.accountIds.has(accountId))):compatible,persistAuto:false,...(scope?{scheduleName:'routing_schedule.consumption_'+scope.source,apiPolicy:scope.apiPolicy}:{})});
+          destination=await consumerState(at,{scope:departmentScope,protocol,model:payload.model,modelSupported,apiBudgetDemand,accountIds:scope?new Set([...compatible].filter(accountId=>scope.accountIds.has(accountId))):compatible,persistAuto:false,...(scope?{scheduleName:'routing_schedule.consumption_'+scope.source,apiPolicy:scope.apiPolicy}:{})});
         }
         const target=manualTarget??(paused?await select(ownerRouting,candidate=>candidate.auth_mode!=='openai_api'):
           await select(destination,capacityRebind&&!normalRebind?candidate=>consumptionSource(candidate)===consumptionSource(account):undefined));
@@ -375,7 +377,7 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
         (grantColumn?',$8':'')+") RETURNING *",id(),member.id,account.id,clientKey,clientSessionId,at,
       ...(department?[department.department_id]:[]),...(grantColumn?[account.company_pool_grant_version??null]:[]));
     }
-    return {session,account};
+    return {session,account,...(apiVerification?{apiVerification}: {})};
   }
   async function disableAccount(accountId,{scope}={}){
     return store.transaction(async()=>{
@@ -399,10 +401,15 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
         const counts=new Map((await store.all('SELECT account_id,COUNT(*) bindings FROM harbor.sessions WHERE account_id=ANY($1::text[]) GROUP BY account_id',alternatives.map(a=>a.id))).map(row=>[row.account_id,row.bindings]));
         for(const target of alternatives)target.bindings=counts.get(target.id)||0;
       }
+      let cursor=null;
       for(;;){
-        const sessions=await store.all('SELECT id,protocol,route_version,nightly_enabled,nightly_expires FROM harbor.sessions WHERE account_id=$1 ORDER BY id LIMIT 256 FOR UPDATE',accountId);if(!sessions.length)break;
+        const sessions=await store.all(`SELECT id,protocol,account_id,created,upstream_thread,route_version,nightly_enabled,nightly_expires
+          FROM harbor.sessions WHERE account_id=$1 AND ($2::text IS NULL OR id>$2) ORDER BY id LIMIT 256 FOR UPDATE`,accountId,cursor);
+        if(!sessions.length)break;
+        cursor=sessions.at(-1).id;
         const changes=[];
         for(const session of sessions){
+          if(account.auth_mode==='openai_api'&&await isApiVerificationSession(store,session))continue;
           let target;
           if(account.kind==='codex'){
             const protocol=session.protocol==='responses'?'responses':'chat';if(!states.has(protocol))states.set(protocol,await state(at,{protocol,scope,subscriptionOwners:await readSubscriptionOwners(store,department?.department_id)}));
@@ -416,6 +423,7 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
           changes.push({id:session.id,target:target.id,thread:id(),expires,version:session.route_version,audit:id()});
           if(session.protocol!=='responses')resetTextSessions++;
         }
+        if(!changes.length)continue;
         const records=JSON.stringify(changes),updated=await store.run(`UPDATE harbor.sessions s SET account_id=p.target,upstream_thread=p.thread,route_version=s.route_version+1,nightly_expires=p.expires,updated=$2,
           upstream_id=CASE WHEN s.protocol='responses' THEN s.upstream_id ELSE NULL END,state=CASE WHEN s.protocol='responses' THEN s.state ELSE 'new' END,
           message_count=CASE WHEN s.protocol='responses' THEN s.message_count ELSE 0 END,history_digest=CASE WHEN s.protocol='responses' THEN s.history_digest ELSE '' END,
@@ -451,6 +459,49 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
     const running=()=>{if(isStopping())throw new AppError(503,'调度管理正在关闭','service_stopping');};
     running();const result=await operation(department);running();return result;
   });
+  async function apiKeyAllocationConfiguration(department,{lock=false}={}){
+    const configuration=apiKeyAllocationPolicy(await access.setting(department,'api_key_allocation',{lock}));
+    if(!configuration)failure(503,'API Key 分流配置无效','api_key_allocation_invalid');
+    return configuration;
+  }
+  async function apiKeyAllocationAccounts(department){
+    const rows=await store.all("SELECT id,name,enabled,state,route_block,platform_config,to_jsonb(accounts)->>'external_api_base_url' AS external_api_base_url FROM harbor.accounts WHERE auth_mode='openai_api' AND removed_at IS NULL"+
+      (department?' AND department_id=$1':'')+' ORDER BY name,id',...(department?[department.department_id]:[]));
+    const enabled=await (store.platformAccess??createPostgresPlatformAccess(store,{clock,claudeAvailable:true})).read();
+    return rows.map(({platform_config,external_api_base_url,...row})=>({...row,platform:accountPlatform({platform_config,external_api_base_url})}))
+      .filter(account=>enabled.includes(account.platform));
+  }
+  async function readApiKeyAllocation({scope}={}){
+    const department=await access.resolve(scope,{management:true});
+    const [configuration,accounts]=await Promise.all([apiKeyAllocationConfiguration(department),apiKeyAllocationAccounts(department)]);
+    const budgets=await readApiKeyBudgets(store,accounts.map(account=>account.id));
+    return {configuration,budgets_available:await apiKeyBudgetsInstalled(store),accounts:accounts.map(account=>
+      ({...account,...publicApiKeyBudget(budgets.get(account.id))}))};
+  }
+  async function saveApiKeyAllocation(value,{scope}={}){
+    return managementTransaction(scope,async department=>{
+      if(!value||Object.keys(value).some(key=>!['enabled','expected_version','weights','limits','reset'].includes(key))||
+         !apiKeyAllocationPolicy({enabled:value.enabled,version:value.expected_version}))
+        failure(400,'API Key 分流配置无效','api_key_allocation_invalid');
+      const current=await apiKeyAllocationConfiguration(department,{lock:true});
+      if(current.version!==value.expected_version)failure(409,'API Key 分流已变化，请刷新后重试','api_key_allocation_conflict');
+      const accounts=new Set((await apiKeyAllocationAccounts(department)).map(account=>account.id));
+      const limits=value.limits??{},reset=value.reset??[];
+      if(!limits||typeof limits!=='object'||Array.isArray(limits)||!Array.isArray(reset)||
+         [...Object.keys(limits),...reset].some(id=>!accounts.has(id))||
+         reset.some(id=>!Object.hasOwn(limits,id)))
+        failure(400,'只能设置当前账号池里的 API Key','api_key_allocation_invalid');
+      if(Object.keys(limits).length){
+        if(!await apiKeyBudgetsInstalled(store))failure(503,'API Key USD 用量迁移尚未安装','database_migration_required');
+        for(const [id,limit] of Object.entries(limits).sort(([a],[b])=>a.localeCompare(b)))
+          await saveApiKeyBudget(store,id,limit,{reset:reset.includes(id),at:clock()});
+      }
+      const next={enabled:value.enabled,weights:{},version:current.version+1};
+      await write('api_key_allocation',next,department);
+      await audit(department,'balancing.api_keys',{previous:current,...next,limits,reset},clock());
+      return next;
+    });
+  }
   async function rebaseTemporarySettings(department,settings,schedule){
     const at=clock(),company=department?.department_id===companyPoolDepartmentId;
     const expires=nextTransferReset(at,{nightly:company,...settings},schedule);
@@ -520,7 +571,7 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
     const expires=value.mode!=='manual'?null:department?.department_id===companyPoolDepartmentId
       ?nextTransferReset(at,{nightly:true,...await access.setting(department,'balancing')},await access.setting(department,'transfer_schedule')??{})
       :await access.nextReset(department,at);
-    const next={mode:value.mode,weights,expires,version:current.version+1};
+    const next={mode:value.mode,weights,expires,version:current.version+1,...(value.mode==='manual'?{applied_at:at}:{})};
     await write('routing_weights',next,department);if(value.mode==='auto')await state(clock(),{force:'manual',scope});await audit(department,'balancing.weights',{...next,previous:current},clock());return next;
   }
   async function readPoolAvailability(scope,accountIds,at=clock(),{apiPolicy='inherit'}={}){
@@ -536,10 +587,23 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
       const department=await access.resolve(scope,{management:true}),{settings,packagePolicy,effectiveWeighted,accounts,distribution,schedule,extraView}=await state(at,{scope,persist:false,companyAssetsOnly:true,...(packagePreview?{packagePolicyOverride:{...(await access.setting(department,'account_package_policy')??{enabled:false,smoothing_hours:24,version:0}),enabled:true}}:{})});
       const strategy={configured:settings.weighted,effective:effectiveWeighted,source:department?.department_id===companyPoolDepartmentId?'subscription_quota':packagePolicy.enabled?distribution.system.legacyCompatibility?'legacy_compatibility':'package_capacity':settings.weighted?'hourly_percentage':'legacy',package_policy:packagePolicy};
       const byId=new Map(accounts.map(account=>[account.id,account]));
-      const applied=appliedWeights?await readAppliedSubscriptionWeights(store,distribution.accounts.filter(row=>{
+      const subscriptions=distribution.accounts.filter(row=>{
         const account=byId.get(row.id);
         return account?.kind==='codex'&&account.auth_mode==='subscription';
-      }).map(row=>({id:row.id,account_ids:distribution.displayGroups?.get(row.id)??[row.id]})),{at,departmentId:department?.department_id}):null;
+      });
+      let applied;
+      if(appliedWeights){
+        if(distribution.configuration.mode==='manual'){
+          const appliedAt=distribution.configuration.applied_at??null;
+          applied=new Map(subscriptions.filter(row=>Number.isFinite(row.effective)).map(row=>[
+            row.id,{percent:row.effective,source:'manual',applied_at:appliedAt}
+          ]));
+        }else{
+          applied=await readAppliedSubscriptionWeights(store,subscriptions.map(row=>({
+            id:row.id,account_ids:distribution.displayGroups?.get(row.id)??[row.id]
+          })),{at,departmentId:department?.department_id});
+        }
+      }
       const rows=applied?distribution.accounts.map(row=>applied.has(row.id)?{...row,applied_weight:applied.get(row.id)}:row):distribution.accounts;
       if(explanation){const available=a=>a.enabled&&!a.removed_at&&a.kind==='codex'&&['ready','degraded'].includes(a.state)&&(!a.route_block||a.route_block==='quota_exhausted'),extraScopeRequired=false,next=routingAllocation(distribution,schedule).selected;
         const labels=department?.department_id===companyPoolDepartmentId?new Map(accountChoiceLabels(
@@ -571,24 +635,49 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
       await audit(department,'account.route_recover',account.id,at,{kind:'account',id:account.id});await state(at,{force:'recovery',scope});return true;
     });
   }
-  async function catalogCandidates({at=clock(),policy='inherit',model,protocol='responses',scope,modelSupported,discoverModels=false}={}){
+  async function catalogCandidates({at=clock(),policy='inherit',model,protocol='responses',scope,modelSupported:supportsModel,discoverModels=false,boundSubscriptionId,apiBudgetDemand,nativeMessages=false,diagnoseChannels=false}={}){
+    const matchesProtocol=account=>externalProtocol(account)===(nativeMessages?'messages':'responses');
+    const modelSupported=account=>matchesProtocol(account)&&(!supportsModel||supportsModel(account));
     normalizeConsumptionPolicy(policy,{defaultValue:null});if(!['responses','images'].includes(protocol))failure(503,'推理通道配置无效','routing_configuration');
     const read=async()=>{
-      const whole=await consumerState(at,{scope,protocol,model,modelSupported,discoverModels,persist:false,persistAuto:false,apiPolicy:policy}),groups=consumptionCandidateGroups(policy,whole.accounts),candidates=[],sources={};
+      const whole=await consumerState(at,{scope,protocol,model,modelSupported,discoverModels,apiBudgetDemand,persist:false,persistAuto:false,apiPolicy:policy}),groups=consumptionCandidateGroups(policy,whole.accounts),candidates=[],sources={};
       for(const group of groups){
-        // Discovery cannot publish a model from a source with no candidate account IDs.
-        if(discoverModels&&group.source!==null&&!group.candidates.length)continue;
-        const accountIds=new Set(group.candidates.map(account=>account.id)),view=group.source===null||whole.poolPolicy&&['api_only','api_first'].includes(policy)?whole:await consumerState(at,{scope,protocol,model,modelSupported,discoverModels,persist:false,persistAuto:false,accountIds,apiOnly:group.source==='api',subscriptionOnly:group.source==='subscription',apiPolicy:policy});
+        // An empty source cannot contribute to discovery or dispatch.
+        if(group.source!==null&&!group.candidates.length)continue;
+        const accountIds=new Set(group.candidates.map(account=>account.id)),view=group.source===null||whole.poolPolicy&&usesAutomaticApi(policy)?whole:await consumerState(at,{scope,protocol,model,modelSupported,discoverModels,apiBudgetDemand,persist:false,persistAuto:false,accountIds,apiOnly:group.source==='api',subscriptionOnly:group.source==='subscription',apiPolicy:policy});
         for(const account of view.distribution.eligible){if(group.source!==null&&consumptionSource(account)!==group.source||!(view.distribution.weights.get(account.id)>0)||modelSupported&&!modelSupported(account)||candidates.some(candidate=>candidate.account.id===account.id))continue;candidates.push({account,source:consumptionSource(account),eligible:true,support:'unknown',reason:model?'model_support_unverified':'model_not_selected'});}
       }
       for(const source of ['api','subscription']){
-        const accounts=whole.accounts.filter(account=>consumptionSource(account)===source),configured=accounts.filter(account=>account.enabled&&['ready','degraded'].includes(account.state)&&(source!=='api'||['api_only','api_first'].includes(policy)||account.api_weight>0));
-        sources[source]={accountIds:accounts.map(account=>account.id),configuredIds:configured.map(account=>account.id),quotaExhaustedIds:configured.filter(account=>account.route_block==='quota_exhausted').map(account=>account.id)};
+        const accounts=whole.accounts.filter(account=>consumptionSource(account)===source&&matchesProtocol(account)),configured=accounts.filter(account=>account.enabled&&['ready','degraded'].includes(account.state)&&(source!=='api'||usesAutomaticApi(policy)||account.api_weight>0));
+        sources[source]={accountIds:accounts.map(account=>account.id),configuredIds:configured.map(account=>account.id),quotaExhaustedIds:configured.filter(account=>['quota_exhausted','api_key_budget_exhausted'].includes(account.route_block)).map(account=>account.id)};
       }
       const dedicated=whole.poolPolicy?.dedicatedAccountId
         ? {accountId:whole.poolPolicy.dedicatedAccountId,version:whole.poolPolicy.dedicatedVersion}
         : null;
-      return {candidates,sources,policy,model:model??null,protocol,dedicated};
+      const bound=boundSubscriptionId&&whole.accounts.find(account=>account.id===boundSubscriptionId);
+      const owner=bound&&(whole.ownerView?.(bound)??whole);
+      const pausedBinding=bound?.auth_mode==='subscription'&&bound.enabled&&!bound.removed_at&&
+        ['ready','degraded'].includes(bound.state)&&!bound.route_block&&(!modelSupported||modelSupported(bound))&&
+        owner.temporarySharedWeights&&owner.distribution.pausedSubscriptions?.has(bound.id)&&
+        ['package','package_compatibility'].includes(owner.extraView.classifications.get(bound.id)?.mode)?bound:null;
+      const boundApi=bound&&usablePinnedApiAccount(bound)&&bound.enabled&&
+        (!modelSupported||modelSupported(bound))?bound:null;
+      // Count only accounts in the authenticated policy and protocol. Defer
+      // this work until a failed selection, using the same routing snapshot.
+      function channelFilters(){
+        const seen=new Set(),eligible=new Set(candidates.map(item=>item.account.id));
+        let disabled=0,exhausted=0;
+        for(const group of groups)for(const account of group.candidates){
+          if(!matchesProtocol(account)||seen.has(account.id))continue;
+          seen.add(account.id);
+          if(eligible.has(account.id))continue;
+          if(!account.enabled)disabled++;
+          else if(['quota_exhausted','api_key_budget_exhausted'].includes(account.route_block)||
+            (whole.ownerView?.(account)??whole).extraView.classifications.get(account.id)?.packageAvailable===false)exhausted++;
+        }
+        return {before:seen.size,eligible:eligible.size,disabled,quota_exhausted:exhausted};
+      }
+      return {candidates,sources,policy,model:model??null,protocol,dedicated,pausedBinding,boundApi,...(diagnoseChannels?{channelFilters}:{})};
     };
     if(store.context.getStore())return read();
     await access.initializeOutsideTransaction();
@@ -600,9 +689,9 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
     const account=combined.accounts.find(row=>row.id===accountId&&(row.company_pool_grant_version??null)===grantVersion),scoped=account?combined.ownerView?.(account)??combined:combined,manual=scoped.distribution.subscriptionMode==='manual',classification=scoped.extraView.classifications.get(accountId);
     const manualPositive=manual&&(scoped.temporarySharedWeights?scoped.distribution.weights.get(accountId)>0:scoped.distribution.configuration.weights[accountId]>0);
     const manualMixedExtraAllowed=classification?.mode==='auto_extra'&&manualPositive&&scoped.distribution.manualMixedExtra===true;
-    return {mode:classification?.mode,manual,manualPositive,manualMixedExtraAllowed,retainOrdinaryBinding:scoped.temporarySharedWeights===true&&account?.auth_mode==='subscription'&&!scoped.distribution.pausedSubscriptions?.has(accountId),accountIds:scoped.accounts.filter(account=>account.auth_mode!=='openai_api').map(account=>account.id),packageAlternatives:scoped.distribution.eligible.filter(account=>account.id!==accountId&&(!modelSupported||modelSupported(account))&&account.auth_mode!=='openai_api'&&scoped.distribution.weights.get(account.id)>0&&['package','package_compatibility'].includes(scoped.extraView.classifications.get(account.id)?.mode)).map(account=>account.id)};
+    return {mode:classification?.mode,manual,manualPositive,manualMixedExtraAllowed,pausedCompanySubscription:scoped.temporarySharedWeights===true&&scoped.distribution.pausedSubscriptions?.has(accountId),retainOrdinaryBinding:scoped.temporarySharedWeights===true&&account?.auth_mode==='subscription'&&!scoped.distribution.pausedSubscriptions?.has(accountId),accountIds:scoped.accounts.filter(account=>account.auth_mode!=='openai_api').map(account=>account.id),packageAlternatives:scoped.distribution.eligible.filter(account=>account.id!==accountId&&(!modelSupported||modelSupported(account))&&account.auth_mode!=='openai_api'&&scoped.distribution.weights.get(account.id)>0&&['package','package_compatibility'].includes(scoped.extraView.classifications.get(account.id)?.mode)).map(account=>account.id)};
   }
   const dispatchPreferenceFor=(scope,modelSupported)=>registerExtraDispatchPreferenceReader(request=>extraDispatchPreference({scope,modelSupported,accountId:request.account_id,grantVersion:request.company_pool_grant_version??null,model:request.model,protocol:request.source_channel==='responses'?'responses':'images'}));
   const dispatchPreference=dispatchPreferenceFor(undefined);
-  return {readPoolAvailability,dispatchPreference,dispatchPreferenceFor,extraDispatchPreference,selectAccount,catalogCandidates,resolve,block,disableAccount,recover,syncWeights,saveSettings,saveWeights,readTransferSchedule,saveTransferSchedule,readView};
+  return {readPoolAvailability,dispatchPreference,dispatchPreferenceFor,extraDispatchPreference,selectAccount,catalogCandidates,resolve,block,disableAccount,recover,syncWeights,saveSettings,saveWeights,readApiKeyAllocation,saveApiKeyAllocation,readTransferSchedule,saveTransferSchedule,readView};
 }

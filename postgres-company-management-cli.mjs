@@ -2,7 +2,7 @@ import {constants} from 'node:fs';
 import {open} from 'node:fs/promises';
 import {PostgresStore} from './postgres-store.mjs';
 import {companyCredentialConfigured,migrateCompanyCredentials,postgresGatewayLock} from './postgres-company-credentials.mjs';
-import {completeCompanyPoolRequestHistory,inspectCompanyPoolRollback,migrateCompanyPoolSchema,verifyCompanyPoolSchema} from './postgres-company-pool-schema.mjs';
+import {completeCompanyPoolRequestHistory,inspectCompanyPoolRollback,migrateCompanyPoolPriorAttempts,migrateCompanyPoolSchema,verifyCompanyPoolSchema} from './postgres-company-pool-schema.mjs';
 import {migrateDepartmentDailyQuota,verifyDepartmentDailyQuota} from './postgres-department-daily-quota.mjs';
 import {migrateAccountResetCredits,verifyAccountResetCredits} from './postgres-account-reset-credits.mjs';
 import {verifyDepartmentIsolationAvailability} from './postgres-departments.mjs';
@@ -12,7 +12,7 @@ import {createPostgresCompanyPoolAccountGrants,migrateCompanyPoolAccountGrants,v
 import {adminCredentialId} from './auth.mjs';
 import {createDepartmentScopeIssuer} from './department-access.mjs';
 
-const usage='用法: node postgres-company-management-cli.mjs --check、--check-rollback 、--backfill-request-history [批大小]、--validate-request-history 或 --apply / --apply-defer-request-history <原部门ID> <旧配置文件> <公司配置文件> [运行角色] [--share-account=<原账号ID>]…';
+const usage='用法: node postgres-company-management-cli.mjs --check、--check-rollback 、--backfill-request-history [批大小]、--validate-request-history、--apply-prior-attempt-pools 或 --apply / --apply-defer-request-history <原部门ID> <旧配置文件> <公司配置文件> [运行角色] [--share-account=<原账号ID>]…';
 async function readPasswordHash(path){
   const file=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try{
@@ -56,15 +56,19 @@ async function main(args){
     shareIds.some(id=>!/^[a-zA-Z0-9-]{1,100}$/.test(id))))throw Error('company_management_arguments_invalid');
   const backfill=action==='--backfill-request-history',validateHistory=action==='--validate-request-history';
   const batchSize=backfill&&args.length===2?Number(departmentId):1000;
-  const readOrValidate=['--check','--check-rollback','--validate-request-history'].includes(action)&&args.length===1;
+  const standaloneAction=['--check','--check-rollback','--validate-request-history','--apply-prior-attempt-pools'].includes(action)&&args.length===1;
   const boundedBatch=backfill&&(args.length===1||args.length===2&&/^[1-9][0-9]{0,3}$/.test(departmentId)&&batchSize<=5000);
-  if(!process.env.HARBOR_DATABASE_URL||!(readOrValidate||boundedBatch||apply&&[4,5].includes(positionals.length))){
+  if(!process.env.HARBOR_DATABASE_URL||!(standaloneAction||boundedBatch||apply&&[4,5].includes(positionals.length))){
     console.error(usage);
     throw Error('company_management_arguments_invalid');
   }
   const store=new PostgresStore({connectionString:process.env.HARBOR_DATABASE_URL,poolSize:1,
     ...(validateHistory?{statementTimeoutMs:180000}:{})});
   try{
+    if(action==='--apply-prior-attempt-pools'){
+      console.log(JSON.stringify(await migrateCompanyPoolPriorAttempts(store)));
+      return;
+    }
     if(backfill||validateHistory){
       console.log(JSON.stringify(await completeCompanyPoolRequestHistory(store,{batchSize,validate:validateHistory})));
       return;

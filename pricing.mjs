@@ -1,6 +1,7 @@
 import {rollingReferenceWindow} from './reference-window.mjs';
 import {createHash} from 'node:crypto';
 import seed from './pricing-data.mjs';
+import {claudeHaikuLongPromptRate} from './claude-reference-prices.mjs';
 import {geminiLongPromptRate,geminiReferenceRates,withGeminiReferenceAliases} from './gemini-reference-prices.mjs';
 import {fetchModelReleaseDates,mergeModelReleaseDates,modelReleaseRegistry,modelReleaseSetting} from './model-release-dates.mjs';
 
@@ -80,7 +81,7 @@ export function quoteReference(row,book={rates:seed.rates,aliases:[]},revision=n
   const {input=0,output=0,cached=0}=row;
   if(![input,output,cached].every(n=>Number.isSafeInteger(n)&&n>=0)||cached>input)return empty('unmetered',chosen,revision);
   if(input===0&&output===0)return {state:'priced',model:chosen,modelSource,revision,...Object.fromEntries(fields.map(k=>[k+'Atoms',0n]))};
-  const {short,long,threshold}=geminiLongPromptRate;
+  const {short,long,threshold}=model===claudeHaikuLongPromptRate.short?claudeHaikuLongPromptRate:geminiLongPromptRate;
   const rateModel=model===short&&input>threshold&&Object.hasOwn(book.rates,long)?long:model;
   const rate=rateModel?book.rates[rateModel]:null;
   if(!rate||cached>0&&rate.cached===null)return empty('unpriced',chosen,revision);

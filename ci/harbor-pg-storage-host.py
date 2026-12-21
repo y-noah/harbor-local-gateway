@@ -242,6 +242,7 @@ def verified_runtime_tools(plan,journal):
  return {name:manifest['files'][name] for name in MUTABLE_TOOLS}
 
 class Host:
+ periodic_backups=True
  def __init__(self):
   need(os.geteuid()==0,'host_root_required');raw=private(PLAN,262144);self.planSha256=sha(raw);self.plan=json.loads(raw);p=self.plan
   need(p.get('scope')=='harbor-pg-storage-move-v1' and p.get('approved') is True and re.fullmatch('[a-f0-9]{32}',p.get('runId','')),'host_plan_unapproved')
@@ -263,7 +264,7 @@ class Host:
   self.core=load(CORE,'harbor_pg_storage_core')
   self.wrapper=load(DEPLOY,'harbor_storage_wrapper');self.entry=load(ENTRY,'harbor_storage_entry');self.upgrade=load(UPGRADE,'harbor_storage_upgrade');self.pg=load(COMPOSE,'harbor_storage_compose');self.runtime=load(RUNTIME,'harbor_storage_entry_runtime')
   need(getattr(self.pg,'STORAGE_STARTUP_CONTRACT',None)=='harbor-pg-storage-boot-v1','host_factory_guard_not_installed')
-  self.config=self.entry.private_json(Path('/etc/harbor-gateway-deploy.json'));self.poll_interval_seconds=supervision_interval(self.config);self.j=json.loads(private(STATE)) if STATE.exists() else {'scope':p['scope'],'runId':p['runId'],'phase':'planned'}
+  self.config=self.entry.private_json(Path('/etc/harbor-gateway-deploy.json'));self.periodic_backups=self.core.periodic_backups_enabled(self.config);self.poll_interval_seconds=supervision_interval(self.config);self.j=json.loads(private(STATE)) if STATE.exists() else {'scope':p['scope'],'runId':p['runId'],'phase':'planned'}
   need(self.j.get('scope')==p['scope'] and self.j.get('runId')==p['runId'],'host_state_scope_changed');self.api={**vars(self.wrapper),'STACK':p.get('materialsDirectory')};self.gw=None;self.worker=None;self.active=None;self.ticket=None
   if self.runtimeTools is not None:
    ticket=self.upgrade.private_json(RUNTIME_TICKET);self.upgrade.validate_ticket(ticket,ticket['to']['image'],self.config);self.upgrade.verify_installed_tools(ticket);self.upgrade.record_for(self.entry.private_json(self.entry.ACTIVE)['approval'])
@@ -277,9 +278,18 @@ class Host:
  def row(self,name):
   rows=json.loads(run(['/usr/bin/docker','container','inspect',name]));need(len(rows)==1,'host_container_ambiguous');return rows[0]
  def immutable(self,name,expected=None):
-  row=self.row(name);frozen=(expected or self.plan['containers'][name]);need(row.get('Id')==frozen['id'] and sig(row)==frozen['signature'],'host_container_changed');return row
+  row=self.row(name)
+  frozen=expected or self.plan['containers'][name]
+  need(row.get('Id')==frozen['id'],'host_container_changed')
+  if sig(row)==frozen['signature']:return row
+  # Docker can serialize an empty DNS list differently after a daemon restart.
+  host_config=row.get('HostConfig',{})
+  if name==PG and expected is None and 'Dns' in host_config and host_config['Dns'] in (None,[]):
+   alternate={**row,'HostConfig':{**host_config,'Dns':[] if host_config['Dns'] is None else None}}
+   if sig(alternate)==frozen['signature']:return row
+  raise RuntimeError('host_container_changed')
  def state_unit(self,name,allow_absent=False):
-  result=subprocess.run(['/usr/bin/systemctl','show',name,'--property=LoadState,ActiveState,SubState,MainPID,UnitFileState,ControlGroup,Result,ExecMainStatus,InvocationID'],stdin=subprocess.DEVNULL,capture_output=True,timeout=30);state=dict(v.split('=',1) for v in result.stdout.decode().splitlines() if '=' in v)
+  result=subprocess.run(['/usr/bin/systemctl','show',name,'--property=LoadState,ActiveState,SubState,MainPID,UnitFileState,ControlGroup,Result,ExecMainStatus,InvocationID,ExecMainStartTimestampMonotonic,ExecMainExitTimestampMonotonic'],stdin=subprocess.DEVNULL,capture_output=True,timeout=30);state=dict(v.split('=',1) for v in result.stdout.decode().splitlines() if '=' in v)
   need(result.returncode==0 or allow_absent and result.returncode==1 and state.get('LoadState')=='not-found','host_command_failed');return state
  def target_disk(self):
   uuid_expected=self.plan.get('targetFilesystemUuid');need(isinstance(uuid_expected,str) and re.fullmatch('[a-fA-F0-9-]{8,64}',uuid_expected),'host_target_uuid_missing')
@@ -602,14 +612,14 @@ class Host:
   def ready():
    row=self.immutable(PG)
    if not row['State']['Running'] or row['State'].get('Health',{}).get('Status')!='healthy':return False
-   p=subprocess.run(BACKUP+['check'],stdin=subprocess.DEVNULL,capture_output=True,timeout=60);return p.returncode==0
+   p=self.entry.tools_run(BACKUP+['check'],stdin=subprocess.DEVNULL,capture_output=True,timeout=60);return p.returncode==0
   wait(ready,120,'host_pg_tls_not_ready')
   # Exact container namespace must see the newly bound host device/inode.
   node="import {stat,readFile} from 'node:fs/promises';const cfg=JSON.parse(process.argv[1]);for(const row of cfg){const v=await stat(row.path,{bigint:true});if(String(v.dev)!==row.dev||String(v.ino)!==row.ino)process.exit(1);}console.log(JSON.stringify({mountsVerified:true}));"
   cfg=[{'path':str(p),'dev':str(p.stat().st_dev),'ino':str(p.stat().st_ino)} for p in [self.core.SOURCE_DB,self.core.SOURCE_ARCHIVE]]
   need(json.loads(run(['/usr/bin/docker','exec',PG,'/usr/local/bin/node','--input-type=module','-e',node,json.dumps(cfg)]))=={'mountsVerified':True},'host_pg_namespace_mount_mismatch')
   # This is one fresh archived WAL segment, not a basebackup or PITR rehearsal.
-  run(BACKUP+['retention-prepare'],timeout=120)
+  retained=self.entry.tools_run(BACKUP+['retention-prepare'],stdin=subprocess.DEVNULL,capture_output=True,timeout=120);need(retained.returncode==0,'host_command_failed')
   budget=self.pg.preflight_timeout_seconds(self.config.get('postgres_preflight_timeout_seconds',30));run(['/usr/bin/docker','exec',PG,'gosu','postgres','/usr/local/bin/node','--input-type=module','-e',WAL_PROBE,str(budget*1000)],timeout=budget*2+10)
  def material_mover(self):
   selected=self.plan.get('materialMove')
@@ -744,8 +754,20 @@ class Host:
   need(intent.get('state')=='installed','host_gate_not_owned');self.upgrade.gate_remove(self.entry,gate);self.j['gateIntent']['state']='removed';self.save(self.j)
  def restore_writers(self,original,nonblocking):
   need(nonblocking is True,'host_writer_restore_must_not_wait_on_self')
+  if not self.periodic_backups:self.verify_disabled_backup_writers();return
   for name in reversed(self.core.WRITERS):
    if original.get(name,{}).get('ActiveState') in ['active','activating','reloading']:run(['/usr/bin/systemctl','start','--no-block',name])
+ def verify_disabled_backup_writers(self):
+  # The operator stops/disables producers explicitly. Never turn this check
+  # into a stop of storage supervision, PostgreSQL, WAL archiving or the app.
+  for name in self.core.WRITERS:
+   row=self.state_unit(name)
+   no_process=row.get('MainPID')=='0' or name.endswith('.timer') and 'MainPID' not in row
+   need(row.get('LoadState')=='loaded' and row.get('ActiveState') in ['inactive','failed'] and no_process,'host_disabled_backup_writer_active')
+   group=row.get('ControlGroup','')
+   if group:
+    need(group.startswith('/') and group==os.path.normpath(group) and group!='/','host_writer_cgroup_invalid');path=Path('/sys/fs/cgroup')/group.lstrip('/')
+    if path.exists():need(dict(v.split() for v in (path/'cgroup.events').read_text().splitlines()).get('populated')=='0','host_disabled_backup_writer_active')
  def record_failure(self,journal,old_data_allowed):
   journal['failure']={'oldDataRollbackAllowedForExplicitRecovery':old_data_allowed,'automaticOldDataRollback':False,**failure_summary(sys.exc_info()[1])};self.save(journal)
  def require_boot_guard_and_mounts(self):
@@ -801,6 +823,7 @@ class Host:
   if action=='boot-online':self.signal_online_ready()
   return {'runningInstanceHandoff':True,'noContainerRestart':True}
  def verify_writer_restoration(self,original):
+  if not self.periodic_backups:self.verify_disabled_backup_writers();return
   for name,previous in original.items():
    if previous.get('ActiveState') not in ['active','activating','reloading']:continue
    def restored():
@@ -808,8 +831,10 @@ class Host:
     if state.get('ActiveState')=='failed':raise RuntimeError('host_writer_restore_failed')
     if name.endswith('.timer'):return state.get('ActiveState')=='active'
     if name.endswith('maintain-base.service'):
-     if state.get('InvocationID') in [None,'',previous.get('InvocationID')]:return False
-     if state.get('ActiveState')=='inactive':return state.get('Result')=='success' and state.get('ExecMainStatus')=='0'
+     started=state.get('ExecMainStartTimestampMonotonic','');before=previous.get('ExecMainStartTimestampMonotonic','');ended=state.get('ExecMainExitTimestampMonotonic','')
+     newer_start=all(isinstance(value,str) and value.isdecimal() for value in [started,before]) and int(started)>0 and started!=before
+     if state.get('ActiveState')=='inactive':return newer_start and isinstance(ended,str) and ended.isdecimal() and int(ended)>=int(started) and state.get('Result')=='success' and state.get('ExecMainStatus')=='0'
+     if not newer_start and state.get('InvocationID') in [None,'',previous.get('InvocationID')]:return False
      return int(state.get('MainPID','0'))>0 and (state.get('ActiveState')=='active' or state.get('ActiveState')=='activating' and state.get('SubState')=='start')
     return state.get('ActiveState')=='active' and int(state.get('MainPID','0'))>0
    wait(restored,120,'host_writer_restore_failed')
@@ -869,6 +894,7 @@ class Host:
   if record.get('phase')=='complete':next_control={'mode':'running'}
   else:
    need(mode=='recovering' and control.get('selectedActiveDigest')==binding and record.get('phase') in ['committing','committed'],'host_runtime_pending_authorization_missing');next_control={'mode':'recovering','selectedActiveDigest':binding}
+  self.restore_deployment_backups()
   self.j['runtimeControl']=next_control;operation=self.j.pop('plannedOperation',None)
   if operation:self.j['resolvedOperation']={'nonce':operation['nonce'],'activeIdentityDigest':binding}
   self.j.pop('runtimeRecovery',None);self.j.pop('entryBootstrap',None);self.j.pop('writersPauseStarted',None);self.save(self.j)
@@ -946,6 +972,8 @@ class Host:
   rows={row.get('Name'):row for row in values};need(set(rows)=={'/'+name for name in names},'host_runtime_inspection_invalid');return {name:rows['/'+name] for name in names}
  def runtime_step(self):
   mode=self.core.runtime_mode(self.j)
+  if mode=='planned' and self.j.get('plannedOperation',{}).get('owner') is not None:
+   self.require_finished_deployment_owner();return self.reconcile_planned_operation()
   if mode in ['paused','planned']:return {'paused':True}
   need(self.j.get('phase') in ['complete','runtime-recovering','runtime-entry-pending'],'host_runtime_phase_not_ready')
   # The steady path is one bounded Docker inspect plus cheap root JSON/tuple
@@ -1017,8 +1045,79 @@ class Host:
   self.load_current_durable_active();binding=self.upgrade.digest(self.upgrade.active_identity(self.active))
   allowed=binding==operation['beforeActiveDigest'] or success is not False and self.active['image']==operation['requestedImage']
   need(allowed,'host_planned_result_unknown');self.verify_runtime_facts();need(self.upgrade.digest(self.upgrade.active_identity(self.entry.private_json(self.entry.ACTIVE)))==binding,'host_active_changed')
-  # This is fact-only: it cannot resume a held entry or start a failed service.
+  # It cannot resume a held entry or start business services. Only the exact
+  # backup services paused by this operation may be restored after these facts.
+  self.restore_deployment_backups()
   self.record_runtime_ready(resolve_operation=True);return {'released':True,'originalRestored':binding==operation['beforeActiveDigest']}
+
+ def require_finished_deployment_owner(self):
+  operation=self.j['plannedOperation'];owner=operation.get('owner',{})
+  need(operation.get('runId')==self.plan['runId'] and isinstance(operation.get('bootId'),str) and re.fullmatch('[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}',operation['bootId']) and isinstance(operation.get('targetTicketDigest'),str) and re.fullmatch('[a-f0-9]{64}',operation['targetTicketDigest']),'host_deployment_operation_unknown')
+  need(type(owner.get('pid')) is int and owner['pid']>1 and isinstance(owner.get('ticks'),str) and re.fullmatch('[0-9]+',owner['ticks']),'host_deployment_owner_unknown')
+  same_boot=operation.get('bootId')==Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+  def gone(pid,ticks):
+   try:return not same_boot or self.entry.process_ticks(pid)!=ticks
+   except (FileNotFoundError,ProcessLookupError):return True
+  need(gone(owner['pid'],owner['ticks']),'host_deployment_owner_active')
+  identifier=operation.get('targetApproval',{}).get('deploymentId')
+  need(isinstance(identifier,str) and re.fullmatch('[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}',identifier),'host_deployment_runner_unknown')
+  directory=self.upgrade.RELEASES/'runners'/identifier
+  if directory.exists():
+   request=self.entry.private_json(directory/'request.json');process=self.entry.private_json(directory/'process.json')
+   need(request.get('ticketDigest')==operation['targetTicketDigest'] and process.get('deploymentId')==identifier and type(process.get('pid')) is int and process['pid']>1 and isinstance(process.get('startTicks'),str) and re.fullmatch('[0-9]+',process['startTicks']),'host_deployment_runner_unknown')
+   need(gone(process['pid'],process['startTicks']),'host_deployment_runner_active')
+
+ def pause_deployment_backups(self):
+  operation=self.j['plannedOperation']
+  need(set(operation.get('backupWriters',{}))==set(self.core.WRITERS),'host_deployment_backup_snapshot_unknown')
+  if operation.get('backupPhase') in ['paused','restoring','restored']:return
+  need(operation.get('backupPhase')=='pausing','host_deployment_backup_phase_unknown')
+  for name in self.core.WRITERS:run(['/usr/bin/systemctl','stop',name],timeout=600)
+  for name in self.core.WRITERS:
+   row=self.state_unit(name)
+   no_process=row.get('MainPID')=='0' or name.endswith('.timer') and 'MainPID' not in row
+   need(row.get('ActiveState') in ['inactive','failed'] and no_process,'host_deployment_backup_not_stopped')
+   group=row.get('ControlGroup','')
+   if group:
+    need(group.startswith('/') and group==os.path.normpath(group) and group!='/','host_writer_cgroup_invalid');path=Path('/sys/fs/cgroup')/group.lstrip('/')
+    if path.exists():need(dict(v.split() for v in (path/'cgroup.events').read_text().splitlines()).get('populated')=='0','host_writer_descendants_active')
+  operation['backupPhase']='paused';self.save(self.j)
+
+ def restore_deployment_backups(self):
+  operation=self.j.get('plannedOperation',{})
+  if 'backupWriters' not in operation:return
+  if not self.periodic_backups:
+   self.verify_disabled_backup_writers();return
+  self.pause_deployment_backups()
+  if operation['backupPhase']=='restored':return
+  operation['backupPhase']='restoring';self.save(self.j)
+  original=operation['backupWriters']
+  restoration=operation.get('backupRestore')
+  if restoration is None:
+   restoration={'bootId':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),'units':{}}
+   for name in self.core.WRITERS:
+    if original[name].get('ActiveState') not in ['active','activating','reloading']:continue
+    row=self.state_unit(name)
+    need(row.get('ActiveState') in ['inactive','failed'],'host_deployment_backup_restore_unexpected')
+    if not name.endswith('.timer'):need(row.get('MainPID')=='0' and all(isinstance(row.get(key),str) and row[key].isdecimal() for key in ['ExecMainStartTimestampMonotonic','ExecMainExitTimestampMonotonic']),'host_deployment_backup_restore_unknown')
+    restoration['units'][name]={'before':row,'requested':False}
+   operation['backupRestore']=restoration;self.save(self.j)
+  need(restoration.get('bootId')==Path('/proc/sys/kernel/random/boot_id').read_text().strip() and set(restoration.get('units',{}))=={name for name,row in original.items() if row.get('ActiveState') in ['active','activating','reloading']},'host_deployment_backup_restore_changed')
+  for name in reversed(self.core.WRITERS):
+   previous=original[name]
+   if previous.get('ActiveState') not in ['active','activating','reloading']:continue
+   intent=restoration['units'][name];before=intent['before'];row=self.state_unit(name)
+   started=row.get('ExecMainStartTimestampMonotonic','')
+   # Successful inactive oneshots clear InvocationID. Their completed process
+   # timestamps survive and prove that this saved start intent already ran.
+   fresh=(bool(row.get('InvocationID')) and row['InvocationID']!=before.get('InvocationID')) or (isinstance(started,str) and started.isdecimal() and int(started)>0 and started!=before.get('ExecMainStartTimestampMonotonic'))
+   if not fresh:
+    intent['requested']=True;self.save(self.j)
+    run(['/usr/bin/systemctl','start','--no-block',name])
+  expected={name:{**row,**restoration['units'][name]['before'],'ActiveState':row['ActiveState']} for name,row in original.items() if name in restoration['units']}
+  self.verify_writer_restoration(expected)
+  for name,intent in restoration['units'].items():intent['observed']=self.state_unit(name)
+  operation['backupPhase']='restored';self.save(self.j)
  def archive_adopt_facts(self):
   approved=self.plan.get('archivePrecopy');need(isinstance(approved,dict),'host_archive_adopt_unapproved')
   purpose=Path(approved.get('directory',''));need(purpose.parent==ROOT and purpose.name not in ['','postgres'] and purpose==Path(os.path.normpath(purpose)),'host_archive_adopt_path_invalid')
@@ -1231,7 +1330,23 @@ def deployment_begin(config,image,deployment_fd):
  with locks(host,deployment_fd):
   host.reload_locked_state();need(host.j.get('phase')=='complete' and host.j.get('runtimeControl',{}).get('mode','running')=='running' and not host.j.get('plannedOperation'),'host_runtime_operation_pending');host.load_current_durable_active();host.data_mounts();host.require_docker_restart_disabled()
   before=host.upgrade.digest(host.upgrade.active_identity(host.active));ticket=host.upgrade.validate_ticket(host.upgrade.private_json(host.upgrade.TICKET),image,config);need(ticket['from']['activeIdentityDigest']==before,'host_planned_source_approval_changed');target=host.upgrade.approval_binding(host.upgrade.approval(ticket))
-  nonce=uuid.uuid4().hex;host.j['plannedOperation']={'nonce':nonce,'runId':host.plan['runId'],'bootId':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),'beforeActiveDigest':before,'requestedImage':image,'targetTicketDigest':host.upgrade.digest(ticket),'targetApproval':target};host.j['runtimeControl']={'mode':'planned'};host.save(host.j);return nonce
+  backup_state={}
+  if host.periodic_backups:
+   writers={name:host.state_unit(name) for name in host.core.WRITERS}
+   need(all(row.get('LoadState')=='loaded' and row.get('ActiveState') in ['active','activating','reloading','inactive','failed'] for row in writers.values()),'host_deployment_backup_state_unknown')
+   backup_state={'backupWriters':writers,'backupPhase':'pausing'}
+  else:
+   host.verify_disabled_backup_writers()
+  nonce=uuid.uuid4().hex;host.j['plannedOperation']={'nonce':nonce,'runId':host.plan['runId'],'bootId':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),'beforeActiveDigest':before,'requestedImage':image,'targetTicketDigest':host.upgrade.digest(ticket),'targetApproval':target,'owner':{'pid':os.getpid(),'ticks':host.entry.process_ticks(os.getpid())},**backup_state};host.j['runtimeControl']={'mode':'planned'};host.save(host.j)
+  if not backup_state:return nonce
+  try:host.pause_deployment_backups()
+  except BaseException:
+   # Preserve the original failure. If stopping is still unknown, the durable
+   # supervisor retries only after both owner and registered runner are gone.
+   try:host.reconcile_planned_operation(False)
+   except (RuntimeError,OSError,ValueError,subprocess.TimeoutExpired):pass
+   raise
+  return nonce
 
 def deployment_finish(config,nonce,success,deployment_fd):
  need(type(success) is bool,'host_deployment_result_invalid');host=Host();need(config==host.config,'host_factory_root_configuration_changed')

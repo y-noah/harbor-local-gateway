@@ -22,7 +22,7 @@ const condition=async predicate=>{const end=Date.now()+5000;while(!await predica
 const listen=server=>new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 const close=server=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve);});
 async function fixture(t,{allowed=null,options={}}={}){
- const root=new PostgresStore(connection()),database='harbor_test_'+randomUUID().replaceAll('-','');await root.query('CREATE DATABASE '+database);const store=new PostgresStore({...connection(database),poolSize:6});t.after(async()=>{await store.close();await root.query('DROP DATABASE '+database);await root.close();});await store.migrate();const admin=createPostgresMemberAdmin(store,{encryptionKey:randomBytes(32)}),member=(await admin.handle('/api/admin/members','POST',{name:'合成目录员工',quota:null,expires:null,allowed_models:allowed})).value;t.after(()=>admin.close());const devices=createPostgresDeviceAccess(store),catalogs=new Map(),seen=[],transport=createResponsesTransport({credentials:async(_binary,home)=>({token:'synthetic-upstream',accountId:home}),version:async()=>'synthetic-version',fetchImpl:async(_url,init)=>{assert.equal(store.context.getStore(),undefined,'upstream IO must not own DB transaction');return fetch('http://127.0.0.1:'+upstream.address().port+'/'+encodeURIComponent(init.headers['ChatGPT-Account-ID']??init.headers['chatgpt-account-id']??'unknown'),init);}});let gate=null;
+ const root=new PostgresStore(connection()),database='harbor_test_'+randomUUID().replaceAll('-','');await root.query('CREATE DATABASE '+database);const store=new PostgresStore({...connection(database),poolSize:6});t.after(async()=>{await store.close();await root.query('DROP DATABASE '+database);await root.close();});await store.migrate();await store.run("INSERT INTO harbor.gateway_settings(name,value) VALUES('api_key_allocation',$1)",JSON.stringify({enabled:true,weights:{},version:0}));const admin=createPostgresMemberAdmin(store,{encryptionKey:randomBytes(32)}),member=(await admin.handle('/api/admin/members','POST',{name:'合成目录员工',quota:null,expires:null,allowed_models:allowed})).value;t.after(()=>admin.close());const devices=createPostgresDeviceAccess(store),catalogs=new Map(),seen=[],transport=createResponsesTransport({credentials:async(_binary,home)=>({token:'synthetic-upstream',accountId:home}),version:async()=>'synthetic-version',fetchImpl:async(_url,init)=>{assert.equal(store.context.getStore(),undefined,'upstream IO must not own DB transaction');return fetch('http://127.0.0.1:'+upstream.address().port+'/'+encodeURIComponent(init.headers['ChatGPT-Account-ID']??init.headers['chatgpt-account-id']??'unknown'),init);}});let gate=null;
  const upstream=http.createServer(async(req,res)=>{const id=decodeURIComponent(req.url.slice(1));seen.push(id);if(gate)await gate;const value=catalogs.get(id);if(value instanceof Error){res.statusCode=502;res.end('{}');return;}res.setHeader('Content-Type','application/json');res.end(JSON.stringify({models:value??[]}));});await listen(upstream);t.after(()=>close(upstream));
  const backend=createPostgresClientCatalog(store,{deviceAccess:devices,transportForAccount:async account=>({models:async params=>{assert.equal(store.context.getStore(),undefined);const value=catalogs.get(account.id);if(typeof value==='function')return value(params);return transport.models({...params,home:account.id});}}),...options}),server=http.createServer((req,res)=>{void backend.handle(req,res).then(handled=>{if(!handled){res.statusCode=404;res.end();}}).catch(error=>{res.statusCode=error.status||500;res.end(JSON.stringify({code:error.code}));});});await listen(server);t.after(async()=>{await backend.close();await close(server);});
  const account=async({mode='subscription',models=[{slug:'synthetic-model',display_name:'合成模型',supported_reasoning_levels:[{effort:'low'}]}],last=1,state='ready'}={})=>{const id=randomUUID();catalogs.set(id,Array.isArray(models)&&mode==='subscription'?models.map(syntheticCodexProfile):models);await store.run("INSERT INTO harbor.accounts(id,name,home,auth_mode,state,last_used) VALUES($1,'合成目录来源',$1,$2,$3,$4)",id,mode,state,last);return id;};
@@ -31,6 +31,23 @@ async function fixture(t,{allowed=null,options={}}={}){
 }
 test('client model catalogs merge the latest subscription and API provider metadata, preserving both response formats',integration,async t=>{
  const f=await fixture(t),old=await f.account({last:1,models:[{slug:'old-model'}]}),latest=await f.account({last:2,models:[{slug:'shared',display_name:'订阅'},{slug:'subscription-only'}]}),api=await f.account({mode:'openai_api',models:[{slug:'shared',display_name:'API覆盖',supported_reasoning_levels:[{effort:'high'}]},{slug:'api-only'}]});const response=await f.call(),value=await response.json();assert.equal(response.status,200);assert.deepEqual(value.data.slice(0,2).map(m=>m.id),['codex','claude']);assert.deepEqual(value.data.slice(2).map(m=>m.id),['shared','subscription-only','api-only']);assert.deepEqual(value.models.map(m=>m.slug),['subscription-only']);assert.deepEqual(value.catalog_status.model_metadata.missing.map(m=>m.slug),['shared','api-only']);assert.equal(value.catalog_status.complete,true);assert.deepEqual(new Set(f.seen),new Set([latest,api]));assert.ok(!f.seen.includes(old));const codex=await (await f.call('/v1/codex/models')).json();assert.deepEqual(codex.models,value.models);assert.equal(codex.data,undefined);
+});
+test('subscription recovery preserves the selector when live and bundled model profiles differ',integration,async t=>{
+ const allowed=['gpt-6.2-sol','gpt-6-luna'];
+ const denied='gpt-6.2-astra';
+ const f=await fixture(t,{allowed});
+ await f.account({mode:'openai_api',models:[...allowed,denied].map(slug=>({slug}))});
+ const path='/v1/codex/models?client_version=0.172.0';
+ const before=await f.call(path);
+ assert.equal(before.status,200);
+ assert.deepEqual((await before.json()).models.map(row=>row.slug).sort(),allowed.slice().sort());
+ await f.account({models:[...allowed,denied].map(slug=>({slug,display_name:'Live '+slug}))});
+ const recovered=await f.call(path);
+ assert.equal(recovered.status,200);
+ const value=await recovered.json();
+ assert.deepEqual(value.models.map(row=>row.slug).sort(),allowed.slice().sort());
+ assert.equal(value.catalog_status.sources.successful,2);
+ assert.deepEqual(value.catalog_status.model_metadata.missing,[]);
 });
 test('restricted Keys expose exact allowed models and no aliases, and administrator cookies cannot replace the employee Key',integration,async t=>{
  const f=await fixture(t,{allowed:['allowed-model']});await f.account({models:[{slug:'allowed-model',display_name:'可用'},{slug:'denied-model'}]});const value=await (await f.call()).json();assert.deepEqual(value.data.map(m=>m.id),['allowed-model']);assert.equal((await f.call('/v1/models','',{cookie:'harbor_session=synthetic-admin'})).status,401);assert.equal((await f.call('/v1/codex/image-mcp.mjs','',{cookie:'harbor_session=synthetic-admin'})).status,401);
@@ -217,4 +234,15 @@ test('official API selector export preserves its complete public profile, unknow
 
 test('malformed nested subscription metadata cannot break a downloaded selector or hide its available model name',integration,async t=>{
  const f=await fixture(t);await f.account({models:[{slug:'malformed-source',additional_speed_tiers:42},{slug:'malformed-tools',model_messages:{instructions_template:'Synthetic',tools:42}}]});const value=await(await f.call()).json();assert.deepEqual(value.data.slice(2).map(row=>row.id),['malformed-source','malformed-tools']);assert.deepEqual(value.models,[]);assert.equal(value.catalog_status.complete,true);assert.deepEqual(value.catalog_status.model_metadata.missing.map(row=>row.reason),['metadata_unavailable','metadata_unavailable']);
+});
+
+test('an external Responses API exposes model IDs without attributing them to OpenAI',integration,async t=>{
+ const f=await fixture(t,{allowed:['claude-synthetic']});
+ await f.store.query(readFileSync(new URL('../migrations/external-api-file-routing.sql',import.meta.url),'utf8'));
+ const account=await f.account({mode:'openai_api',models:[{slug:'claude-synthetic'},{slug:'claude-denied'}]});
+ await f.store.run('UPDATE harbor.accounts SET external_api_base_url=$1 WHERE id=$2','https://synthetic.example/v1',account);
+ const response=await f.call('/v1/models');
+ assert.equal(response.status,200);
+ const value=await response.json();
+ assert.deepEqual(value.data,[{id:'claude-synthetic',object:'model',owned_by:'external_api'}]);
 });

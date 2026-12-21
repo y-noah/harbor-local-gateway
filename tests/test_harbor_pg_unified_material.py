@@ -145,6 +145,28 @@ class Unified(unittest.TestCase):
    self.assertNotEqual(h.sig(changed),frozen)
   host=object.__new__(h.Host);host.plan={'containers':{h.GW:{'id':row['Id'],'signature':frozen}}};host.row=lambda _:copy.deepcopy(row);self.assertEqual(host.immutable(h.GW)['Config']['User'],'1000:1000');row['Config']['User']='0:0'
   with self.assertRaisesRegex(RuntimeError,'host_container_changed'):host.immutable(h.GW)
+ def test_postgres_inspect_accepts_only_equivalent_empty_dns(self):
+  host=object.__new__(h.Host)
+  approved={'Id':'a'*64,'Image':'approved','Config':{},'HostConfig':{'Dns':None},'Mounts':[]}
+  frozen={'id':approved['Id'],'signature':h.sig(approved)}
+  host.plan={'containers':{h.PG:frozen,h.GW:frozen}}
+  observed={**approved,'HostConfig':{'Dns':[]}}
+  host.row=lambda _:observed
+  self.assertIs(host.immutable(h.PG),observed)
+  with self.assertRaisesRegex(RuntimeError,'host_container_changed'):host.immutable(h.GW)
+  with self.assertRaisesRegex(RuntimeError,'host_container_changed'):host.immutable(h.PG,frozen)
+  for fault in [
+   {**observed,'Id':'b'*64},
+   {**observed,'HostConfig':{}},
+   {**observed,'HostConfig':{'Dns':['192.0.2.1']}},
+   {**observed,'HostConfig':{'Dns':[],'Privileged':True}},
+  ]:
+   with self.subTest(fault=fault):
+    host.row=lambda _:fault
+    with self.assertRaisesRegex(RuntimeError,'host_container_changed'):host.immutable(h.PG)
+  host.plan['containers'][h.PG]={**frozen,'signature':h.sig(observed)}
+  host.row=lambda _:approved
+  self.assertIs(host.immutable(h.PG),approved)
  def test_external_plan_low_boolean_never_selects_source_qualification(self):
   host=object.__new__(h.Host);host.plan={'sourceStorageLow':True};host.j={};self.assertFalse(host.source_low_recovery_selected())
  def test_source_recovery_rejects_boot_arm_or_changed_original_material_before_start(self):

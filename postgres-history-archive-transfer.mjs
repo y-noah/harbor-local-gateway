@@ -2,7 +2,8 @@ import {createHash} from 'node:crypto';
 import {AppError} from './store.mjs';
 
 const kinds=new Set(['recording','context','request','hour']);
-const maxMaterialBytes=64*1024*1024;
+export const maxMaterialBytes=64*1024*1024;
+export const oversizedRecording=()=>new AppError(413,'单条正文归档超过容量，已保留原文','history_archive_recording_too_large');
 const digestPattern=/^[0-9a-f]{64}$/;
 const invalid=()=>new AppError(400,'归档迁移对象无效','history_archive_material_invalid');
 const unavailable=()=>new AppError(503,'归档实例暂不可用','history_archive_unavailable');
@@ -57,14 +58,20 @@ async function verifyMaterial(archive,{kind,source_id:id,digest,bytes}){
     WHERE kind=$1 AND source_id=$2 AND digest=$3`,kind,id,digest,bytes);
   if(!verified?.valid)return false;
   if(kind!=='recording'&&kind!=='context')return true;
+  return verifyIndex(archive,kind,id,digest);
+}
+
+async function verifyIndex(archive,kind,id,digest){
   const index=await archive.get(`WITH expected AS (
       SELECT (doc->>'ordinal')::int ordinal,
-        ARRAY(SELECT value::bytea FROM jsonb_array_elements_text(doc->'search_terms')) terms
+        CASE WHEN $1='recording' AND doc ? 'search_digest' THEN doc->>'search_digest'
+          ELSE encode(sha256(array_send(ARRAY(SELECT value::bytea FROM jsonb_array_elements_text(doc->'search_terms')))),'hex')
+        END terms
       FROM harbor_cold.material m
       CROSS JOIN LATERAL jsonb_array_elements(convert_from(m.payload,'UTF8')::jsonb->'documents') doc
       WHERE m.kind=$1 AND m.source_id=$2 AND m.digest=$3
     ), stored AS (
-      SELECT ordinal,terms FROM harbor_cold.search_parts WHERE kind=$1 AND source_id=$2 AND digest=$3
+      SELECT ordinal,encode(sha256(array_send(terms)),'hex') terms FROM harbor_cold.search_parts WHERE kind=$1 AND source_id=$2 AND digest=$3
     )
     SELECT NOT EXISTS (
       SELECT 1 FROM expected FULL JOIN stored USING (ordinal)
@@ -150,23 +157,29 @@ export async function createHistoryArchiveTransfer(primary,archive,{clock=Date.n
     return Boolean(await primary.get(`SELECT 1 FROM harbor_history.locations
       WHERE kind=$1 AND cutoff_at>$2 LIMIT 1`,kind,from));
   }
-  async function writeArchive(kind,id,digest,payload,{indexDocuments}){
+  async function writeArchive(items){
     await coldOperation(()=>archive.transaction(async()=>{
       await archive.query("SET LOCAL synchronous_commit='on'");
       await checkArchive();
-      await archive.run(`INSERT INTO harbor_cold.material(kind,source_id,digest,payload)
-        VALUES($1,$2,$3,$4) ON CONFLICT(kind,source_id,digest) DO NOTHING`,kind,id,digest,payload);
-      const check=await archive.get(`SELECT octet_length(payload) bytes,encode(sha256(payload),'hex') digest
-        FROM harbor_cold.material WHERE kind=$1 AND source_id=$2 AND digest=$3`,kind,id,digest);
-      if(check?.bytes!==payload.length||check.digest!==digest)throw corrupt();
-      if(indexDocuments){
-        await archive.run(`INSERT INTO harbor_cold.search_parts(kind,source_id,digest,ordinal,terms)
-          SELECT m.kind,m.source_id,m.digest,(doc->>'ordinal')::int,
-            ARRAY(SELECT value::bytea FROM jsonb_array_elements_text(doc->'search_terms'))
-          FROM harbor_cold.material m
-          CROSS JOIN LATERAL jsonb_array_elements(convert_from(m.payload,'UTF8')::jsonb->'documents') doc
-          WHERE m.kind=$1 AND m.source_id=$2 AND m.digest=$3
-          ON CONFLICT(kind,source_id,digest,ordinal) DO NOTHING`,kind,id,digest);
+      for(const {kind,id,digest,source:payload,indexDocuments,copyIndex} of items){
+        await archive.run(`INSERT INTO harbor_cold.material(kind,source_id,digest,payload)
+          VALUES($1,$2,$3,$4) ON CONFLICT(kind,source_id,digest) DO NOTHING`,kind,id,digest,payload);
+        const check=await archive.get(`SELECT octet_length(payload) bytes,encode(sha256(payload),'hex') digest
+          FROM harbor_cold.material WHERE kind=$1 AND source_id=$2 AND digest=$3`,kind,id,digest);
+        if(check?.bytes!==payload.length||check.digest!==digest)throw corrupt();
+        if(copyIndex){
+          await copyIndex(primary,archive,id,digest);
+          // Includes rows retained by ON CONFLICT after an interrupted run.
+          if(!await verifyIndex(archive,kind,id,digest))throw corrupt();
+        }else if(indexDocuments){
+          await archive.run(`INSERT INTO harbor_cold.search_parts(kind,source_id,digest,ordinal,terms)
+            SELECT m.kind,m.source_id,m.digest,(doc->>'ordinal')::int,
+              ARRAY(SELECT value::bytea FROM jsonb_array_elements_text(doc->'search_terms'))
+            FROM harbor_cold.material m
+            CROSS JOIN LATERAL jsonb_array_elements(convert_from(m.payload,'UTF8')::jsonb->'documents') doc
+            WHERE m.kind=$1 AND m.source_id=$2 AND m.digest=$3
+            ON CONFLICT(kind,source_id,digest,ordinal) DO NOTHING`,kind,id,digest);
+        }
       }
     }));
   }
@@ -229,7 +242,7 @@ export async function createHistoryArchiveTransfer(primary,archive,{clock=Date.n
     if(rows.length!==candidates.length||rows.some(row=>!row.present))throw corrupt();
     return rows.map(row=>row.matched);
   }
-  async function move(kind,id,{cutoff,prepare,verifyAndDelete,indexDocuments=false,onHotCommit}={}){
+  async function prepareItem(kind,id,{cutoff,prepare,verifyAndDelete,indexDocuments=false,onHotCommit}={}){
     validateKey(kind,id);
     if(primary.context?.getStore()||archive.context?.getStore())
       throw new AppError(409,'历史迁移须从独立事务发起','history_archive_transfer_transaction');
@@ -238,31 +251,83 @@ export async function createHistoryArchiveTransfer(primary,archive,{clock=Date.n
       typeof prepare!=='function'||typeof verifyAndDelete!=='function'||onHotCommit!==undefined&&typeof onHotCommit!=='function')throw invalid();
     const saved=await location(kind,id);
     if(saved)return {state:'archived',...saved};
-    const source=await primary.transaction(()=>prepare(primary),{level:'REPEATABLE READ',readOnly:true});
-    if(source==null)return {state:'ineligible'};
+    const prepared=await primary.transaction(()=>prepare(primary),{level:'REPEATABLE READ',readOnly:true});
+    if(prepared==null)return {state:'ineligible'};
+    const separate=kind==='recording'&&indexDocuments&&typeof prepared.copyIndex==='function';
+    const source=separate?prepared.source:prepared;
+    if(kind==='recording'&&Buffer.isBuffer(source)&&source.length>maxMaterialBytes)
+      throw oversizedRecording();
     if(!Buffer.isBuffer(source)||!source.length||source.length>maxMaterialBytes)throw invalid();
     const digest=sha(source);
 
-    // The primary owns no row locks during a cold write or while waiting for
-    // its durable acknowledgement. A lost acknowledgement leaves the source
-    // readable and the same content-addressed copy safe to use on retry.
-    await writeArchive(kind,id,digest,source,{indexDocuments});
+    return {kind,id,source,digest,cutoff,indexDocuments,copyIndex:separate?prepared.copyIndex:null,verifyAndDelete,onHotCommit};
+  }
+  async function publish({kind,id,source,digest,cutoff,verifyAndDelete,onHotCommit}){
+    const {locked}=await primary.get("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) locked",
+      'harbor-history-move:'+kind+':'+id);
+    if(!locked)return {state:'busy'};
+    const nowSaved=await location(kind,id);
+    if(nowSaved)return {state:'archived',...nowSaved};
+    const movedAt=clock();
+    if(!Number.isSafeInteger(movedAt)||movedAt<cutoff)throw conflict();
+    // The callback must lock and compare the current source to the supplied
+    // digest. Its deletion and the location publication share this commit.
+    if(!await verifyAndDelete(primary,{digest,bytes:source.length}))throw conflict();
+    await primary.run('INSERT INTO harbor_history.locations VALUES($1,$2,$3,$4,$5,$6)',
+      kind,id,digest,source.length,cutoff,movedAt);
+    const result={state:'moved',digest,bytes:source.length,cutoff_at:cutoff,moved_at:movedAt};
+    if(onHotCommit)await onHotCommit(primary,result);
+    return result;
+  }
+  async function move(kind,id,options,batch){
+    const started=performance.now();
+    const first=await prepareItem(kind,id,options);
+    if(first.state)return first;
+    const items=[first],maxBytes=2*1024*1024;
+    let bytes=first.source.length;
+    if(batch){
+      for(const next of batch.following){
+        if(first.copyIndex||bytes>=maxBytes||performance.now()-started>=180||!await batch.canMove())break;
+        let item;
+        try{item=await prepareItem(kind,next,batch.options(next));}
+        catch(error){
+          // A slow neighbour must not put the first leased context on the
+          // retry queue. Leave the neighbour at the next scan boundary.
+          if(kind==='recording'&&error?.code==='history_archive_recording_too_large')break;
+          if(kind==='context'&&['55P03','57014','history_archive_context_budget'].includes(error?.code))break;
+          throw error;
+        }
+        if(item.state||item.copyIndex||bytes+item.source.length>maxBytes)break;
+        items.push(item);
+        bytes+=item.source.length;
+      }
+    }
+    // No hot row locks until every cold copy has been verified and committed.
+    await writeArchive(items);
+    // Shared objects can acquire references while the cold transaction is
+    // running. Never hold a hot object lock while publishing its neighbours.
+    if(kind==='context'&&batch){
+      for(const [index,item] of items.entries()){
+        if(index&&!await batch.canMove())return {state:'partial'};
+        await primary.transaction(async()=>{
+          await primary.query("SET LOCAL synchronous_commit='on'");
+          await primary.query("SET LOCAL lock_timeout='80ms'");
+          const result=await publish(item);
+          if(result.state!=='moved')throw conflict();
+          await batch.commit(primary,{state:'moved',index,more:index+1<items.length});
+        });
+      }
+      return {state:'moved',count:items.length};
+    }
     return primary.transaction(async()=>{
-      const {locked}=await primary.get("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) locked",
-        'harbor-history-move:'+kind+':'+id);
-      if(!locked)return {state:'busy'};
-      const nowSaved=await location(kind,id);
-      if(nowSaved)return {state:'archived',...nowSaved};
-      const movedAt=clock();
-      if(!Number.isSafeInteger(movedAt)||movedAt<cutoff)throw conflict();
-      // The callback must lock and compare the current source to the supplied
-      // digest. Its deletion and the location publication share this commit.
-      if(!await verifyAndDelete(primary,{digest,bytes:source.length}))throw conflict();
       await primary.query("SET LOCAL synchronous_commit='on'");
-      await primary.run('INSERT INTO harbor_history.locations VALUES($1,$2,$3,$4,$5,$6)',
-        kind,id,digest,source.length,cutoff,movedAt);
-      const result={state:'moved',digest,bytes:source.length,cutoff_at:cutoff,moved_at:movedAt};
-      if(onHotCommit)await onHotCommit(primary,result);
+      if(items.length>1)await primary.query("SET LOCAL lock_timeout='80ms'");
+      let result;
+      for(const item of items){
+        result=await publish(item);
+        if(items.length>1&&result.state!=='moved')throw conflict();
+      }
+      if(batch&&result.state==='moved')await batch.commit(primary,{state:'moved',count:items.length});
       return result;
     });
   }

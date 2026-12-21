@@ -10,7 +10,7 @@ import {readJsonBody} from './request-body.mjs';
 import {agyDefaultModels} from './postgres-department-model-access.mjs';
 import {departmentAllowsModel} from './model-catalog-visibility.mjs';
 import {platformModel,validatePlatformChat} from './platforms.mjs';
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 import {ConversationCapture,currentInput} from './conversation-capture.mjs';
 import {observeRequestContextAsync,incompleteRequestContext} from './recording-context-capture.mjs';
 import {companyPoolDepartmentId} from './department-access.mjs';

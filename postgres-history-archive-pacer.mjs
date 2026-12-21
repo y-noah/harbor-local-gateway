@@ -5,6 +5,12 @@ const beijingOffsetMs=8*3600000;
 const batchBudgetMs=180;
 const batchMax=8;
 
+// A pool can have zero idle connections while still well below capacity.
+// Leave one slot per handler for heartbeats. Never get ahead of queued work.
+export function archivePoolAvailable(pool,concurrency){
+  return !pool.waitingCount&&(pool.idleCount>0||pool.totalCount<pool.options.max-concurrency);
+}
+
 export function createHistoryArchivePacer(step,{accelerated=false,beforeTick=()=>{},clock=()=>performance.now(),wallClock=Date.now}={}){
   let timer,work,closed=false,error=null;
   function schedule(delay){
@@ -37,7 +43,7 @@ export function createHistoryArchivePacer(step,{accelerated=false,beforeTick=()=
       if(accelerated)schedule(idleMs);
       else {timer=setInterval(tick,idleMs);timer.unref();}
     },
-    status:()=>({running:!!work,error}),
+    status:()=>({started:!closed&&!!(timer||work),running:!!work,error}),
     async close(){closed=true;if(accelerated)clearTimeout(timer);else clearInterval(timer);timer=null;await work;}
   };
 }

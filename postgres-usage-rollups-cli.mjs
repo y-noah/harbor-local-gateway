@@ -3,6 +3,8 @@ import {fileURLToPath} from 'node:url';
 import {resolve} from 'node:path';
 import {PostgresStore} from './postgres-store.mjs';
 import {AppError} from './store.mjs';
+import {createHistoryArchiveTransfer,verifyHistoryArchivePair} from './postgres-history-archive-transfer.mjs';
+import {createHistoryUsageTransfer} from './postgres-history-usage-transfer.mjs';
 import {configureBoundedRollupStaging,configureUsageBucketRetry,migrateUsageRollups,verifyUsageRollupAvailability,usageRollupsReady,backfillUsageRollups,reconcileUsageRollups,disableUsageRollups,planUsageRollupCascade,resolveUsageRollupCascade,verifyUsageRollupCascadeAvailability,repairUsageRollupCascade,rollbackUsageRollupCascade,recoverUsageRollupCascadeReceipt} from './postgres-usage-rollups.mjs';
 
 const invalid=()=>new AppError(400,'小时用量汇总参数无效；使用 install、backfill、verify 或 disable','database_configuration');
@@ -25,6 +27,23 @@ export function usageRollupArguments(args){
  }
  return value;
 }
+// Reconciliation calls verifyHour only for published external hours. Keep
+// the cold connection optional until then, including for request-only archives.
+async function verifyRollups(store,{publishReady=false,statementTimeoutMs=30000}){
+ let cold,reader;
+ store.historyUsageReader={async verifyHour(hour){
+  if(!cold){
+   const connectionString=process.env.HARBOR_HISTORY_ARCHIVE_DATABASE_URL;
+   if(!connectionString)throw new AppError(503,'校验独立归档小时汇总需要配置冷库连接','history_archive_unavailable');
+   cold=new PostgresStore({connectionString,poolSize:1,statementTimeoutMs});
+   await verifyHistoryArchivePair(store,cold);
+   reader=createHistoryUsageTransfer(await createHistoryArchiveTransfer(store,cold),{primary:store});
+  }
+  return cold.transaction(()=>reader.verifyHour(hour),{readOnly:true,level:'REPEATABLE READ'});
+ }};
+ try{return await reconcileUsageRollups(store,{publishReady,statementTimeoutMs});}
+ finally{await cold?.close();}
+}
 // No daemon, scheduling or implicit activation: each invocation is finite.
 export async function runUsageRollupsCommand(args=[],database={}, {clock=Date.now,cascade}={}){
  const command=usageRollupArguments(args),connectionString=database.connectionString??(database.connection?undefined:process.env.HARBOR_DATABASE_URL);
@@ -46,7 +65,7 @@ export async function runUsageRollupsCommand(args=[],database={}, {clock=Date.no
   const installed=await verifyUsageRollupAvailability(store);
   if(!installed)return {action:command.action,installed:false,ready:false};
   if(command.action==='disable'){await disableUsageRollups(store);return {action:'disable',installed:true,ready:false};}
-  if(command.action==='verify')return {action:'verify',installed:true,...await reconcileUsageRollups(store,{publishReady:command.publishReady??false,statementTimeoutMs:command.statementTimeoutMs??30000})};
+  if(command.action==='verify')return {action:'verify',installed:true,...await verifyRollups(store,command)};
   const started=clock(),budget=command.budgetMs??30000,maxBatches=command.batches??1;let scanned=0,batches=0,exhausted=false;
   while(batches<maxBatches&&clock()-started<budget){
    const remaining=Math.max(100,Math.floor(budget-(clock()-started)));

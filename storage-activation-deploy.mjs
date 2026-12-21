@@ -14,7 +14,7 @@ import {enablePrivateRuntimeLease,revokePrivateRuntimeLease} from './storage-ope
 import {createDockerStorageOperatorContext,storageOperatorContext} from './storage-operator-context.mjs';
 import {verifyStorageOperatorSourceFence} from './storage-operator-source-supervisor.mjs';
 import {acquireInstance} from './instance.mjs';
-import {backupMachineIdentity} from './postgres-backup-handoff.mjs';
+import {backupMachineIdentity} from './postgres-backup-handoff-files.mjs';
 import {verifyStorageActivationMaterialCatalog} from './storage-activation-materials.mjs';
 import {imageManifest,verifyOperatorToolsProjection} from './ci/postgres-image-manifest.mjs';
 

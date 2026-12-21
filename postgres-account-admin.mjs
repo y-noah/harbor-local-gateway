@@ -1,3 +1,7 @@
+import {checkpointBillingSource} from './postgres-cny-estimate.mjs';
+import {imageOnlyCatalog,savedChatModels} from './model-catalog-visibility.mjs';
+import {accountApiConfiguration,accountPlatform,externalProtocol,validateExternalProtocol} from './anthropic-messages.mjs';
+import {externalApiEndpoint} from './external-api-endpoint.mjs';
 import {isCodexSubscription,saveSubscriptionLoginStatus,subscriptionLoginSetting} from './postgres-subscription-login-status.mjs';
 import {normalizeLimits} from './rates.mjs';
 import {readSubscriptionOwners,saveSubscriptionOwner} from './postgres-subscription-owners.mjs';
@@ -13,7 +17,7 @@ import {join,resolve} from 'node:path';
 import {AppError,id,hash,encryptStoredKey} from './store.mjs';
 import {name,bool,integer,apiKeyValue} from './admin-input.mjs';
 import {createPostgresApiAccountScope} from './postgres-api-account-scope.mjs';
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 import {createPostgresAccountQuotas} from './postgres-account-quotas.mjs';
 import {createPostgresAccountLogin} from './postgres-account-login.mjs';
 import {createPostgresQueryQueue} from './postgres-query-queue.mjs';
@@ -21,7 +25,7 @@ import {createPostgresPlatformAdmin} from './postgres-platform-admin.mjs';
 import {createCodexQuotaSubjectIdentity} from './quota-subject.mjs';
 import {invalidateQuotaSubjectIdentity} from './postgres-quota-subjects.mjs';
 
-export function createPostgresAccountAdmin(store,{runtime,encryptionKey,router,checkApi,checkSubscription,clock=Date.now,checks={},startLogin,reserveLogin,local=true,readQuota,recordResetSnapshot,platformTransport}={}){
+export function createPostgresAccountAdmin(store,{runtime,encryptionKey,router,externalApiEnabled=false,checkApi,checkExternalResponses,checkSubscription,clock=Date.now,checks={},startLogin,reserveLogin,local=true,readQuota,recordResetSnapshot,platformTransport}={}){
   if(typeof runtime!=='string'||!runtime||!router||typeof router.disableAccount!=='function'||typeof router.block!=='function'||typeof checkApi!=='function'||typeof checkSubscription!=='function')throw new AppError(503,'账号管理依赖尚未配置完整','account_configuration');
   const departments=createAdminDepartments(store),access=createAccountDepartments(store,{clock});
   const queue=createPostgresQueryQueue(checks),accountReads=createPostgresQueryQueue(checks),readContext=new AsyncLocalStorage();
@@ -65,13 +69,27 @@ export function createPostgresAccountAdmin(store,{runtime,encryptionKey,router,c
     const task=queue.run(async()=>{
       if(stopping)throw new AppError(503,'账号管理正在关闭','service_stopping');
       const controller=new AbortController();controllers.add(controller);const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(isCodexSubscription(current)?25000:15000)]);
+      let discoveredModels;
       try{
         if(current.auth_mode==='platform')throw new AppError(400,'请使用该平台专用的登录或检查入口');
         await access.account(current.id,options,{write:true});
         const api=current.auth_mode==='openai_api';
         const loginStatus=isCodexSubscription(current)?await verifySubscriptionLogin(current,signal):null;
         const result=loginStatus?null:api?await checkApi(current,{signal}):await checkSubscription(current,{signal});
-        if(api&&(!Array.isArray(result)||!result.length||result.some(model=>typeof model.slug!=='string')))throw new AppError(502,'官方API模型检查返回格式无效','upstream_protocol');
+        if(api&&(!Array.isArray(result)||!result.length||result.some(model=>typeof model.slug!=='string')))throw new AppError(502,'API 模型目录返回格式无效','upstream_protocol');
+        if(api&&current.external_api_base_url&&externalProtocol(current)==='responses'&&
+           imageOnlyCatalog(result)&&savedChatModels(current.platform_models).length)
+          throw new AppError(502,'上游仅返回图片模型，已保留上次的聊天目录和账号状态','external_catalog_images_only');
+        let verifiedModel;
+        const verifyQuota=api&&!current.external_api_base_url&&current.route_block==='quota_exhausted';
+        if(verifyQuota||current.external_api_base_url){
+          if(current.external_api_base_url)discoveredModels=JSON.stringify([...new Set(result.map(({slug})=>slug))]);
+          verifiedModel=verifyQuota?result.find(({slug})=>/^gpt-.*-sol$/.test(slug))?.slug??
+            result.find(({slug})=>/^gpt-/.test(slug)&&!/(image|audio|realtime|transcribe|tts|search)/i.test(slug))?.slug:
+            result.find(({slug})=>!/(embed|image|audio|tts|whisper|moderation|rerank)/i.test(slug))?.slug;
+          if(!verifiedModel||!checkExternalResponses)throw new AppError(502,'模型目录可读，但没有可验证的对话模型','external_responses_unverified');
+          await checkExternalResponses(current,{model:verifiedModel,signal});
+        }
         return await mutate(async()=>{
           const {row:latest}=await access.account(current.id,options,{write:true,lock:true});if(latest.route_epoch!==current.route_epoch)throw new AppError(409,'账号配置已变化，请重新检查','account_configuration_changed');
           if(loginStatus){
@@ -81,16 +99,22 @@ export function createPostgresAccountAdmin(store,{runtime,encryptionKey,router,c
             return {ready:loginStatus==='verified',login_status:loginStatus};
           }
           const ready=api||result===true;
-          await store.run('UPDATE harbor.accounts SET state=$1,last_error=$2'+(api?',route_block=NULL,route_epoch=route_epoch+1':'')+' WHERE id=$3',ready?'ready':'offline',ready?null:'未检测到订阅登录',current.id);
+          await store.run('UPDATE harbor.accounts SET state=$1,last_error=$2'+(api?',route_block=NULL,route_blocked_at=NULL,route_epoch=route_epoch+1':'')+' WHERE id=$3',ready?'ready':'offline',ready?null:'未检测到订阅登录',current.id);
+          if(discoveredModels)await store.run('UPDATE harbor.accounts SET platform_models=$1 WHERE id=$2',discoveredModels,current.id);
           await audit(api?'account.api.check':'account.check',current.id,options.scope);
-          return api?{ready:true,models:result.map(model=>model.slug),balance:{available:false,reason:'official_api_not_provided'}}:{ready};
+          return api?{ready:true,...(verifiedModel?{verified_responses_model:verifiedModel,external_protocol:externalProtocol(current)}:{}),models:result.map(model=>model.slug),balance:{available:false,reason:'official_api_not_provided'}}:{ready};
         });
       }catch(error){
-        running();if(error.code==='upstream_buffer_busy'||accountAuthorizationError(error))throw error;
+        running();if(error.code==='external_catalog_images_only'||error.code==='upstream_buffer_busy'||accountAuthorizationError(error))throw error;
         if(current.auth_mode==='openai_api')await mutate(async()=>{
           const {row:latest}=await access.account(current.id,options,{write:true,lock:true});
           running();if(!latest||latest.route_epoch!==current.route_epoch)return;
-          await store.run('UPDATE harbor.accounts SET state=$1,last_error=$2 WHERE id=$3',['ready','degraded'].includes(current.state)?'degraded':'offline','官方API Key检查未通过，请核对权限和配置',current.id);
+          // Keep the authenticated catalogue for management even when inference is unavailable.
+          if(discoveredModels){
+            await store.run('UPDATE harbor.accounts SET platform_models=$1 WHERE id=$2',discoveredModels,current.id);
+            await audit('account.api.catalog',current.id,options.scope);
+          }
+          await store.run('UPDATE harbor.accounts SET state=$1,last_error=$2 WHERE id=$3',['ready','degraded'].includes(current.state)?'degraded':'offline',current.external_api_base_url?'外部 API 检查失败，请核对 Key、模型和接口协议':'官方API Key检查未通过，请核对权限和配置',current.id);
           await router.block(latest,error.routeFailure,{scope:options.scope});
         });
         throw error;
@@ -110,7 +134,9 @@ export function createPostgresAccountAdmin(store,{runtime,encryptionKey,router,c
       const platformPath=path.startsWith('/api/admin/platform/');
       if(platformPath&&path!=='/api/admin/platform/catalog')
         await store.platformAccess.requirePlatform(path==='/api/admin/platform/accounts'?payload.provider:'gemini');
-      if((path==='/api/admin/accounts'&&method==='POST')||path.startsWith('/api/admin/account-packages')||path.startsWith('/api/admin/quotas'))
+      if(path==='/api/admin/accounts'&&method==='POST')
+        await store.platformAccess.requirePlatform(payload.auth_mode==='claude_api'||payload.kind==='claude'?'claude':payload.provider_family??(payload.external_protocol==='messages'?'claude':'openai'),{fresh:true});
+      if(path.startsWith('/api/admin/account-packages')||path.startsWith('/api/admin/quotas'))
         await store.platformAccess.requirePlatform('openai');
     }
     if(trusted&&/^\/api\/admin\/platform(?:\/|$)/.test(path)){
@@ -119,11 +145,10 @@ export function createPostgresAccountAdmin(store,{runtime,encryptionKey,router,c
       departments.unsupported();
     }
     const targetAccount=/^\/api\/admin\/accounts\/([a-zA-Z0-9-]+)(?:\/|$)/.exec(path)?.[1];
-    if(targetAccount){
-      if(store.platformAccess&&(await store.platformAccess.current()).length<2){
-        const row=await account(targetAccount,false,trusted);
-        await store.platformAccess.requirePlatform(row.kind==='gemini'?'gemini':'openai');
-      }
+    if(targetAccount&&store.platformAccess){
+      const row=await account(targetAccount,false,trusted);
+      await store.platformAccess.requirePlatform(accountPlatform(row),{fresh:true});
+      if(payload?.provider_family)await store.platformAccess.requirePlatform(payload.provider_family,{fresh:true});
     }
     const subscription=path.match(/^\/api\/admin\/accounts\/([a-zA-Z0-9-]+)\/subscription$/);
     if(subscription&&method==='GET')return {status:200,value:await readQueue.run(()=>subscriptionPrices.read(subscription[1],{scope:trusted??undefined}),{signal:options.signal})};
@@ -132,7 +157,17 @@ export function createPostgresAccountAdmin(store,{runtime,encryptionKey,router,c
     if(path.startsWith('/api/admin/platform/')&&platform)return platform.handle(path,method,payload);
     if(quotas&&path==='/api/admin/quotas/refresh'&&method==='POST')return {status:200,value:await quotas.refreshAll({force:true,...options})};
     if(path==='/api/admin/accounts'&&method==='POST'){
-      const kind=payload.kind||'codex',mode=payload.auth_mode||'subscription',accountId=id(),accountName=name(payload.name);
+      const officialClaude=payload.auth_mode==='claude_api';
+      const external=payload.auth_mode==='external_api'||officialClaude;
+      const provider=officialClaude?'claude':payload.provider_family??(payload.external_protocol==='messages'?'claude':'openai');
+      if(!['openai','claude','gemini'].includes(provider))throw new AppError(400,'请选择有效的平台');
+      if(external&&!externalApiEnabled)throw new AppError(409,'当前环境未开启外部 API','external_api_disabled');
+      const baseUrl=officialClaude?'https://api.anthropic.com/v1':external?externalApiEndpoint(payload.base_url):null;
+      if(officialClaude&&Object.hasOwn(payload,'base_url'))throw new AppError(400,'Claude 官方 Key 使用官方服务地址');
+      const apiProtocol=officialClaude?'messages':payload.external_protocol===undefined?(provider==='claude'?'messages':'responses'):validateExternalProtocol(payload.external_protocol);
+      if(!external&&payload.external_protocol!==undefined)throw new AppError(400,'仅外部 API 可配置接口协议');
+      if(!external&&Object.hasOwn(payload,'base_url'))throw new AppError(400,'仅外部 API 支持配置服务地址');
+      const kind=payload.kind||'codex',mode=external?'openai_api':payload.auth_mode||'subscription',accountId=id(),accountName=name(payload.name);
       if(!['codex','claude'].includes(kind)||!['subscription','openai_api'].includes(mode)||mode==='openai_api'&&kind!=='codex')throw new AppError(400,'不支持的账号类型');
       if(mode!=='openai_api'&&(payload.api_usage_scope!==undefined||payload.expected_api_scope_version!==undefined))throw new AppError(400,'仅API账号可设置API使用范围');
       if(payload.subscription_monthly_usd!==undefined){if(kind!=='codex'||mode!=='subscription')throw new AppError(400,'仅Codex官方订阅可设置订阅月费');subscriptionMonthlyUsd(payload.subscription_monthly_usd);}
@@ -142,6 +177,7 @@ export function createPostgresAccountAdmin(store,{runtime,encryptionKey,router,c
         await mutate(async()=>{
           await departments.current(trusted,{lock:true});
           await store.run("INSERT INTO harbor.accounts(id,name,home,kind,auth_mode,api_weight,state,api_secret_cipher,api_secret_digest"+(trusted?',department_id':'')+") VALUES($1,$2,$3,$4,$5,0,'offline',$6,$7"+(trusted?',$8':'')+")",accountId,accountName,home,kind,mode,encrypted,secret?hash(secret):null,...(trusted?[trusted.department_id]:[]));if(mode!=='openai_api')await packages.attach(accountId,payload.package??{template_id:null},{scope:trusted??undefined});else if(payload.package!==undefined)throw new AppError(400,'API账号使用人工预算，不适用订阅套餐');
+          if(external)await store.run('UPDATE harbor.accounts SET external_api_base_url=$1,platform_config=$3 WHERE id=$2',baseUrl,accountId,JSON.stringify({external_protocol:apiProtocol,provider_family:provider,official_key:officialClaude}));
           if(mode==='openai_api'){const saved=await apiScopes.read({scope:trusted??undefined,lock:true});await apiScopes.save(accountId,{api_usage_scope:payload.api_usage_scope===undefined?'shared':payload.api_usage_scope,api_weight:payload.api_weight??0,expected_api_scope_version:payload.expected_api_scope_version===undefined?saved.version:payload.expected_api_scope_version},{scope:trusted??undefined});}
           await audit('account.create',accountId,trusted);
           if(payload.subscription_monthly_usd!==undefined)await subscriptionPrices.save(accountId,{monthly_usd:payload.subscription_monthly_usd,expected_version:0},{scope:trusted??undefined});
@@ -176,7 +212,7 @@ export function createPostgresAccountAdmin(store,{runtime,encryptionKey,router,c
     }
     const match=path.match(/^\/api\/admin\/accounts\/([a-zA-Z0-9-]+)(?:\/(check|quota|login|login\/cancel))?$/);if(!match)return null;
     if(trusted)await account(match[1],false,trusted);
-    if(method==='GET'&&!match[2]){const row=await account(match[1],false,trusted),configured=row.auth_mode==='openai_api'?apiScopes.decorate([row],{configuration:await apiScopes.read({scope:trusted??undefined})})[0]:row;const {id:accountId,name,kind,auth_mode,enabled,state,created,token_budget}=row;return {status:200,value:{id:accountId,name,kind,auth_mode,enabled,state,created,api_weight:configured.api_scope_weight??row.api_weight,token_budget,...(row.auth_mode==='openai_api'?{api_usage_scope:configured.api_usage_scope,api_scope_version:configured.api_scope_version}:{}),...(trusted?{department_id:row.department_id}:{})}};}
+    if(method==='GET'&&!match[2]){const row=await account(match[1],false,trusted),configured=row.auth_mode==='openai_api'?apiScopes.decorate([row],{configuration:await apiScopes.read({scope:trusted??undefined})})[0]:row;const {id:accountId,name,kind,auth_mode,enabled,state,created,token_budget}=row;return {status:200,value:{id:accountId,name,kind,auth_mode,enabled,state,created,api_weight:configured.api_scope_weight??row.api_weight,token_budget,...(row.auth_mode==='openai_api'?{api_usage_scope:configured.api_usage_scope,api_scope_version:configured.api_scope_version}:{}),...(row.external_api_base_url?{access_method:'external_api',base_url:row.external_api_base_url,external_protocol:externalProtocol(row),provider_family:accountApiConfiguration(row).provider_family,official_key:accountApiConfiguration(row).official_key===true}:{}),...(trusted?{department_id:row.department_id}:{})}};}
     if(login&&match[2]?.startsWith('login')){if(trusted&&(await account(match[1],false,trusted)).kind!=='codex')departments.unsupported();return login.handle(match[1],match[2],method,options);}
     if(quotas&&method==='POST'&&match[2]==='quota')return {status:200,value:{ok:true,...await quotas.refresh(await account(match[1],false,trusted),{force:true,...options})}};
     if(method==='POST'&&match[2]==='check')return {status:200,value:await check(await account(match[1],false,trusted),options)};
@@ -192,7 +228,32 @@ export function createPostgresAccountAdmin(store,{runtime,encryptionKey,router,c
         return {ok:true,auto_extra_usage:enabled};
       }
       if((payload.api_key!==undefined||payload.api_weight!==undefined||payload.api_usage_scope!==undefined||payload.expected_api_scope_version!==undefined)&&!api)throw new AppError(400,'订阅账号不能写入API配置');
+      if(payload.name!==undefined){
+        if(!api)throw new AppError(400,'仅 API 账号可在此修改名称');
+        const accountName=name(payload.name);
+        if(accountName!==current.name)await store.run('UPDATE harbor.accounts SET name=$1 WHERE id=$2',accountName,current.id);
+      }
       const secret=payload.api_key===undefined?null:apiKeyValue(payload.api_key),encrypted=secret?cipher(secret,current.id):null;
+      let billingChanged=secret&&hash(secret)!==current.api_secret_digest;
+      if(Object.hasOwn(payload,'base_url')){
+        if(!externalApiEnabled||!current.external_api_base_url)throw new AppError(400,'仅外部 API 可更改服务地址');
+        if(accountApiConfiguration(current).official_key)throw new AppError(400,'官方 Key 的服务地址固定');
+        const baseUrl=externalApiEndpoint(payload.base_url);
+        if(baseUrl!==current.external_api_base_url){
+          billingChanged=true;
+          if(!secret)throw new AppError(400,'服务地址变化时请重新填写对应的 API Key');
+          await store.run('UPDATE harbor.accounts SET external_api_base_url=$1 WHERE id=$2',baseUrl,current.id);
+        }
+      }
+      if(payload.external_protocol!==undefined||payload.provider_family!==undefined){
+        if(!externalApiEnabled||!current.external_api_base_url)throw new AppError(400,'仅外部 API 可配置接口协议');
+        const config=accountApiConfiguration(current),protocol=payload.external_protocol===undefined?externalProtocol(current):validateExternalProtocol(payload.external_protocol);
+        const provider=payload.provider_family??config.provider_family??(protocol==='messages'?'claude':'openai');
+        if(!['openai','claude','gemini'].includes(provider)||config.official_key&&(provider!=='claude'||protocol!=='messages'))throw new AppError(400,'接口协议或平台无效');
+        if(protocol!==externalProtocol(current)||provider!==accountPlatform(current))billingChanged=true;
+        if(protocol!==externalProtocol(current)||provider!==config.provider_family)await store.run("UPDATE harbor.accounts SET platform_config=$1,platform_models='[]',state='offline',route_epoch=route_epoch+1,route_block=NULL,last_error=NULL WHERE id=$2",JSON.stringify({...config,external_protocol:protocol,provider_family:provider}),current.id);
+      }
+      if(api&&current.external_api_base_url&&billingChanged)await checkpointBillingSource(store,current);
       let share=current.api_weight;
       if(api&&(payload.api_weight!==undefined||payload.api_usage_scope!==undefined||payload.expected_api_scope_version!==undefined)){const saved=await apiScopes.read({scope:trusted??undefined,lock:true});share=(await apiScopes.save(current.id,{...(payload.api_usage_scope===undefined?{}:{api_usage_scope:payload.api_usage_scope}),...(payload.api_weight===undefined?{}:{api_weight:payload.api_weight}),expected_api_scope_version:payload.expected_api_scope_version===undefined?saved.version:payload.expected_api_scope_version},{scope:trusted??undefined})).stored_api_weight;}
       const enabled=payload.enabled===undefined?current.enabled:bool(payload.enabled);
@@ -200,7 +261,7 @@ export function createPostgresAccountAdmin(store,{runtime,encryptionKey,router,c
       const migration=payload.enabled===false?await router.disableAccount(current.id,{scope:trusted??undefined}):{moved:0,resetTextSessions:0};
       if(payload.enabled===false&&current.state==='login')await store.run("UPDATE harbor.accounts SET state='offline',last_error='登录已取消' WHERE id=$1",current.id);
       await store.run('UPDATE harbor.accounts SET enabled=$1,token_budget=$2,tokens_per_percent=$3,api_weight=$4 WHERE id=$5',enabled,budget,perPercent,share,current.id);
-      if(secret){await invalidateQuotaSubjectIdentity(store,current.id);await store.run("UPDATE harbor.accounts SET api_secret_cipher=$1,api_secret_digest=$2,route_epoch=route_epoch+1,state='offline',route_block=NULL,last_error=NULL WHERE id=$3",encrypted,hash(secret),current.id);await audit('account.api.key',current.id,trusted);}
+      if(secret){await invalidateQuotaSubjectIdentity(store,current.id);await store.run("UPDATE harbor.accounts SET api_secret_cipher=$1,api_secret_digest=$2,platform_models=CASE WHEN to_jsonb(accounts)->>'external_api_base_url' IS NULL THEN platform_models ELSE '[]' END,route_epoch=route_epoch+1,state='offline',route_block=NULL,route_blocked_at=NULL,last_error=NULL WHERE id=$3",encrypted,hash(secret),current.id);await audit('account.api.key',current.id,trusted);}
       await audit('account.update',current.id,trusted);return {ok:true,...migration};
     },{scope:trusted});if(payload.enabled===false){login?.cancel(match[1]);platform?.cancel(match[1]);}return {status:200,value};}
     if(method==='DELETE'){const value=await mutate(async()=>{

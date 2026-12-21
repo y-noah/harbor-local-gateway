@@ -6,7 +6,7 @@ import {createRoutingDepartments} from './postgres-routing-departments.mjs';
 import {isPostgresDepartmentActorService} from './postgres-departments.mjs';
 import {createAdminDepartments} from './postgres-admin-departments.mjs';
 import {AppError,isImageSourceChannel,id,usageWindow,participatesNightly} from './store.mjs';
-import {lockPostgresRouting} from './postgres-routing.mjs';
+import {lockPostgresRouting} from './postgres-routing-lock.mjs';
 import {createPostgresQueryQueue} from './postgres-query-queue.mjs';
 
 const safeReasons=new Set(['session_handoff_expired','session_route_conflict','session_disabled','session_route_unsupported','session_context_unsupported','invalid_route_account','session_account_changed','session_permissions_changed','session_busy','service_stopping','session_model_unsupported']);

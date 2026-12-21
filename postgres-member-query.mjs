@@ -1,3 +1,5 @@
+import {selectedKeyConsumptionSql} from './postgres-consumption-policy.mjs';
+import {weeklyResetAnchorPrefix} from './postgres-member-limits.mjs';
 import {employeeSevenDayWindow} from './member-limits.mjs';
 import {ownerEstimates} from './postgres-estimate-summary.mjs';
 import {rollingReferenceWindow} from './reference-window.mjs';
@@ -30,7 +32,8 @@ export function memberConditions(query,{alias='m',start=1}={}){
   if(query.status)add(alias+'.enabled=$?',query.status==='enabled'?1:0);
   return {where:where.join(' AND '),values};
 }
-const memberColumns='m.id,m.name,m.enabled,m.access_version,m.device_mode,m.device_policy_version,m.created,m.usage_limits,m.usage_limits_version,m.usage_type_id,m.usage_type_version,m.default_models,m.default_models_set,m.defaults_version,m.configuration_source,t.code usage_type_code,t.name usage_type_name,t.description usage_type_description';
+const memberColumns='m.id,m.name,m.enabled,m.access_version,m.device_mode,m.device_policy_version,m.created,m.usage_limits,m.usage_limits_version,m.usage_type_id,m.usage_type_version,m.default_models,m.default_models_set,m.defaults_version,m.configuration_source,t.code usage_type_code,t.name usage_type_name,t.description usage_type_description'+
+  `,(SELECT value FROM harbor.gateway_settings WHERE name='${weeklyResetAnchorPrefix}'||m.id) weekly_reset_anchor`;
 export function createPostgresMemberQueries(store,{clock=Date.now,encryptionKey,queryQueue,pageBytes=524288,maxSelection=1000}={}){
   const departments=createAdminDepartments(store);
   let consumptionInitialization,consumptionAvailable=false;
@@ -103,6 +106,8 @@ export function createPostgresMemberQueries(store,{clock=Date.now,encryptionKey,
   async function keyExpirations(ids,at){
     if(!ids.length)return new Map();
     const rows=await readAll(`SELECT member_id,
+      COUNT(*) FILTER(WHERE enabled=1) enabled_keys,
+      COUNT(*) FILTER(WHERE enabled=1 AND (expires IS NULL OR expires>$2)) active_keys,
       COUNT(*) FILTER(WHERE expires IS NULL) permanent,
       COUNT(*) FILTER(WHERE expires IS NOT NULL AND expires<=$2) expired,
       MIN(expires) FILTER(WHERE expires>$2) next,
@@ -110,9 +115,13 @@ export function createPostgresMemberQueries(store,{clock=Date.now,encryptionKey,
       FROM harbor.keys WHERE member_id=ANY($1::text[]) AND removed_at IS NULL GROUP BY member_id`,ids,at);
     return new Map(rows.map(({member_id,...value})=>[member_id,value]));
   }
+  function keySummary(summary){
+    const {enabled_keys=0,active_keys=0,...key_expiration}=summary??{permanent:0,expired:0,next:null,last_expired:null};
+    return {enabled_keys,active_keys,key_expiration};
+  }
   async function member(row,data,at,deviceCounts,{metadata=false,usageProfile='full',limitStatuses,filter=models=>models}={}){
-    const {default_models,usage_limits,usage_limits_version,...view}=row,configuration=postgresMemberLimitConfiguration({usage_limits,usage_limits_version});
-    return {...view,next_weekly_reset_at:employeeSevenDayWindow(row.created,at).next_reset_at,default_models:filter(storedModelAllowlist(default_models)),usage_limits:configuration,...(metadata?{}:{limit_usage:configuration.enabled?(limitStatuses?.get(row.id)??await limits.status(row.id,at,{signal:readContext.getStore()?.signal})).usage:[],...used(data,row.id,{profile:usageProfile})}),registered_devices:(deviceCounts??await registered('member',[row.id])).get(row.id)??0};
+    const {default_models,usage_limits,usage_limits_version,weekly_reset_anchor,...view}=row,configuration=postgresMemberLimitConfiguration({usage_limits,usage_limits_version});
+    return {...view,next_weekly_reset_at:employeeSevenDayWindow(row.created,at,undefined,Number(weekly_reset_anchor)).next_reset_at,default_models:filter(storedModelAllowlist(default_models)),usage_limits:configuration,...(metadata?{}:{limit_usage:configuration.enabled?(limitStatuses?.get(row.id)??await limits.status(row.id,at,{signal:readContext.getStore()?.signal})).usage:[],...used(data,row.id,{profile:usageProfile})}),registered_devices:(deviceCounts??await registered('member',[row.id])).get(row.id)??0};
   }
   const budget=value=>{if(Buffer.byteLength(JSON.stringify(value))>pageBytes)fail(503,'完整员工页超过字节预算，请减小页大小','member_query_capacity');return value;};
   async function list(query,{signal,scope,resetReference=false}={}){return read(async()=>{
@@ -131,7 +140,7 @@ export function createPostgresMemberQueries(store,{clock=Date.now,encryptionKey,
       ?await resetReferenceUsage(ids,at):new Map();
     const deviceCounts=await registered('member',ids),expirations=await keyExpirations(ids,at);
     const limitStatuses=metadata?null:await limits.statusForRows(rows.filter(row=>postgresMemberLimitConfiguration(row).enabled),at,{signal}),items=[];
-    for(const row of rows)items.push(await member({...row,...(resetUsage.has(row.id)?{reference_usage:resetUsage.get(row.id)}:{}),key_expiration:expirations.get(row.id)??{permanent:0,expired:0,next:null,last_expired:null}},data,at,deviceCounts,{metadata,usageProfile,limitStatuses,filter}));
+    for(const row of rows)items.push(await member({...row,...(resetUsage.has(row.id)?{reference_usage:resetUsage.get(row.id)}:{}),...keySummary(expirations.get(row.id))},data,at,deviceCounts,{metadata,usageProfile,limitStatuses,filter}));
     return budget({rows:items,types,pagination:{page,pageSize:query.pageSize,total,totalPages},filters:query,observedAt:at,...(metadata?{usagePending:items.length>0}:{})});
   },{signal,withUsage:query.view!=='list'});}
   async function resetReferenceUsage(ids,at){
@@ -159,7 +168,7 @@ export function createPostgresMemberQueries(store,{clock=Date.now,encryptionKey,
     const trusted=await departments.resolve(scope);if(trusted)departments.same(trusted,await readGet('SELECT id,department_id FROM harbor.members WHERE id=$1 AND removed_at IS NULL',memberId));
     const at=clock(),row=await readGet(`SELECT ${memberColumns},(SELECT COUNT(*) FROM harbor.keys k WHERE k.member_id=m.id AND k.removed_at IS NULL) key_count FROM harbor.members m LEFT JOIN harbor.member_types t ON t.id=m.usage_type_id WHERE m.id=$1 AND m.removed_at IS NULL`,memberId);if(!row)fail(404,'员工不存在或已移除','member_not_found');
     const filter=await store.departmentModelAccess?.modelFilter(trusted?.department_id)??(models=>models);
-    return budget(await member(row,await usage('member',[memberId],at),at,undefined,{filter}));
+    return budget(await member({...row,...keySummary((await keyExpirations([memberId],at)).get(memberId))},await usage('member',[memberId],at),at,undefined,{filter}));
   },{signal,withUsage:true});}
   async function frequentKeyModels(ids,departmentId,at){
     const results=new Map(ids.map(id=>[id,[]]));
@@ -193,8 +202,9 @@ export function createPostgresMemberQueries(store,{clock=Date.now,encryptionKey,
       if(query.q)add('(position(lower($?::text) in lower(m.name))>0 OR position(lower($?::text) in lower(k.prefix))>0)',query.q);
       const from=' FROM harbor.keys k JOIN harbor.members m ON m.id=k.member_id WHERE '+where.join(' AND ');
       const owner=memberId?await readGet(`SELECT ${memberColumns} FROM harbor.members m LEFT JOIN harbor.member_types t ON t.id=m.usage_type_id WHERE m.id=$1 AND m.removed_at IS NULL`,memberId):null;if(memberId&&!owner)fail(404,'员工不存在或已移除','member_not_found');
+      if(owner)Object.assign(owner,keySummary((await keyExpirations([memberId],at)).get(memberId)));
       const total=(await readGet('SELECT COUNT(*) total'+from,...values)).total,totalPages=Math.max(1,Math.ceil(total/query.pageSize)),page=Math.min(query.page,totalPages),n=values.length;
-      const rows=await readAll(`SELECT k.id,k.member_id,k.prefix,k.expires,k.enabled,k.access_version,k.device_ids,k.device_policy_version,k.created,m.name member_name,m.enabled member_enabled${consumptionAvailable?',k.consumption_policy,k.consumption_policy_version':''}${reveal?',k.allowed_models,k.model_policy_version,k.model_source,k.digest,k.secret_cipher':''}${from} ORDER BY k.created DESC,k.id DESC LIMIT $${n+1} OFFSET $${n+2}`,...values,query.pageSize,(page-1)*query.pageSize);
+      const rows=await readAll(`SELECT k.id,k.member_id,k.prefix,k.expires,k.enabled,k.access_version,k.device_ids,k.device_policy_version,k.created,m.name member_name,m.enabled member_enabled${consumptionAvailable?','+selectedKeyConsumptionSql+' AS consumption_policy,k.consumption_policy_version':''}${reveal?',k.allowed_models,k.model_policy_version,k.model_source,k.digest,k.secret_cipher':''}${from} ORDER BY k.created DESC,k.id DESC LIMIT $${n+1} OFFSET $${n+2}`,...values,query.pageSize,(page-1)*query.pageSize);
       const ids=rows.map(row=>row.id),profile=moneyOnly?'table':'full';
       const data=metadata?null:await usage('key',ids,at,{profile,moneyOnly});
       const deviceCounts=metadata||moneyOnly?null:await registered('key',ids);
@@ -211,7 +221,7 @@ export function createPostgresMemberQueries(store,{clock=Date.now,encryptionKey,
   },{signal});}
   async function keyPolicy(keyId,{signal,scope}={}){return read(async()=>{
     const trusted=await departments.resolve(scope);if(trusted)departments.same(trusted,await readGet('SELECT id,department_id FROM harbor.keys WHERE id=$1 AND removed_at IS NULL',keyId));
-    const row=await readGet('SELECT k.allowed_models,m.usage_limits,m.usage_limits_version'+(consumptionAvailable?',k.id key_id,k.member_id,k.model_policy_version,k.consumption_policy,k.consumption_policy_version':'')+' FROM harbor.keys k JOIN harbor.members m ON m.id=k.member_id WHERE k.id=$1 AND k.removed_at IS NULL AND m.removed_at IS NULL',keyId);
+    const row=await readGet('SELECT k.allowed_models,m.usage_limits,m.usage_limits_version'+(consumptionAvailable?',k.id key_id,k.member_id,k.model_policy_version,'+selectedKeyConsumptionSql+' AS consumption_policy,k.consumption_policy_version':'')+' FROM harbor.keys k JOIN harbor.members m ON m.id=k.member_id WHERE k.id=$1 AND k.removed_at IS NULL AND m.removed_at IS NULL',keyId);
     if(!row)fail(404,'Key不存在或已移除','key_not_found');
     const filter=await store.departmentModelAccess?.modelFilter(trusted?.department_id)??(models=>models);
     return {allowed_models:filter(storedModelAllowlist(row.allowed_models)),usage_limits:postgresMemberLimitConfiguration(row),...(consumptionAvailable?{key_id:row.key_id,member_id:row.member_id,model_policy_version:row.model_policy_version,...consumptionView(row)}:{})};

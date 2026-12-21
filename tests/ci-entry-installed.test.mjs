@@ -15,7 +15,7 @@ async function fixture(t){
  return {input,args,run:overrides=>exec('/bin/bash',[script],{env:{...env,...overrides},timeout:5000})};
 }
 test('installed release sends exactly one explicit action/image line with strict SSH and no image archive',async t=>{
- const f=await fixture(t);await f.run({});assert.equal(await readFile(f.input,'utf8'),JSON.stringify({action:'deploy-entry-postgres',image})+'\n');const args=await readFile(f.args,'utf8');assert.match(args,/StrictHostKeyChecking=yes/);assert.match(args,/BatchMode=yes/);assert.match(args,/harbor_deploy@gateway.invalid/);assert.match(args,/harbor_deploy\n/);
+ const f=await fixture(t);await f.run({});assert.equal(await readFile(f.input,'utf8'),JSON.stringify({action:'deploy-entry-postgres',image})+'\n');const args=await readFile(f.args,'utf8');assert.match(args,/^-T\n/);assert.match(args,/StrictHostKeyChecking=yes/);assert.match(args,/BatchMode=yes/);assert.match(args,/harbor_deploy@gateway.invalid/);assert.match(args,/harbor_deploy\n/);
 });
 test('installed release rejects missing opt-in or approved image, foreign prefixes, mutable tags and injected fields before SSH',async t=>{
  const f=await fixture(t);

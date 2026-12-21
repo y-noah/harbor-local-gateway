@@ -63,9 +63,17 @@ export function resolveCodexModelMetadata(entries,{allowed=null}={}){
  for(const [slug,rows] of grouped){
   const candidates=rows.map(({source,model})=>{if(source==='api'){const profile=profiles.get(slug);return profile?.supported_in_api===true?profile:null;}return isCodexModelProfile(model)?clean(model):null;});
   const sources=[...new Set(rows.map(row=>row.source).filter(Boolean))].sort();
+  const first=candidates[0];
+  if(first&&candidates.every(model=>isDeepStrictEqual(first,model))){models.push(first);continue;}
+  // Catalog membership was established above from authorized live sources.
+  // Use the verified client profile as the tie-breaker regardless of how many
+  // accounts returned the slug, which source was first, or whether an API is up.
+  const registryProfile=profiles.get(slug);
+  if(registryProfile&&(registryProfile.supported_in_api||sources.includes('subscription'))){
+   models.push(registryProfile);continue;
+  }
   if(candidates.some(model=>model===null)){missing.push({slug,reason:'metadata_unavailable',consumption_sources:sources});continue;}
-  const first=candidates[0];if(candidates.some(model=>!isDeepStrictEqual(first,model))){missing.push({slug,reason:'metadata_conflict',consumption_sources:sources});continue;}
-  models.push(first);
+  missing.push({slug,reason:'metadata_conflict',consumption_sources:sources});
  }
  return {models,available:[...grouped.keys()],status:{complete:missing.length===0,missing,registry:codexModelMetadataSource}};
 }

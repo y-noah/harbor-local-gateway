@@ -1,3 +1,4 @@
+import {enableFixtureApiPool} from './enabled-api-pool-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID,randomBytes} from 'node:crypto';
@@ -29,6 +30,7 @@ async function fixture(t,run){
     for(const [table,key] of [['members',member.memberId],['keys',member.keyId]]){const row=legacy.get('SELECT * FROM '+table+' WHERE id=?',key),columns=Object.keys(row);await store.run('INSERT INTO harbor.'+table+'('+columns.join(',')+') VALUES('+columns.map((_,index)=>'$'+(index+1)).join(',')+')',...columns.map(column=>row[column]));}
     const quota=JSON.stringify({plan:'synthetic-auto-plan',checked:at,limitReached:false,windows:[{minutes:10080,used:50,reset:at+7*86400000}]});
     for(const account of ['a','b','c'])await store.run("INSERT INTO harbor.accounts(id,name,kind,auth_mode,home,state,quota_json) VALUES($1,$2,'codex','subscription',$3,'ready',$4)",account,'合成账号'+account,join(root,'accounts',account),quota);
+    await enableFixtureApiPool(store);
     await store.run("UPDATE harbor.accounts SET auth_mode='openai_api',quota_json=NULL WHERE id='c'");
     for(const [index,input] of [6000,4000,4000,2000].entries()){
       const session='auto-session-'+index,account=index<2?'a':'b';await store.run("INSERT INTO harbor.sessions(id,member_id,account_id,protocol,created,updated,client_key,upstream_thread) VALUES($1,$2,$3,'responses',$4,$4,$5,$1)",session,member.memberId,account,at-2*3600000,hash('auto-thread-'+index));

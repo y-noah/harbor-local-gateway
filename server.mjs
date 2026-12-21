@@ -618,7 +618,7 @@ export function createGateway(options={}) {
             });
             if(!res.destroyed){if(original.stream){await emit(result.terminal);res.end();}else json(res,200,result.response);}
           }catch(e){
-            if(res.headersSent&&!res.destroyed){noteGatewayError(res,responseErrorStatus(e)||500,e.code||'upstream_error');await emit({type:'error',error:{type:e.code||'upstream_error',message:e.status?e.message:'网关处理失败'}});res.end();}
+            if(res.headersSent&&!res.destroyed){noteGatewayError(res,responseErrorStatus(e)||500,e.code||'upstream_error');await emit({type:'error',error:{type:e.officialErrorCode??e.code??'upstream_error',message:e.status?e.message:'网关处理失败'}});res.end();}
             else throw e;
           }finally{controllers.delete(controller);}
         }finally{const left=responseMembers.get(m.id)-1;if(left)responseMembers.set(m.id,left);else responseMembers.delete(m.id);}
@@ -678,7 +678,7 @@ export function createGateway(options={}) {
     }catch(e){
       const status=responseErrorStatus(e);
       if(!options.onDiagnostic&&status===429)console.warn('[gateway_rejection]',JSON.stringify({status:429,code:e.code||'rate_limit'}));
-      if(!res.headersSent&&!res.destroyed)json(res,status||500,{error:{message:e.status?e.message:'服务内部错误，请查看本机日志',type:e.code||'server_error'}});
+      if(!res.headersSent&&!res.destroyed)json(res,status||500,{error:{message:e.status?e.message:'服务内部错误，请查看本机日志',type:e.officialErrorCode??e.code??'server_error'}});
       if(!options.onDiagnostic&&!e.status)console.error('[server]',e.message);
     }
   }

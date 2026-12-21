@@ -135,3 +135,44 @@ test('订阅检查仅在收到官方额度后确认登录，暂不可用保留�
  assert.equal(verified.last_error,null);
  assert.equal(verified.quota_json,old);
 });
+
+test('外部 API 仅向所属团队展示服务地址，改址须提供新 Key',integration,async t=>{
+ let compatible=false,imagesOnly=false;
+ const f=await fixture(t,{externalApiEnabled:true,checkApi:async()=>[{slug:imagesOnly?'gpt-image-2-auto':'gpt-6.1-sol'}],checkExternalResponses:async(account,{model})=>{assert.equal(account.external_api_base_url,'https://new.example/v1');assert.equal(model,'gpt-6.1-sol');if(!compatible)throw new AppError(502,'未返回 Responses 事件流','upstream_protocol');}});
+ const {readFile}=await import('node:fs/promises');
+ await f.store.query(await readFile(new URL('../migrations/external-api-file-routing.sql',import.meta.url),'utf8'));
+ const saved=await f.call('a','/api/admin/accounts','POST',{name:'合成外部渠道',auth_mode:'external_api',base_url:'https://channel.example/edge/v1/',api_key:'synthetic-one'});
+ assert.equal(saved.status,201,JSON.stringify(saved.value));
+ const path='/api/admin/accounts/'+saved.value.id;
+ let response=await f.call('a',path);
+ assert.equal(response.value.base_url,'https://channel.example/edge/v1');assert.equal(response.value.access_method,'external_api');
+ assert.equal(JSON.stringify(response.value).includes('synthetic-one'),false);
+ assert.equal((await f.call('b',path)).status,404);
+ assert.equal((await f.call('a',path,'PATCH',{base_url:'https://new.example'})).status,400);
+ assert.equal((await f.call('a',path,'PATCH',{base_url:'https://new.example',api_key:'synthetic-two'})).status,200);
+ response=await f.call('a',path);assert.equal(response.value.base_url,'https://new.example/v1');
+ assert.equal((await f.call('a',path+'/check','POST',{})).status,502);
+ const catalogue=()=>f.store.get('SELECT platform_models,state FROM harbor.accounts WHERE id=$1',saved.value.id);
+ assert.deepEqual(await catalogue(),{platform_models:'["gpt-6.1-sol"]',state:'offline'});
+ assert.equal((await f.call('a',path,'PATCH',{api_key:'synthetic-three'})).status,200);
+ assert.deepEqual(await catalogue(),{platform_models:'[]',state:'offline'});
+ compatible=true;
+ assert.equal((await f.call('a',path+'/check','POST',{})).value.verified_responses_model,'gpt-6.1-sol');
+ imagesOnly=true;
+ assert.equal((await f.call('a',path+'/check','POST',{})).status,502);
+ assert.deepEqual(await catalogue(),{platform_models:'["gpt-6.1-sol"]',state:'ready'});
+});
+
+test('修改 API 账号名称保留原凭据与路由版本',integration,async t=>{
+ const f=await fixture(t);
+ const created=await f.call('a','/api/admin/accounts','POST',{name:'原 API 名称',auth_mode:'openai_api',api_key:'synthetic-rename-key'});
+ assert.equal(created.status,201);
+ const path='/api/admin/accounts/'+created.value.id;
+ const config=()=>f.store.get('SELECT api_secret_cipher,api_secret_digest,route_epoch,state,api_weight FROM harbor.accounts WHERE id=$1',created.value.id);
+ const before=await config();
+ assert.equal((await f.call('b',path,'PATCH',{name:'其他部门'})).status,404);
+ assert.equal((await f.call('a',path,'PATCH',{name:'   '})).status,400);
+ assert.equal((await f.call('a',path,'PATCH',{name:'新 API 名称'})).status,200);
+ assert.equal((await f.call('a',path)).value.name,'新 API 名称');
+ assert.deepEqual(await config(),before);
+});

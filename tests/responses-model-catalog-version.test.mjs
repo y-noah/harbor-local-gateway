@@ -111,3 +111,33 @@ test('上游目录返回空值或无效条目时产生可识别的协议错误',
   await assert.rejects(transport.models({home:'test',clientVersion:'1.0.0'}),{code:'upstream_protocol',status:502});
  }
 });
+
+test('外部 Responses 目录仅返回图片时使用同版本最近的聊天目录，真实目录恢复后删除旧项',async()=>{
+ let ids=['gpt-6.2-sol','gpt-image-2-old'];
+ const transport=createResponsesTransport({apiKeyMode:true,credentials:async()=>({token:'synthetic',baseUrl:'https://synthetic.example/v1'}),
+  fetchImpl:async()=>Response.json({data:ids.map(id=>({id}))})});
+ const read=async(options={})=>(await transport.models({home:'a',routeEpoch:1,force:true,savedModels:'["gpt-6.1-sol"]',...options})).map(m=>m.slug);
+ assert.deepEqual(await read(),ids);
+ ids=['gpt-image-2-auto'];
+ assert.deepEqual(await read(),[...ids,'gpt-6.2-sol']);
+ assert.deepEqual(await read({home:'b',savedModels:'[]'}),ids);
+ assert.deepEqual(await read({routeEpoch:undefined}),ids);
+ assert.deepEqual(await read({routeEpoch:2,savedModels:'[]'}),ids);
+ assert.deepEqual(await read({routeEpoch:3,savedModels:'["gpt-6.1-sol","gpt-6.1-sol","gpt-image-2","gpt-4o-audio-preview","bad id"]'}),[...ids,'gpt-6.1-sol']);
+ ids=['gpt-6-luna','gpt-image-2-auto'];
+ assert.deepEqual(await read({routeEpoch:3}),ids);
+ ids=['gpt-image-2.5'];
+ assert.deepEqual(await read({routeEpoch:3}),[...ids,'gpt-6-luna']);
+});
+
+test('官方 API、无历史、认证拒绝与格式错误不恢复外部目录',async()=>{
+ let external=false,status=200,body={data:[{id:'gpt-image-2'}]};
+ const transport=createResponsesTransport({apiKeyMode:true,credentials:async()=>({token:'synthetic',baseUrl:external?'https://synthetic.example/v1':undefined}),
+  fetchImpl:async()=>Response.json(body,{status})});
+ const read=opts=>transport.models({home:'test',routeEpoch:1,force:true,savedModels:'["gpt-6.1-sol"]',...opts});
+ assert.deepEqual((await read()).map(m=>m.slug),['gpt-image-2']);
+ external=true;
+ for(const savedModels of ['invalid','[]',undefined])assert.deepEqual((await read({savedModels,routeEpoch:2})).map(m=>m.slug),['gpt-image-2']);
+ for(status of [401,403])await assert.rejects(read(),e=>e.upstreamHttpStatus===status);
+ status=200;body={data:[]};await assert.rejects(read(),{code:'upstream_protocol'});
+});

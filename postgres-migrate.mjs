@@ -1,3 +1,4 @@
+import {installApiKeyBudgets} from './postgres-api-key-budgets.mjs';
 import {installCompanyNightlyHandoffGrants} from './postgres-company-pool-schema.mjs';
 import {installDashboardTaskAudit} from './postgres-dashboard-task-audit.mjs';
 import {installHistoryArchive} from './postgres-history-archive.mjs';
@@ -15,6 +16,8 @@ export function postgresMigrationArguments(args){
     if(args[0]==='--recording-retention=unlimited')return {recordingRetentionUnlimited:true};
     if(args[0]==='--company-nightly-handoff-grants')return {companyNightlyHandoffGrants:true};
   }
+  if(Array.isArray(args)&&args.length===2&&args[0]==='--api-key-budgets'&&/^[a-z_][a-z0-9_]{0,62}$/.test(args[1]))
+    return {apiKeyBudgetRuntime:args[1]};
   if(Array.isArray(args)&&args.length===2&&args[0]==='--history-archive'&&/^[a-z_][a-z0-9_]{0,62}$/.test(args[1]))
     return {historyArchiveRuntime:args[1]};
   if(Array.isArray(args)&&args.length===2&&args[0]==='--dashboard-audit'&&/^[a-z_][a-z0-9_]{0,62}$/.test(args[1]))
@@ -25,6 +28,10 @@ export async function migratePostgres(options={},migrationOptions={}){
   const connectionString=options.connectionString??(options.connection?undefined:process.env.HARBOR_DATABASE_URL);
   const store=new PostgresStore({...options,connectionString,statementTimeoutMs:120000});
   try{
+    if(migrationOptions.apiKeyBudgetRuntime){
+      if(Object.keys(migrationOptions).length!==1)throw new AppError(400,'API Key 用量迁移必须单独执行','database_configuration');
+      return {apiKeyBudgets:await installApiKeyBudgets(store,migrationOptions.apiKeyBudgetRuntime)};
+    }
     if(migrationOptions.dashboardAuditRuntime){
       if(Object.keys(migrationOptions).length!==1)throw new AppError(400,'Dashboard 任务审计结构须单独安装','database_configuration');
       await store.verifySchema();

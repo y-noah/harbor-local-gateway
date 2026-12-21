@@ -1,4 +1,5 @@
-import {consumptionSource} from './consumption-policy.mjs';
+import {selectedKeyConsumptionSql} from './postgres-consumption-policy.mjs';
+import {consumptionSource,isApiFirstPolicy,usesAutomaticApi} from './consumption-policy.mjs';
 import {readSubscriptionOwners,subscriptionOwnerAllowed,subscriptionOwnersSetting} from './postgres-subscription-owners.mjs';
 import {AppError} from './store.mjs';
 import {geminiAuthorizationPending,geminiModelGroup,geminiWeightDistribution,geminiWeightGroups,geminiWeightSetting} from './postgres-gemini-weights.mjs';
@@ -13,6 +14,8 @@ import {activeTemporaryWeights} from './transfer-schedule.mjs';
 const policyName='routing.company-pool-policy';
 const scheduleName='routing.company-pool-allocation';
 const newPolicy=Object.freeze({company:100,department:0,version:0,legacy:false});
+// Department-first Keys can use the company fallback even at zero pool share.
+export const allowsCompanyPool=pools=>pools?.company>0||pools?.departmentApiFirst===true;
 const percentage=value=>Number.isInteger(value)&&value>=0&&value<=100;
 const fail=(status,message,code)=>new AppError(status,message,code);
 const denied=()=>fail(403,'当前身份无权处理此部门额度来源','department_forbidden');
@@ -39,16 +42,18 @@ export function createPostgresCompanyPoolPolicy(store,{clock=Date.now,geminiAvai
     const rows=await store.all("SELECT name,value,version FROM harbor.department_settings WHERE department_id=$1 AND name=ANY($2::text[])",actor.department_id,[policyName,'routing.dedicated-api-key',subscriptionOwnersSetting]);
     const subscriptionOwners=rows.find(row=>row.name===subscriptionOwnersSetting)?.value??{};
     const policy={...checkedPolicy(rows.find(row=>row.name===policyName)),subscriptionOwners};
-    const credential=await store.get("SELECT to_jsonb(k)->>'consumption_policy' AS consumption_policy FROM harbor.keys k WHERE id=$1 AND member_id=$2 AND department_id=$3 AND enabled=1 AND removed_at IS NULL",actor.credential_id,actor.member_id,actor.department_id);
-    policy.automaticApi=['api_first','api_only'].includes(credential?.consumption_policy);
+    const credential=await store.get("SELECT CASE WHEN (to_jsonb(k)->>'consumption_policy')='api_first' AND (to_jsonb(k)->>'api_department_first')='true' THEN 'department_api_first' ELSE to_jsonb(k)->>'consumption_policy' END AS consumption_policy FROM harbor.keys k WHERE id=$1 AND member_id=$2 AND department_id=$3 AND enabled=1 AND removed_at IS NULL",actor.credential_id,actor.member_id,actor.department_id);
+    policy.automaticApi=usesAutomaticApi(credential?.consumption_policy);
+    policy.departmentApiFirst=credential?.consumption_policy==='department_api_first';
     const dedicated=rows.find(row=>row.name==='routing.dedicated-api-key');
     if(!dedicated)return policy;
     const binding=dedicated.value;
     const conflict=()=>fail(409,'专用 API Key 的账号或使用范围已变化','dedicated_api_binding_changed');
     if(!binding||Object.keys(binding).sort().join(',')!=='account_id,key_id'||!validId(binding.account_id)||!validId(binding.key_id))throw conflict();
     if(binding.key_id!==actor.credential_id)return {...policy,reservedAccountId:binding.account_id};
+    if(credential?.consumption_policy==='department_api_first')return policy;
     if(policy.automaticApi)return {...policy,dedicatedAccountId:binding.account_id,dedicatedVersion:dedicated.version};
-    const valid=await store.get(`SELECT k.consumption_policy FROM harbor.keys k JOIN harbor.accounts a ON a.department_id=k.department_id
+    const valid=await store.get(`SELECT ${selectedKeyConsumptionSql} AS consumption_policy FROM harbor.keys k JOIN harbor.accounts a ON a.department_id=k.department_id
       JOIN harbor.department_settings s ON s.department_id=k.department_id AND s.name='api_account_scope'
       WHERE k.department_id=$1 AND k.member_id=$2 AND k.id=$3 AND k.enabled=1 AND k.removed_at IS NULL
         AND k.consumption_policy IN ('api_only','api_first') AND a.id=$4 AND a.kind='codex' AND a.auth_mode='openai_api'
@@ -56,7 +61,7 @@ export function createPostgresCompanyPoolPolicy(store,{clock=Date.now,geminiAvai
         AND s.value->'accounts'->$4->>'api_usage_scope'='explicit_api'`,actor.department_id,actor.member_id,actor.credential_id,binding.account_id);
     if(!valid)throw conflict();
     return {...policy,dedicatedAccountId:binding.account_id,dedicatedVersion:dedicated.version,
-      dedicatedFallback:valid.consumption_policy==='api_first'};
+      dedicatedFallback:isApiFirstPolicy(valid.consumption_policy)};
   }
   async function validateScope(scope,departmentId,{write=false}={}){
     const actor=requireDepartmentScope(scope,{allowGlobal:true,...(write?{roles:['super_admin','department_admin']}:{})});
@@ -279,12 +284,12 @@ export function createPostgresCompanyPoolPolicy(store,{clock=Date.now,geminiAvai
       if(!policy.dedicatedFallback||consumptionSource(account)!=='subscription')return false;
     }
     if(grantVersion!==null&&grantVersion!==undefined){
-      if(policy.company===0||!store.companyPoolAccountGrants)return false;
+      if(!allowsCompanyPool(policy)||!store.companyPoolAccountGrants)return false;
       const grant=await store.companyPoolAccountGrants.findActive(account.id,grantVersion);
       return grant?.department_id===account.department_id;
     }
     return account.department_id===department.department_id&&policy.department>0||
-      account.department_id===companyPoolDepartmentId&&policy.company>0;
+      account.department_id===companyPoolDepartmentId&&allowsCompanyPool(policy);
   }
   async function permittedDepartments(scope,{company=true}={}){
     const policy=await read(scope.department_id);

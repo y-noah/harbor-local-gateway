@@ -61,7 +61,9 @@ export function createPostgresMemberTypes(store,{readStore=store,clock=Date.now,
         FROM harbor.member_types t LEFT JOIN harbor.member_type_templates p ON p.type_id=t.id AND p.version=t.default_version${trusted?' AND p.department_id=t.department_id':''}
         LEFT JOIN member_counts c ON c.usage_type_id=t.id${trusted?.view==='department'?' WHERE t.department_id=$1':''} ORDER BY t.code,t.id`,...(trusted?.view==='department'?[trusted.department_id]:[]));
       const filter=await readStore.departmentModelAccess?.modelFilter(trusted?.department_id)??(models=>models);
-      return {models:filter([...await knownModels(readStore,trusted)].filter(model=>readStore.departmentModelAccess&&departmentSelectableModels.includes(model)||isListedModel(model))).sort(),types:rows.map(({allowed_models,usage_limits,...type})=>({...type,configured:type.default_version!==null,defaults:type.default_version===null?null:{allowed_models:filter(allowed_models),usage_limits}}))};
+      const external=filter(await readStore.departmentModelAccess?.externalCatalog?.(trusted?.department_id)??[]);
+      const models=filter([...await knownModels(readStore,trusted)].filter(model=>readStore.departmentModelAccess&&departmentSelectableModels.includes(model)||isListedModel(model)));
+      return {models:[...new Set([...models,...external])].sort(),...(external.length?{external_models:external}:{}),types:rows.map(({allowed_models,usage_limits,...type})=>({...type,configured:type.default_version!==null,defaults:type.default_version===null?null:{allowed_models:filter(allowed_models),usage_limits}}))};
     },{level:'REPEATABLE READ',readOnly:true}),{signal});
   }
   async function create(payload,{scope}={}){

@@ -6,7 +6,7 @@ import {PostgresStore} from './postgres-store.mjs';
 import {postgresBackupContext,verifyBackupBaselineCluster,createPostgresBackupContext,createResumingPostgresBackupContext,closePostgresBackupContext} from './postgres-backup-context.mjs';
 import {postgresBackupRestoreSource,verifyPostgresBackup} from './postgres-backup.mjs';
 import {verifyPostgresBackupRestore,restorePostgresBackup} from './postgres-backup-restore.mjs';
-import {backupMachineIdentity} from './postgres-backup-handoff.mjs';
+import {backupMachineIdentity} from './postgres-backup-handoff-files.mjs';
 import {verifyStorageReceiverAttestation,verifyOffhostStorageReceiverAttestation} from './storage-receiver-attestation.mjs';
 import {canonical,digestFile,readManifest,privateDirectory,transferError} from './migration-artifacts.mjs';
 

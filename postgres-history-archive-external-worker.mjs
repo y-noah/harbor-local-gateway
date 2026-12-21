@@ -2,36 +2,53 @@ import {randomUUID} from 'node:crypto';
 import {createHistoryArchiveSchedule} from './postgres-history-archive-schedule.mjs';
 import {readyRecordingIndex,recordingArchiveCandidatePredicate} from './postgres-history-recording-transfer.mjs';
 import {
-  beginContextReferenceWatch,checkContextReferencePage,clearContextReferenceWatch,extendContextReferenceProof,readyContextIndex,verifyContextReferenceWatch
+  beginContextReferenceWatch,checkContextReferencePage,clearContextReferenceWatch,extendContextReferenceProof,readyContextIndex,screenContextObjects,verifyContextReferenceWatch
 } from './postgres-history-context-transfer.mjs';
-import {archiveSettledPriceStates} from './postgres-history-usage-transfer.mjs';
+import {archivePriceEligibility} from './postgres-history-usage-transfer.mjs';
 import {recordingPurgeCutoff} from './postgres-history-archive.mjs';
 
 const leaseMs=120000;
 const retryMs=30000;
+const oversized='history_archive_recording_too_large';
 const active="status IN ('pending','running')";
 const hourMs=3600000;
 
-async function recordingCandidate(store,run,now){
-  return store.get(`SELECT r.id,r.started AS at
-    FROM (
-      SELECT id,started FROM harbor.requests
+// Page before probing transfer receipts. Keep only a bounded prefix;
+// only advance past a full page after proving it contains no candidate.
+const requestPageSize=512;
+const pageResult=`
+  SELECT id,at,false AS advance FROM picked
+  UNION ALL
+  (SELECT id,at,true AS advance FROM page
+    WHERE NOT EXISTS(SELECT 1 FROM picked) AND (SELECT count(*) FROM page)=${requestPageSize}
+    ORDER BY at DESC,id DESC LIMIT 1)
+  ORDER BY at,id`;
+
+async function pickPage(store,limit,sql,...args){
+  if(limit===1)return store.get(sql,...args);
+  const [first,...following]=await store.all(sql,...args);
+  return following.length?{...first,following}:first;
+}
+
+async function recordingCandidate(store,run,now,limit){
+  return pickPage(store,limit,`WITH page AS MATERIALIZED (
+      SELECT id,started AS at FROM harbor.requests
       WHERE started<$1 AND ended<$1 AND (started,id)>($2::bigint,$3::text)
         AND ${recordingArchiveCandidatePredicate}
-      ORDER BY started,id OFFSET 0
-    ) r
-    JOIN LATERAL (
-      SELECT 1 FROM harbor.recordings c
-      JOIN harbor.recording_work w ON w.request_id=c.request_id
-      JOIN harbor.recording_documents d ON d.request_id=c.request_id
-      WHERE c.request_id=r.id AND c.expires_at>$4 AND ${readyRecordingIndex}
-      OFFSET 0
-    ) ready ON true
-    WHERE NOT EXISTS(SELECT 1 FROM harbor_history.locations l WHERE l.kind='recording' AND l.source_id=r.id)
-    ORDER BY r.started,r.id LIMIT 1`,run.effective_cutoff_at,run.cursor_at??-1,run.cursor_id??'',recordingPurgeCutoff(store,now));
+      ORDER BY started,id LIMIT ${requestPageSize}
+    ), picked AS MATERIALIZED (
+      SELECT r.id,r.at FROM page r
+      WHERE NOT EXISTS(SELECT 1 FROM harbor_history.locations l WHERE l.kind='recording' AND l.source_id=r.id OFFSET 0)
+        AND EXISTS(SELECT 1 FROM harbor.recordings c
+          JOIN harbor.recording_work w ON w.request_id=c.request_id
+          JOIN harbor.recording_documents d ON d.request_id=c.request_id
+          WHERE c.request_id=r.id AND c.expires_at>$4 AND ${readyRecordingIndex} OFFSET 0)
+      ORDER BY r.at,r.id LIMIT ${limit}
+    ) ${pageResult}`,run.effective_cutoff_at,run.cursor_at??-1,run.cursor_id??'',recordingPurgeCutoff(store,now));
 }
 
 const contextObjectPageSize=8;
+const contextBatchMax=5;
 
 const receiptProbePageSize=128;
 const sparseContextLimit=256;
@@ -147,7 +164,7 @@ async function inspectContextPage(store,run,id,progress){
   return {candidate:{id,at:0,referenceProof}};
 }
 
-async function contextCandidate(store,run){
+async function contextCandidate(store,run,_now,limit){
   const started=performance.now();
   const saved=await store.get('SELECT value FROM harbor.gateway_settings WHERE name=$1',contextProgressKey(run.id));
   const progress=saved?JSON.parse(saved.value):null;
@@ -197,10 +214,12 @@ async function contextCandidate(store,run){
   }
   // Check a bounded page of objects and only the first reference page of
   // each. A large shared object yields to other archive work between pages.
+  const batchLimit=Math.min(limit,contextBatchMax);
+  const pageSize=contextObjectPageSize*batchLimit;
   const rows=await store.all(`WITH candidates AS MATERIALIZED (
     SELECT id,state,history_archived,key_version,fingerprint
     FROM harbor.recording_context_objects WHERE ($1::text IS NULL OR id>$1) AND ($2::text[] IS NULL OR id=ANY($2))
-    ORDER BY id LIMIT ${contextObjectPageSize}
+    ORDER BY id LIMIT ${pageSize}
   )
   SELECT o.id,indexed.ready IS TRUE AS ready FROM candidates o
   LEFT JOIN LATERAL (
@@ -210,14 +229,41 @@ async function contextCandidate(store,run){
       AND NOT EXISTS(SELECT 1 FROM harbor.gateway_settings queued WHERE queued.name=$3||o.id)
     OFFSET 0
   ) indexed ON true ORDER BY o.id`,run.cursor_id,sparse?.smallObjects??sparse,pendingIndex(run.id,''));
-  let refsChecked=0;
-  for(const row of rows){
-    if(!row.ready)continue;
-    const candidate=await inspect(row.id);
-    if(candidate)return candidate;
-    if(++refsChecked===8||performance.now()-started>=180)return {id:row.id,at:0,advance:true};
+  if(batchLimit>1){
+    const picked=[];
+    // Only collect a prefix. The first paged object needs the existing
+    // durable proof path and cannot be skipped by a later batch checkpoint.
+    for(let offset=0;offset<rows.length;offset+=contextObjectPageSize){
+      const chunk=rows.slice(offset,offset+contextObjectPageSize);
+      const ids=chunk.filter(row=>row.ready).map(row=>row.id);
+      const ready=ids.length?await screenContextObjects(store,ids,run.effective_cutoff_at):[];
+      for(const row of ready){
+        if(row.paged){
+          if(!picked.length)return await inspect(row.id)??{id:row.id,at:0,advance:true};
+          break;
+        }
+        picked.push({id:row.id,at:0});
+        if(picked.length===batchLimit)break;
+      }
+      if(ready.some(row=>row.paged)||picked.length===batchLimit)break;
+      if(performance.now()-started>=180){
+        if(!picked.length)return {id:chunk.at(-1).id,at:0,advance:true};
+        break;
+      }
+    }
+    if(picked.length){
+      const [first,...following]=picked;
+      return following.length?{...first,following}:first;
+    }
+  }else{
+    for(const row of rows){
+      if(!row.ready)continue;
+      const candidate=await inspect(row.id);
+      if(candidate)return candidate;
+      if(performance.now()-started>=180)return {id:row.id,at:0,advance:true};
+    }
   }
-  if(rows.length===contextObjectPageSize)return {id:rows.at(-1).id,at:0,advance:true};
+  if(rows.length===pageSize)return {id:rows.at(-1).id,at:0,advance:true};
   if(sparse!==null&&!sparse.smallObjects){
     // The sparse cache prioritizes known matches. A request can gain a
     // context reference after its receipt is scanned, so start the
@@ -227,27 +273,43 @@ async function contextCandidate(store,run){
   }
 }
 
-async function usageCandidate(store,run){
-  return store.get(`SELECT r.id,r.usage_at AS at FROM harbor.requests r
-    LEFT JOIN harbor.request_prices p ON p.request_id=r.id
-    WHERE r.usage_at<$1 AND r.ended<$1 AND (r.usage_at,r.id)>($2::bigint,$3::text)
-      AND r.status NOT IN ('queued','running')
-      AND r.business_status NOT IN ('queued','running','pending_settlement')
-      AND (p.state IN ${archiveSettledPriceStates} OR p.request_id IS NULL AND r.price_version IS NULL)
-      AND NOT EXISTS(SELECT 1 FROM harbor_history.locations l WHERE l.kind='request' AND l.source_id=r.id)
-    ORDER BY r.usage_at,r.id LIMIT 1`,run.effective_cutoff_at,run.cursor_at??-1,run.cursor_id??'');
+async function usageCandidate(store,run,now,limit){
+  return pickPage(store,limit,`WITH page AS MATERIALIZED (
+      SELECT id,usage_at AS at,price_version FROM harbor.requests
+      WHERE usage_at<$1 AND ended<$1 AND (usage_at,id)>($2::bigint,$3::text)
+        AND status NOT IN ('queued','running')
+        AND business_status NOT IN ('queued','running','pending_settlement')
+      ORDER BY usage_at,id LIMIT ${requestPageSize}
+    ), picked AS MATERIALIZED (
+      SELECT r.id,r.at FROM page r
+      LEFT JOIN LATERAL (SELECT request_id,state FROM harbor.request_prices WHERE request_id=r.id OFFSET 0) p ON true
+      WHERE NOT EXISTS(SELECT 1 FROM harbor_history.locations l WHERE l.kind='request' AND l.source_id=r.id OFFSET 0)
+        AND ${archivePriceEligibility}
+      ORDER BY r.at,r.id LIMIT ${limit}
+    ) ${pageResult}`,run.effective_cutoff_at,run.cursor_at??-1,run.cursor_id??'');
 }
 
 async function hourCandidate(store,run){
-  return store.get(`SELECT hour_at::text id,hour_at AS at FROM (
-    SELECT (r.usage_at/3600000)*3600000 hour_at
-    FROM harbor.requests r
-    JOIN harbor_history.locations l ON l.kind='request' AND l.source_id=r.id
-    WHERE r.usage_at>=$1 AND r.usage_at<$2
-      AND NOT EXISTS(SELECT 1 FROM harbor_history.locations h
-        WHERE h.kind='hour' AND h.source_id=((r.usage_at/3600000)*3600000)::text)
-    ORDER BY r.usage_at LIMIT 1
-  ) next_hour`,run.cursor_at===null?0:run.cursor_at+hourMs,Math.floor(run.effective_cutoff_at/hourMs)*hourMs);
+  // Jump over empty gaps with request_time. Check the hour receipt once,
+  // then look for a transferred request only in an unsealed hour.
+  const from=run.cursor_at===null?0:run.cursor_at+hourMs;
+  const until=Math.floor(run.effective_cutoff_at/hourMs)*hourMs;
+  if(from>=until)return;
+  const first=await store.get(`SELECT usage_at FROM harbor.requests
+    WHERE usage_at>=$1 AND usage_at<$2 ORDER BY usage_at LIMIT 1`,from,until);
+  if(!first)return;
+  const start=Math.floor(first.usage_at/hourMs)*hourMs;
+  const end=Math.min(until,start+48*hourMs);
+  const candidate=await store.get(`SELECT h::text id,h AS at
+    FROM generate_series($1::bigint,$2::bigint,3600000) h
+    WHERE NOT EXISTS(SELECT 1 FROM harbor_history.locations l WHERE l.kind='hour' AND l.source_id=h::text)
+      AND EXISTS(SELECT 1 FROM harbor.requests r
+        WHERE r.usage_at>=h AND r.usage_at<h+3600000
+          AND EXISTS(SELECT 1 FROM harbor_history.locations l WHERE l.kind='request' AND l.source_id=r.id OFFSET 0)
+        OFFSET 0)
+    ORDER BY h LIMIT 1`,start,end-hourMs);
+  if(candidate||end===until)return candidate;
+  return {advance:true,id:String(end-hourMs),at:end-hourMs};
 }
 
 function contextBudgetExceeded(error){
@@ -261,7 +323,11 @@ function retryCode(error){
   return 'history_archive_unavailable';
 }
 
-export function createExternalHistoryArchiveWorker(store,{recordings,contexts,usage,clock=Date.now,canMove=()=>true}){
+export function createExternalHistoryArchiveWorker(store,{recordings,contexts,usage,batchSize=1,clock=Date.now,canMove=()=>true}){
+  const limit=Number.isInteger(batchSize)?Math.max(1,Math.min(batchSize,10)):1;
+  // Optimistic scan hints only. Keep the durable cursor before any oversized
+  // recording, even on process exit, lease loss or rollback to an older Worker.
+  const recordingScans=new Map();
   const schedules=createHistoryArchiveSchedule(store,{clock});
   const kinds=usage?['body','usage']:['body'];
   const phases={
@@ -336,7 +402,10 @@ export function createExternalHistoryArchiveWorker(store,{recordings,contexts,us
         contextRetries=state;
         await saveContextRetries(run.id,state);
       }
-      const scan=contextRetries?{...run,cursor_id:contextRetries.cursor,cursor_at:contextRetries.cursor===null?null:0}:run;
+      const recordingScan=run.phase==='recordings'&&run.error_code===oversized&&recordingScans.get(run.id);
+      if(!recordingScan)recordingScans.delete(run.id);
+      const scan=recordingScan?{...run,...recordingScan}:
+        contextRetries?{...run,cursor_id:contextRetries.cursor,cursor_at:contextRetries.cursor===null?null:0}:run;
       let candidate;
       if(run.candidate_id){
         candidate={id:run.candidate_id,at:run.candidate_at};
@@ -351,10 +420,12 @@ export function createExternalHistoryArchiveWorker(store,{recordings,contexts,us
         }
       }
       else if(contextRetries?.working)candidate={id:contextRetries.working,at:0,referenceProof:contextRetries.workingProof};
-      else if(run.phase==='contexts'){
-        try{if(!contextRetries?.exhausted)candidate=await store.transaction(()=>phase.pick(store,scan,now));}
+      else if(!contextRetries?.exhausted){
+        // Roll back only the failed selection so the retry deadline commits
+        // and the next claim can serve a different run.
+        try{candidate=await store.transaction(()=>phase.pick(store,scan,now,run.attempts?1:limit));}
         catch(error){return retrySelection(run,error);}
-      }else candidate=await phase.pick(store,run,now);
+      }
       if(candidate?.postpone){
         const state=contextRetries??{cursor:run.cursor_id,exhausted:false},at=clock();
         await savePending(run.id,{id:candidate.id,at:at+retryMs,progress:candidate.progress});
@@ -363,12 +434,24 @@ export function createExternalHistoryArchiveWorker(store,{recordings,contexts,us
           retry_after=0,error_code='archive_temporarily_busy' WHERE id=$1`,run.id,at);
         return {state:'running',id:run.id};
       }
+      if(recordingScan&&candidate?.advance){
+        await store.run('UPDATE harbor.history_archive_runs SET updated_at=$2 WHERE id=$1',run.id,now);
+        recordingScans.set(run.id,{cursor_id:candidate.id,cursor_at:candidate.at});
+        return {state:'running',id:run.id};
+      }
       if(candidate?.advance){
         if(contextRetries)await saveContextRetries(run.id,{...contextRetries,cursor:candidate.id});
-        await store.run(`UPDATE harbor.history_archive_runs SET cursor_id=$2,cursor_at=$3,updated_at=$4,
+        await store.run(`UPDATE harbor.history_archive_runs SET status='running',cursor_id=$2,cursor_at=$3,updated_at=$4,
           attempts=0,retry_after=0,error_code=NULL WHERE id=$1`,
           run.id,contextRetries?run.cursor_id:candidate.id,contextRetries?run.cursor_at:candidate.at,now);
         return {state:'running',id:run.id};
+      }
+      if(!candidate&&recordingScan){
+        // Require a new pass from the durable position. A skipped item is
+        // neither a completed transfer nor evidence that a phase is finished.
+        recordingScans.delete(run.id);
+        await store.run('UPDATE harbor.history_archive_runs SET updated_at=$2,retry_after=$3 WHERE id=$1',run.id,now,now+retryMs);
+        return {state:'retry',id:run.id};
       }
       if(!candidate&&contextRetries){
         let next;
@@ -426,10 +509,12 @@ export function createExternalHistoryArchiveWorker(store,{recordings,contexts,us
           claimToken:token,legacyReceiptUntil});
       await store.run(`UPDATE harbor.history_archive_runs SET status='running',updated_at=$2,
         claim_token=$3,claim_until=$4,candidate_id=$5,candidate_at=$6 WHERE id=$1`,
-        run.id,now,token,now+leaseMs,contextRetries?null:candidate.id,contextRetries?null:candidate.at);
+        run.id,now,token,now+leaseMs,contextRetries||recordingScan?null:candidate.id,contextRetries||recordingScan?null:candidate.at);
       return {state:'claimed',id:run.id,token,candidate,phase:run.phase,cutoff:run.effective_cutoff_at,
-        cursorId:run.cursor_id,cursorAt:run.cursor_at,contextRetries,
+        cursorId:run.cursor_id,cursorAt:run.cursor_at,contextRetries,recordingScan,
         legacyCandidate,legacyReceiptUntil,
+        previousSingle:run.candidate_id&&(run.phase==='recordings'||run.phase==='hours')?
+          {kind:run.kind,from:run.created_at,until:run.claim_until||run.updated_at}:null,
         deferred:!!(contextRetries&&await store.get('SELECT 1 FROM harbor.gateway_settings WHERE name=$1',pendingIndex(run.id,candidate.id)))};
     });
   }
@@ -455,6 +540,14 @@ export function createExternalHistoryArchiveWorker(store,{recordings,contexts,us
     };
     return work.phase==='contexts'?store.transaction(save):save();
   }
+  async function postponeRecording(work){
+    const result=await store.run(`UPDATE harbor.history_archive_runs SET updated_at=$3,
+      claim_token=NULL,claim_until=0,candidate_id=NULL,candidate_at=NULL,attempts=attempts+1,
+      retry_after=0,error_code=$4 WHERE id=$1 AND claim_token=$2 AND ${active}`,work.id,work.token,clock(),oversized);
+    if(!result.changes)return {state:'superseded',id:work.id};
+    recordingScans.set(work.id,{cursor_id:work.candidate.id,cursor_at:work.candidate.at});
+    return {state:'running',id:work.id};
+  }
   async function postponeContext(work,{retainProof=true}={}){
     const at=clock(),state=work.contextRetries??{cursor:work.cursorId,exhausted:false};
     const proof=retainProof?work.candidate.referenceProof:null;
@@ -473,15 +566,25 @@ export function createExternalHistoryArchiveWorker(store,{recordings,contexts,us
       return {state:'running',id:work.id};
     });
   }
-  async function complete(work,moved,target=store,{nowait=false}={}){
-    const protectedHour=work.phase==='hours'&&moved.state==='ineligible';
+  async function complete(work,moved,target=store,{nowait=false,keepClaim=false}={}){
+    // Older Workers could publish one recording or hour before saving its
+    // checkpoint. Recover only a retained candidate with a matching receipt
+    // and no competing run. Different requested cutoffs can share a boundary.
+    const prior=work.previousSingle;
+    const recoverSingle=prior&&moved.state==='archived'&&moved.cutoff_at===work.cutoff&&
+      moved.moved_at>=prior.from&&moved.moved_at<=prior.until&&
+      !await target.get(`SELECT 1 FROM harbor.history_archive_runs
+        WHERE id<>$1 AND kind=$2 AND effective_cutoff_at=$3 AND created_at<=$4
+          AND (completed_at IS NULL OR completed_at>=$4) AND status<>'pending' LIMIT 1`,
+        work.id,prior.kind,work.cutoff,moved.moved_at);
+    const countTransfer=moved.state==='moved'||recoverSingle;
     // A public claim from the previous Worker may have published its
     // receipt before it updated the counter, even with a private queue.
     const legacyReceipt=work.phase==='contexts'&&moved.state==='archived'&&work.legacyCandidate&&moved.cutoff_at===work.cutoff;
     const ambiguous=legacyReceipt&&moved.moved_at>work.legacyReceiptUntil;
     const countContext=work.phase==='contexts'&&(moved.state==='moved'||legacyReceipt&&!ambiguous);
     const save=async()=>{
-      // Usage still holds the request lock while publishing its checkpoint.
+      // The hot transaction still holds source locks during publication.
       // A competing claim must cause an immediate rollback of both changes.
       const owned=nowait?`WITH owned AS MATERIALIZED (
         SELECT id FROM harbor.history_archive_runs WHERE id=$1 AND claim_token=$2 AND ${active} FOR UPDATE NOWAIT
@@ -490,12 +593,15 @@ export function createExternalHistoryArchiveWorker(store,{recordings,contexts,us
         UPDATE harbor.history_archive_runs SET updated_at=$3,
         cursor_at=$4,cursor_id=$5,recordings=recordings+$6,contexts=contexts+$7,
         usage_rows=usage_rows+$8,summary_rows=summary_rows+$9,
-        claim_token=NULL,claim_until=0,candidate_id=NULL,candidate_at=NULL,
-        attempts=0,retry_after=0,error_code=NULL WHERE id=$1 AND claim_token=$2 AND ${active}
+        claim_token=CASE WHEN $10 THEN claim_token END,claim_until=CASE WHEN $10 THEN claim_until ELSE 0 END,
+        candidate_id=NULL,candidate_at=NULL,attempts=0,retry_after=0,error_code=$11
+        WHERE id=$1 AND claim_token=$2 AND ${active}
         ${nowait?'AND EXISTS (SELECT 1 FROM owned)':''}`,
-        work.id,work.token,clock(),work.contextRetries?work.cursorAt:work.candidate.at,work.contextRetries?work.cursorId:work.candidate.id,
-        Number(work.phase==='recordings'),Number(countContext),Number(work.phase==='usage'),
-        work.phase==='hours'&&!protectedHour?moved.buckets:0);
+        work.id,work.token,clock(),work.contextRetries||work.recordingScan?work.cursorAt:work.candidate.at,
+        work.contextRetries||work.recordingScan?work.cursorId:work.candidate.id,
+        work.phase==='recordings'&&countTransfer?(moved.count??1):0,Number(countContext),
+        work.phase==='usage'&&moved.state==='moved'?(moved.count??1):0,
+        work.phase==='hours'&&countTransfer?moved.buckets:0,keepClaim,work.recordingScan?oversized:null);
       if(result.changes&&work.phase==='contexts'){
         await clearContextProgress(target,work.id);
         if(ambiguous){
@@ -517,23 +623,49 @@ export function createExternalHistoryArchiveWorker(store,{recordings,contexts,us
     };
     return work.phase==='contexts'?target.transaction(save):save();
   }
+  // Each committed context already advanced the durable cursor. Never
+  // overwrite it with the first candidate if a later item fails or yields.
+  async function releasePrefix(work,error){
+    const code=error?retryCode(error):null,at=clock();
+    const result=await store.run(`UPDATE harbor.history_archive_runs
+      SET claim_token=NULL,claim_until=0,updated_at=$3,attempts=$4,error_code=$5,retry_after=$6
+      WHERE id=$1 AND claim_token=$2 AND ${active}`,work.id,work.token,at,error?1:0,
+      code,code&&code!=='archive_temporarily_busy'?at+retryMs:0);
+    return {state:!result.changes?'superseded':error?'retry':'deferred',id:work.id};
+  }
   async function step({schedule=true}={}){
     if(!await canMove())return {state:'deferred'};
     if(schedule)for(const kind of kinds)await schedules.due(kind);
     const work=await claim(clock());
     if(work.state!=='claimed')return work;
-    let moved,committed;
-    const usagePhase=work.phase==='usage';
-    const onHotCommit=work.phase==='contexts'||usagePhase?async(target,outcome)=>{
-      if(usagePhase)await target.query('LOCK TABLE harbor.history_archive_runs IN ROW EXCLUSIVE MODE NOWAIT');
-      const result=await complete(work,outcome,target,{nowait:usagePhase});
+    let moved,committed,committedCandidate;
+    const following=work.candidate.following;
+    const contextBatch=work.phase==='contexts'&&following;
+    const nowait=work.phase!=='contexts'||!!following;
+    const onHotCommit=async(target,outcome)=>{
+      if(nowait)await target.query('LOCK TABLE harbor.history_archive_runs IN ROW EXCLUSIVE MODE NOWAIT');
+      const index=contextBatch?outcome.index:(outcome.count??1)-1;
+      const last=index>0?following[index-1]:work.candidate;
+      const result=await complete({...work,candidate:last},outcome,target,{
+        nowait,keepClaim:outcome.more===true
+      });
       if(result.state!=='running')throw Object.assign(new Error('History archive claim changed'),{code:'history_archive_transfer_conflict'});
       committed=result;
-    }:undefined;
+      committedCandidate=last;
+    };
     try{
-      moved=await phases[work.phase].move(work.candidate,{cutoff:work.cutoff,onHotCommit,referenceProof:work.candidate.referenceProof});
-      if(committed)return committed;
+      const batch=following&&{following:following.map(row=>row.id),canMove,commit:onHotCommit};
+      moved=await phases[work.phase].move(work.candidate,{batch,cutoff:work.cutoff,onHotCommit,referenceProof:work.candidate.referenceProof});
+      if(contextBatch&&moved.state==='partial')return releasePrefix(work);
+      if(committed){
+        // onHotCommit executes inside the transaction. Only advance the local
+        // scan once move has returned a successful commit receipt.
+        if(work.recordingScan)recordingScans.set(work.id,{cursor_id:committedCandidate.id,cursor_at:committedCandidate.at});
+        return committed;
+      }
     }catch(error){
+      if(contextBatch&&committed)return releasePrefix(work,error);
+      if(work.phase==='recordings'&&error?.code===oversized)return postponeRecording(work);
       if(work.phase==='contexts'&&contextBudgetExceeded(error)){
         if(work.legacyCandidate){
           try{

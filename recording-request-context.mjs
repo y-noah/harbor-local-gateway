@@ -1,6 +1,6 @@
 import {observeRecordingInputShape,observeRecordingField} from './recording-input-diagnostics.mjs';
 import {sanitizeRecord,recordRedactionSummary,redactRecordParts,restoreAuthenticatedRecord,sensitiveRecordField,boundedRecordText} from './record-redaction.mjs';
-import {safeToolOutput} from './conversation-capture.mjs';
+import {safeToolOutput} from './recording-tool-output.mjs';
 import {recordingAttachment} from './recording-attachment.mjs';
 import {recordingLiteral} from './recording-literal.mjs';
 import {recordingTextMetadata,finalizeRecordingTokens} from './recording-text-metadata.mjs';

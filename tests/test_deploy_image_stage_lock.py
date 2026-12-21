@@ -1,5 +1,5 @@
 """Actual flock contention without importing or transmitting any image."""
-import contextlib,fcntl,importlib.util,os,signal,subprocess,sys,tempfile,time,unittest
+import io,json,contextlib,fcntl,importlib.util,os,signal,subprocess,sys,tempfile,time,unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -24,13 +24,52 @@ class ImageStageLockTests(unittest.TestCase):
    if child.poll() is None:child.stdin.write(b'x');child.stdin.flush();child.wait(timeout=2)
    child.stdin.close();child.stdout.close()
   self.addCleanup(cleanup);return child
+ def release_entry(self):
+  config=self.path.parent/'deploy.json'
+  prefix='registry.test/gateway/harbor-local-gateway'
+  config.write_text(json.dumps(dict(image_prefix=prefix,port=8092,storage_engine='postgres',entry_installed_release=True,image_transport='ssh_archive',origin='http://gateway.test:43127')))
+  config.chmod(0o600)
+  payload=json.dumps(dict(action='deploy-entry-postgres',image=prefix+':'+('a'*40)))
+  self.stack.enter_context(patch.object(w,'CONFIG',str(config)))
+  self.stack.enter_context(patch.object(w.sys,'stdin',SimpleNamespace(buffer=io.BytesIO((payload+'\n').encode()))))
+  self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+  self.stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+  receive=self.stack.enter_context(patch.object(w,'receive_deployment_image',return_value=(None,'installed')))
+  deploy=self.stack.enter_context(patch.object(w,'storage_deployment',return_value={}))
+  return config,receive,deploy
+ def test_release_waits_with_same_lock_until_deployment_and_calls_only_once(self):
+  child=self.holder();_,receive,deploy=self.release_entry()
+  def release(seconds):
+   receive.assert_not_called();deploy.assert_not_called()
+   child.stdin.write(b'x');child.stdin.flush()
+   child.wait(timeout=2)
+  def check(*args):
+   self.assertEqual(os.fstat(args[-1]).st_ino,self.path.stat().st_ino)
+   with self.path.open('r+') as contender,self.assertRaises(BlockingIOError):
+    fcntl.flock(contender,fcntl.LOCK_EX|fcntl.LOCK_NB)
+   raise BlockingIOError('later error must never replay')
+  deploy.side_effect=check
+  with patch.object(w,'time',SimpleNamespace(monotonic=time.monotonic,sleep=release)),self.assertRaisesRegex(BlockingIOError,'never replay'):w.main()
+  receive.assert_called_once();deploy.assert_called_once()
+ def test_release_timeout_identified_before_any_effect(self):
+  child=self.holder();_,receive,deploy=self.release_entry()
+  with self.assertRaises(w.DeploymentLockBusy) as error:w.main()
+  self.assertEqual(w.deployment_error(error.exception),dict(event='harbor_deployment_failure',phase='request',code='deployment_lock_busy',exceptionType='TimeoutError'))
+  self.assertIsNone(child.poll());receive.assert_not_called();deploy.assert_not_called()
+ def test_release_does_not_accept_changed_policy_while_waiting(self):
+  child=self.holder();config,receive,deploy=self.release_entry()
+  def release(seconds):
+   config.write_text('{}');child.stdin.write(b'x');child.stdin.flush()
+   child.wait(timeout=2)
+  with patch.object(w,'time',SimpleNamespace(monotonic=time.monotonic,sleep=release)),self.assertRaisesRegex(ValueError,'configuration changed'):w.main()
+  receive.assert_not_called();deploy.assert_not_called()
  def test_short_competing_process_releases_then_waiter_succeeds_once(self):
   child=self.holder();original_sleep=time.sleep;attempts=[]
   def release(seconds):
    attempts.append(seconds);child.stdin.write(b'x');child.stdin.flush()
-   with patch.object(w.time,'sleep',original_sleep):child.wait(timeout=2)
+   child.wait(timeout=2)
    original_sleep(seconds)
-  with patch.object(w.time,'sleep',release):
+  with patch.object(w,'time',SimpleNamespace(monotonic=time.monotonic,sleep=release)):
    with w.image_stage_lock():self.assertEqual(child.returncode,0)
   self.assertEqual(len(attempts),1)
  def test_timeout_keeps_owner_alive_and_does_not_enter_operation(self):

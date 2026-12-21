@@ -59,3 +59,18 @@ test('execution window captures overlap and proven shared-account saturation acr
   assert.deepEqual(budget.takeWindow(),{active:0,peak:2,account_peak:2,account_rejections:0,max_active:8,max_per_account:2});
   assert.deepEqual(budget.takeWindow(),{active:0,peak:0,account_peak:0,account_rejections:0,max_active:8,max_per_account:2});
 });
+
+test('default account capacity admits 24 concurrent turns and leaves another account available',()=>{
+ const budget=createInferenceBudget();
+ const leases=Array.from({length:24},(_,i)=>take(budget,'member-'+i,'account-a'));
+ assert.ok(leases.every(Boolean));
+ assert.equal(budget.accountAvailable('account-a'),false);
+ assert.equal(take(budget,'overflow','account-a'),null);
+ const other=take(budget,'overflow','account-b');
+ assert.ok(other);
+ leases.shift()();
+ const resumed=take(budget,'overflow','account-a');
+ assert.ok(resumed);
+ resumed();other();for(const release of leases)release();
+ empty(budget);
+});

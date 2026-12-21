@@ -1,8 +1,12 @@
+import {coefficientSetting} from './codex-plan-coefficients.mjs';
 import {createPostgresAudit} from './postgres-audit.mjs';
 import {createAdminDepartments} from './postgres-admin-departments.mjs';
 import {AppError} from './store.mjs';
 
-// Subscription price is descriptive metadata, never a token-capacity estimate.
+// Only compare prices as relative capacity when comparable official units are unavailable.
+export const routingMonthlyPriceSql = `(SELECT (price.value::jsonb->>'monthly_usd')::double precision FROM harbor.gateway_settings price WHERE price.name='subscription_monthly_usd:'||a.id) AS subscription_monthly_usd,
+ (SELECT value::jsonb FROM harbor.gateway_settings WHERE name='${coefficientSetting}') AS codex_coefficient_overrides`;
+
 export function hasSubscriptionMonthlyPrice({kind,auth_mode}){
  return kind==='codex'&&auth_mode==='subscription'||kind==='gemini'&&auth_mode==='platform';
 }

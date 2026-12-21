@@ -1,3 +1,4 @@
+import {routingMonthlyPriceSql} from './postgres-subscription-price.mjs';
 import {readSubscriptionOwners} from './postgres-subscription-owners.mjs';
 import {createRoutingDepartments} from './postgres-routing-departments.mjs';
 import {companyPoolDepartmentId} from './department-access.mjs';
@@ -87,7 +88,7 @@ export function createPostgresPlanningInput(store,{clock=Date.now,maxSessions=20
       const groupColumn=groupSubscriptions?`,CASE WHEN b.subject_ref IS NOT NULL AND a.department_id=$${args.push(companyPoolDepartmentId)}
         THEN MIN(a.id) OVER(PARTITION BY a.department_id,b.subject_ref) END company_account_group`:'';
       let accounts=await store.all(`SELECT ${scope?'a.department_id,':''}a.id,a.name,a.kind,a.auth_mode,a.enabled,a.removed_at,a.state,
-        a.last_used,a.quota_json,a.quota_error,a.route_block,a.route_epoch${groupColumn}
+        ${routingMonthlyPriceSql},a.last_used,a.quota_json,a.quota_error,a.route_block,a.route_epoch${groupColumn}
         FROM harbor.accounts a${groupSubscriptions?companyAccountSubjectJoin:''}
         WHERE a.kind='codex' AND a.auth_mode<>'openai_api' AND a.enabled=1 AND a.removed_at IS NULL AND a.state IN ('ready','degraded')
         AND (a.route_block IS NULL OR a.route_block='quota_exhausted') ${predicate} AND NOT(a.id=ANY($${reservedArg}::text[])) ORDER BY a.id LIMIT $1`,...args);

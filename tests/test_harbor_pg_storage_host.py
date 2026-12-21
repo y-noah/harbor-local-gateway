@@ -215,8 +215,8 @@ class Tests(unittest.TestCase):
     with patch.dict(os.environ,{'NOTIFY_SOCKET':path}):host.signal_online_ready()
     self.assertEqual(server.recv(100),b'READY=1')
  def test_writer_verification_checks_real_state_or_new_successful_oneshot(self):
-  host=self.host();states={'schedule.service':{'ActiveState':'active','MainPID':'12'},'maintain-base.timer':{'ActiveState':'active','MainPID':'0'},'harbor-postgres-maintain-base.service':{'ActiveState':'inactive','MainPID':'0','Result':'success','ExecMainStatus':'0','InvocationID':'new'}};host.state_unit=lambda name:states[name]
-  original={name:{'ActiveState':'active','InvocationID':'old'} for name in states};host.verify_writer_restoration(original)
+  host=self.host();states={'schedule.service':{'ActiveState':'active','MainPID':'12'},'maintain-base.timer':{'ActiveState':'active','MainPID':'0'},'harbor-postgres-maintain-base.service':{'ActiveState':'inactive','MainPID':'0','Result':'success','ExecMainStatus':'0','InvocationID':'','ExecMainStartTimestampMonotonic':'200','ExecMainExitTimestampMonotonic':'250'}};host.state_unit=lambda name:states[name]
+  original={name:{'ActiveState':'active','InvocationID':'old','ExecMainStartTimestampMonotonic':'100'} for name in states};host.verify_writer_restoration(original)
   states['schedule.service']={'ActiveState':'failed'}
   with self.assertRaisesRegex(RuntimeError,'host_writer_restore_failed'):host.verify_writer_restoration(original)
  def test_gate_removal_retry_only_accepts_known_removed_and_still_absent(self):

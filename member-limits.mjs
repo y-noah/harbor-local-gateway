@@ -4,11 +4,13 @@ const hour=3600000,scale=1000000000000n;
 export function memberLimitWindow(hours,at){
   return {start:hours===24?Math.floor((at+8*hour)/(24*hour))*24*hour-8*hour:at-hours*hour,end:at,inclusive:hours===24};
 }
-// Each employee keeps the same renewal schedule after an administrative reset.
-export function employeeSevenDayWindow(created,at,manualReset){
+// A manual reset can establish a new period anchor.
+export function employeeSevenDayWindow(created,at,manualReset,resetAnchor){
   if(!Number.isSafeInteger(created)||!Number.isSafeInteger(at))throw new TypeError('员工周期时间无效');
   const period=168*hour;
-  const cycleStart=created+Math.max(0,Math.floor((at-created)/period))*period;
+  const anchor=Number.isSafeInteger(resetAnchor)&&resetAnchor>=created&&resetAnchor<=at?resetAnchor:created;
+  const cycleStart=anchor+Math.max(0,Math.floor((at-anchor)/period))*period;
+  if(anchor===resetAnchor)manualReset=resetAnchor;
   const resetInCycle=Number.isSafeInteger(manualReset)&&manualReset>=cycleStart&&manualReset<=at;
   return {start:resetInCycle?manualReset:cycleStart,end:at,inclusive:!resetInCycle,next_reset_at:cycleStart+period};
 }

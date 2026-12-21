@@ -115,7 +115,7 @@ function runRateLimitRpc(binary,home,{spawnProcess=spawn,timeoutMs=15000,closeTi
 export function normalizeLimits(value,at=Date.now(),{subjectIdentity}={}){
   const by=value?.rateLimitsByLimitId,entry=by?(by.codex?['codex',by.codex]:Object.entries(by).find(([,x])=>x?.limitId==='codex')):null;const selected=by?entry?.[1]:value?.rateLimits;
   const rate=selected||{};
-  const windows=[rate.primary,rate.secondary].filter(w=>w&&Number.isFinite(w.usedPercent)).map(w=>({used:Math.max(0,Math.min(100,w.usedPercent)),minutes:w.windowDurationMins,reset:w.resetsAt? w.resetsAt*1000:null}));
+  const windows=[rate.primary,rate.secondary].filter(w=>w&&Number.isFinite(w.usedPercent)).map(w=>({used:Math.max(0,Math.min(100,w.usedPercent)),minutes:w.windowDurationMins,...(typeof w.absolute?.unit==='string'&&w.absolute.unit.length>0&&Number.isFinite(w.absolute.remaining)&&w.absolute.remaining>=0?{absolute:{source:'official',remaining:w.absolute.remaining,unit:w.absolute.unit}}:{}),reset:w.resetsAt? w.resetsAt*1000:null}));
   const entitlements=normalizeCodexEntitlements(value,rate,at);
   if(!windows.length&&!entitlements&&!rate.rateLimitReachedType&&typeof rate.spendControlReached!=='boolean')return null;
   const limitReachedType=['rate_limit_reached','workspace_owner_credits_depleted','workspace_member_credits_depleted','workspace_owner_usage_limit_reached','workspace_member_usage_limit_reached'].includes(rate.rateLimitReachedType)?rate.rateLimitReachedType:null;

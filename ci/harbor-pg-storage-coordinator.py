@@ -15,6 +15,14 @@ MAX_FILES=100000
 def need(value,code):
  if not value:raise RuntimeError(code)
 
+def periodic_backups_enabled(config):
+ # Only the authenticated host configuration supplies this intent. It does not
+ # disable PostgreSQL WAL archiving, business workers or storage supervision.
+ need(isinstance(config,dict),'storage_backup_mode_invalid')
+ mode=config.get('postgres_backup_mode','periodic')
+ need(isinstance(mode,str) and mode in ['periodic','configuration-only'],'storage_backup_mode_invalid')
+ return mode=='periodic'
+
 def runtime_mode(journal):
  control=journal.get('runtimeControl',{});need(isinstance(control,dict),'storage_runtime_mode_unknown');mode=control.get('mode','running');need(mode in ['running','paused','planned','recovering'],'storage_runtime_mode_unknown');return mode
 

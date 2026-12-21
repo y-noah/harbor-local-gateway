@@ -1,3 +1,4 @@
+import {enableFixtureApiPool} from './enabled-api-pool-fixture.mjs';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import test from 'node:test';
@@ -63,6 +64,7 @@ test('SQLite old calls and explicit inherit retain original operation without cl
  assert.equal((await f.call('/api/admin/keys/'+added.value.keyId,{method:'PATCH',cookie:f.cookie,body:{enabled:true}})).status,200);assert.equal(f.app.store.get('SELECT enabled FROM keys WHERE id=?',added.value.keyId).enabled,1);
 }));
 test('PG gateway exposes verified capability, me and source catalog through the actual HTTP entry',integration,()=>postgresFixture(async f=>{
+ await enableFixtureApiPool(f.setup);
  const {app,call,cookie}=await f.start();const response=await call('/api/admin/members',{method:'POST',cookie,body:{name:'合成PG员工',quota:null,expires:null,consumption_policy:'api_only'}});assert.equal(response.status,201);const member=response.value;
  const state=await call('/api/admin/state?view=overview',{cookie});assert.equal(state.status,200);assert.equal(state.value.capabilities.consumptionPolicy,true);assert.equal(app.status().consumptionRouting.configured,true);assert.equal(app.status().consumptionRouting.sourceAccounts,true);
  const api=randomUUID(),sub=randomUUID();await app.store.run("INSERT INTO harbor.accounts(id,name,home,auth_mode,api_weight,state) VALUES($1,'合成API',$1,'openai_api',25,'ready'),($2,'合成订阅',$2,'subscription',0,'ready')",api,sub);
@@ -104,6 +106,7 @@ test('running legacy gateway rejects explicit POST/PATCH after real online CLI i
  for(const response of denied){assert.equal(response.status,503);assert.equal(response.value.error.code,'consumption_runtime_not_ready');}
  assert.deepEqual(await f.setup.get('SELECT (SELECT count(*) FROM harbor.members) members,(SELECT count(*) FROM harbor.keys) keys,(SELECT count(*) FROM harbor.audit) audits'),baseline);assert.deepEqual(await f.setup.get('SELECT * FROM harbor.keys WHERE id=$1',legacy.value.keyId),key);assert.equal(f.seen.filter(row=>row.inference).length,0);
  assert.equal((await first.call('/api/admin/keys/'+legacy.value.keyId,{method:'PATCH',cookie:first.cookie,body:{enabled:true}})).status,200,'legacy writes remain supported');
+ await enableFixtureApiPool(f.setup);
  await first.app.close();const restarted=await f.start();assert.equal((await restarted.call('/api/admin/state?view=overview',{cookie:restarted.cookie})).value.capabilities.consumptionPolicy,true);
  const created=await restarted.call('/api/admin/members',{method:'POST',cookie:restarted.cookie,body:{name:'合成已启用来源',quota:null,expires:null,consumption_policy:'api_only'}});assert.equal(created.status,201);
  const added=await restarted.call('/api/admin/keys',{method:'POST',cookie:restarted.cookie,body:{memberId:legacy.value.memberId,expires:null,consumption_policy:'api_only'}});assert.equal(added.status,201);
@@ -113,10 +116,19 @@ test('running legacy gateway rejects explicit POST/PATCH after real online CLI i
  f.seen.length=0;const inference=await restarted.call('/v1/responses',{method:'POST',secret:legacy.value.secret,body:{model:'gpt-6.1-sol',input:'合成热安装验收',stream:false}});assert.equal(inference.status,200);assert.equal(inference.headers.get('x-harbor-consumption-source'),'api');assert.equal(f.seen.filter(row=>row.inference&&row.source==='api').length,1);assert.equal(f.seen.filter(row=>row.inference&&row.source==='subscription').length,0);
 },{install:false}));
 
-test('real transient read-backend termination retries schema initialization while successful reads stay cached',integration,()=>postgresFixture(async f=>{
- const {app,call,cookie}=await f.start(),created=await call('/api/admin/members',{method:'POST',cookie,body:{name:'合成连接恢复',quota:null,expires:null,consumption_policy:'api_only'}});assert.equal(created.status,201);
+test('real transient read-backend termination retries schema initialization while successful reads stay cached',integration,t=>postgresFixture(async f=>{
+ const {call,cookie}=await f.start(),created=await call('/api/admin/members',{method:'POST',cookie,body:{name:'合成连接恢复',quota:null,expires:null,consumption_policy:'api_only'}});assert.equal(created.status,201);
  let terminateNext=false,initializations=0;
- for(const store of new Set([app.store,app.queryStore])){const query=store.query.bind(store);store.query=async(sql,args)=>{if(sql==='SELECT value FROM harbor.gateway_settings WHERE name=$1'&&args?.[0]==='schema.key-consumption-policy'){initializations++;if(terminateNext){terminateNext=false;return query('SELECT pg_terminate_backend(pg_backend_pid())');}}return query(sql,args);};}
+ // The self-service and control paths use private pools in addition to
+ // the public gateway stores. Intercept only the policy marker in this test.
+ const query=PostgresStore.prototype.query;
+ t.mock.method(PostgresStore.prototype,'query',function(sql,args){
+  if(sql==='SELECT value FROM harbor.gateway_settings WHERE name=$1'&&args?.[0]==='schema.key-consumption-policy'){
+   initializations++;
+   if(terminateNext){terminateNext=false;return query.call(this,'SELECT pg_terminate_backend(pg_backend_pid())');}
+  }
+  return query.call(this,sql,args);
+ });
  for(const path of ['/api/me','/v1/models','/api/admin/keys/'+created.value.keyId+'/policy']){
   const auth=path.startsWith('/api/admin')?{cookie}:{secret:created.value.secret};terminateNext=true;const failed=await call(path,auth);assert.equal(failed.status,503,path);assert.equal(failed.value.error.code,'database_unavailable');
   const prior=initializations,recovered=await call(path,auth);assert.equal(recovered.status,200,path);assert.equal(initializations,prior+1);const successful=initializations;assert.equal((await call(path,auth)).status,200,path);assert.equal(initializations,successful,'steady reads do not rescan schema');

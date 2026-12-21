@@ -31,21 +31,35 @@ export function renderQuotaNotice(template,rule,profiles){
   const models=profiles.filter(profile=>profile.visibility!=='hide'&&typeof profile.slug==='string');
   const levels=profile=>(profile.supported_reasoning_levels??[]).map(level=>level.effort).filter(level=>typeof level==='string'&&level.length);
   const label=value=>value[0].toUpperCase()+value.slice(1);
-  const recommended=models.find(profile=>levels(profile).includes(profile.default_reasoning_level));
+  const reasoningGroups=new Map();
+  for(const profile of models){
+    const reasoning=[...new Set(levels(profile))].map(label).join(' · ');
+    const group=reasoningGroups.get(reasoning)??[];
+    group.push(profile.slug);
+    reasoningGroups.set(reasoning,group);
+  }
+  const reasoning=reasoningGroups.size===1?[...reasoningGroups.keys()][0]:
+    [...reasoningGroups].filter(([efforts])=>efforts).map(([efforts,slugs])=>slugs.join('、')+' '+efforts).join('；');
+  const preferred=models.find(profile=>profile.slug==='gpt-6.2-sol'&&levels(profile).includes('medium'));
+  const recommended=preferred??models.find(profile=>levels(profile).includes(profile.default_reasoning_level));
+  const remaining=Number(rule.remaining_usd);
+  const remainingText=remaining>0&&remaining<0.01?'不足 $0.01':money(remaining);
   const values={
-    balance:money(rule.remaining_usd)+' / '+money(rule.limit_usd),
+    balance:remainingText+' / '+money(rule.limit_usd),
     next_reset:new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(rule.next_reset_at)+'（北京时间）',
     models:models.map(profile=>profile.slug).join(' · '),
-    reasoning:models.filter(profile=>levels(profile).length).map(profile=>profile.slug+' '+levels(profile).map(label).join(' · ')).join('；'),
-    recommendation:recommended?recommended.slug+' · '+label(recommended.default_reasoning_level):''
+    reasoning,
+    recommendation:recommended?recommended.slug+' · '+label(preferred?'medium':recommended.default_reasoning_level):''
   };
-  return template.text.split('\n').filter(line=>fields.every(field=>!line.includes('{'+field+'}')||values[field]))
-    .map(line=>line.replace(/\{(\w+)\}/g,(_,field)=>values[field])).join('\n');
+  return template.text.split('\n').filter(line=>
+    line.includes('{balance}')||line.includes('{next_reset}')||
+    fields.every(field=>!line.includes('{'+field+'}')||values[field]))
+    .map(line=>line.replace(/\{(\w+)\}/g,(_,field)=>values[field]||'暂无数据')).join('\n');
 }
 
 export function employeeQuotaNotice(template,limit,profiles){
   return {version:template.version,notices:limit.enabled?limit.usage.filter(rule=>rule.hours===168).map(rule=>({
-    scope:rule.scope,model:rule.model,next_reset_at:rule.next_reset_at,
+    scope:rule.scope,model:rule.model,next_reset_at:rule.next_reset_at,previous_reset_at:rule.previous_reset_at??null,remaining_usd:rule.remaining_usd,limit_usd:rule.limit_usd,
     text:renderQuotaNotice(template,rule,rule.model?profiles.filter(profile=>profile.slug===rule.effective_model):profiles)
   })):[]};
 }

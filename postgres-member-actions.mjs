@@ -1,8 +1,10 @@
+import {employeeSevenDayWindow} from './member-limits.mjs';
 import {createMemberBatchDepartments} from './postgres-member-batch-departments.mjs';
 import {createPostgresAudit} from './postgres-audit.mjs';
 import {isDeepStrictEqual as equal} from 'node:util';
 import {AppError,id,usageWindow} from './store.mjs';
 import {createPostgresJobs} from './postgres-jobs.mjs';
+import {postgresMemberWeeklyResetSnapshot,resetPostgresMemberRollingLimit} from './postgres-member-limits.mjs';
 
 const fail=(status,message,code='member_action_invalid')=>{throw new AppError(status,message,code);};
 const entityId=value=>typeof value==='string'&&/^[a-zA-Z0-9-]{1,80}$/.test(value);
@@ -13,7 +15,7 @@ const stopped=signal=>{if(signal?.aborted)fail(503,'批量访问操作已停止'
 
 // Access mutations use the same member -> Key lock order as normal management
 // and admission. Metadata in the preview never includes a Key secret or digest.
-export function createPostgresMemberActions(store,{departmentActors,jobs=createPostgresJobs(store,{departmentActors,scopedKinds:['member.actions']}),readStore=store,queryQueue,clock=Date.now,maxMembers=1000,maxKeys=10000,maxKeysPerMember=1000,maxPreviewBytes=4194304,pageBytes=262144,ttlMs=3600000}={}){
+export function createPostgresMemberActions(store,{departmentActors,companyMode=false,jobs=createPostgresJobs(store,{departmentActors,scopedKinds:['member.actions']}),readStore=store,queryQueue,clock=Date.now,maxMembers=1000,maxKeys=10000,maxKeysPerMember=1000,maxPreviewBytes=4194304,pageBytes=262144,ttlMs=3600000}={}){
   if(!Number.isInteger(maxMembers)||maxMembers<1||maxMembers>10000||!Number.isInteger(maxKeys)||maxKeys<1||maxKeys>100000||!Number.isInteger(maxKeysPerMember)||maxKeysPerMember<1||maxKeysPerMember>10000||!Number.isInteger(maxPreviewBytes)||maxPreviewBytes<1024||maxPreviewBytes>67108864||!Number.isInteger(pageBytes)||pageBytes<1024||pageBytes>2097152||!Number.isInteger(ttlMs)||ttlMs<60000||ttlMs>86400000)fail(503,'批量访问操作资源配置无效','member_action_configuration');
   const departments=createMemberBatchDepartments(store,jobs,'member_action_batches');
   const read=(op,{signal}={})=>queryQueue?queryQueue.run(op,{signal}):op();
@@ -25,9 +27,31 @@ export function createPostgresMemberActions(store,{departmentActors,jobs=createP
     const collection=keys?await target.all('SELECT id FROM harbor.keys WHERE member_id=$1 AND removed_at IS NULL ORDER BY id LIMIT $2',memberId,maxKeysPerMember+1):rows;if(collection.length>maxKeysPerMember)fail(413,'员工完整Key集合超过容量','member_action_capacity');
     return {member:owner,keys:rows,key_set:collection.map(row=>row.id)};
   }
+  async function previewWeeklyReset(payload,authorization){
+    if(!companyMode||authorization?.view!=='department'||!['super_admin','department_admin'].includes(authorization.role))
+      fail(403,'请进入目标团队后批量重置员工限额','department_forbidden');
+    if(!object(payload,['kind','member_ids']))fail(400,'批量重置只接受选中的员工');
+    const selected=ids(payload.member_ids,maxMembers,'员工'),operation={kind:'weekly_limit_reset'};
+    return store.transaction(async()=>{
+      await departments.current(authorization,{lock:true,write:true});
+      const owners=await store.all('SELECT id,name,created,usage_limits,usage_limits_version FROM harbor.members WHERE id=ANY($1::text[]) AND department_id=$2 AND removed_at IS NULL ORDER BY id',selected,authorization.department_id);
+      if(owners.length!==selected.length)fail(409,'部分员工已移除或不属于当前团队，请重新选择','member_action_selection_changed');
+      const batchId=id(),at=clock();
+      await store.run('INSERT INTO harbor.member_action_batches(id,created,expires,actor,operation'+departments.columns(authorization)+') VALUES($1,$2,$3,$4,$5::jsonb'+departments.placeholders(authorization,6)+')',batchId,at,at+ttlMs,'admin',JSON.stringify(operation),...departments.values(authorization));
+      let bytes=0;
+      for(const [index,owner] of owners.entries()){
+        const before={weekly:await postgresMemberWeeklyResetSnapshot(store,owner,at)},encoded=JSON.stringify(before);
+        const size=2*Buffer.byteLength(encoded)+2;bytes+=size;
+        if(size>pageBytes/2||bytes>maxPreviewBytes)fail(413,'完整限额重置预览超过容量，未保存部分目标','member_action_capacity');
+        await store.run("INSERT INTO harbor.member_action_items(batch_id,ordinal,member_id,member_name,before_state,desired_state,notes,status,reason) VALUES($1,$2,$3,$4,$5::jsonb,$5::jsonb,'[]'::jsonb,$6,$7)",batchId,index+1,owner.id,owner.name,encoded,before.weekly?'pending':'skipped',before.weekly?null:'weekly_limit_not_enabled');
+      }
+      return {id:batchId,status:'preview',members:owners.length,keys:0,operation,expires:at+ttlMs};
+    },{level:'REPEATABLE READ'});
+  }
   async function getBatch(target,batchId,{lock=false,departmentScope=null}={}){if(!uuid(batchId))fail(404,'访问操作批次不存在','member_action_not_found');const window=usageWindow(clock()),value=await target.get('SELECT * FROM harbor.member_action_batches WHERE id=$1 AND created>=$2 AND created<$3'+(departmentScope?.view==='department'?' AND department_id=$4':'')+(lock?' FOR UPDATE':''),batchId,window.start,window.end,...(departmentScope?.view==='department'?[departmentScope.department_id]:[]));if(!value)fail(404,'访问操作批次不存在或超出近7天范围','member_action_not_found');return value;}
   async function preview(payload,{scope}={}){
     const authorization=await departments.resolve(scope,{write:true});
+    if(payload?.kind==='weekly_limit_reset')return previewWeeklyReset(payload,authorization);
     if(!object(payload,['kind','enabled','expires','member_ids','key_ids','member_versions','key_versions'])||!['member_access','key_renewal'].includes(payload.kind))fail(400,'请选择员工启停或选定Key续期');
     const employeeAction=payload.kind==='member_access',byMember=employeeAction||Object.hasOwn(payload,'member_ids');
     let memberIds,keyIds,operation;
@@ -89,6 +113,7 @@ export function createPostgresMemberActions(store,{departmentActors,jobs=createP
     if(!['retry','undo'].includes(kind))fail(400,'衍生访问操作无效');return store.transaction(async()=>{
       await departments.current(authorization,{lock:true,write:true});
       const batch=await getBatch(store,batchId,{lock:true,departmentScope:authorization});
+      if(kind==='undo'&&batch.operation.kind==='weekly_limit_reset')fail(400,'已重置的限额无法撤销','member_action_invalid');
       if(batch.status==='queued'&&['failed','cancelled'].includes((await store.get('SELECT status FROM harbor.background_jobs WHERE id=$1',batch.job_id))?.status)){await store.run("UPDATE harbor.member_action_items SET status='failed',reason='execution_interrupted',finished=$1 WHERE batch_id=$2 AND status='pending'",clock(),batchId);await store.run("UPDATE harbor.member_action_batches SET status='completed',finished=$1 WHERE id=$2",clock(),batchId);batch.status='completed';}
       if(!['completed','cancelled'].includes(batch.status))fail(409,'原批次尚未结束');if(kind==='undo'&&batch.direction==='undo')fail(400,'撤销批次不能再次撤销');
       const items=await store.all('SELECT * FROM harbor.member_action_items WHERE batch_id=$1 AND status=$2 ORDER BY ordinal',batchId,kind==='undo'?'success':'failed');if(!items.length){if(kind==='retry')return {id:batchId,status:batch.status,no_retry_needed:true};fail(409,'没有已应用的员工可撤销');}
@@ -97,7 +122,27 @@ export function createPostgresMemberActions(store,{departmentActors,jobs=createP
       return {id:next,status:'preview',members:items.length,direction,expires:at+ttlMs};
     });
   }
+  async function applyWeeklyReset(batch,entry,authorization,signal){
+    if(authorization?.view!=='department'||!['super_admin','department_admin'].includes(authorization.role))
+      fail(403,'当前身份无权重置员工限额','department_forbidden');
+    const member=await store.get('SELECT id,created,usage_limits,usage_limits_version FROM harbor.members WHERE id=$1 AND department_id=$2 AND removed_at IS NULL FOR UPDATE',entry.member_id,authorization.department_id);
+    const at=clock(),weekly=member?await postgresMemberWeeklyResetSnapshot(store,member,at):null;
+    const reason=!member?'member_removed':!weekly?'weekly_limit_not_enabled':
+      !equal(weekly,entry.before_state.weekly)||(weekly.previous_reset_at!==null&&weekly.previous_reset_at>=at)?'state_changed':null;
+    if(reason){
+      await store.run("UPDATE harbor.member_action_items SET status='skipped',reason=$1,finished=$2 WHERE batch_id=$3 AND ordinal=$4",reason,at,batch.id,entry.ordinal);
+      return;
+    }
+    stopped(signal);
+    await resetPostgresMemberRollingLimit(store,entry.member_id,at);
+    const next_reset_at=employeeSevenDayWindow(at,at).next_reset_at;
+    await createPostgresAudit(store,{clock}).write(authorization,{action:'member.weekly_limit.reset',at,
+      detail:{batch:batch.id,reset_at:at,next_reset_at},subject:{kind:'member',id:entry.member_id}});
+    const after={weekly:{...weekly,next_reset_at,previous_reset_at:at}};
+    await store.run("UPDATE harbor.member_action_items SET status='success',after_state=$1::jsonb,finished=$2 WHERE batch_id=$3 AND ordinal=$4",JSON.stringify(after),at,batch.id,entry.ordinal);
+  }
   async function applyItem(batch,entry,authorization,signal){
+    if(batch.operation.kind==='weekly_limit_reset')return applyWeeklyReset(batch,entry,authorization,signal);
     const current=await snapshot(store,entry.member_id,{lock:true,keys:entry.selected_keys,departmentScope:authorization}),same=current&&(batch.direction==='apply'&&batch.operation.kind==='key_renewal'&&batch.operation.target!=='members'?equal({...current,key_set:null},{...entry.before_state,key_set:null}):equal(current,entry.before_state)),reason=!current?'member_removed':!same?'state_changed':batch.direction==='apply'&&batch.operation.kind==='key_renewal'&&batch.operation.expires!==null&&batch.operation.expires<=clock()?'renewal_target_expired':null;
     if(reason){await store.run("UPDATE harbor.member_action_items SET status='skipped',reason=$1,finished=$2 WHERE batch_id=$3 AND ordinal=$4",reason,clock(),batch.id,entry.ordinal);return;}stopped(signal);
     if(authorization&&(entry.desired_state.member.id!==entry.member_id||entry.desired_state.keys.length!==current.keys.length||entry.desired_state.keys.some(key=>!current.keys.some(old=>old.id===key.id))))fail(403,'批量目标与当前部门不匹配','department_batch_owner');

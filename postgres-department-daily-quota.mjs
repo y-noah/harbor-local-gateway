@@ -103,10 +103,10 @@ export function createPostgresDepartmentDailyQuota(store,{clock=Date.now,readPoo
       throw fail(404,'部门不可用','department_not_found');
     return actor;
   }
-  async function summary(scope,departmentId){
+  async function summary(scope,departmentId,snapshotAt){
     return store.transaction(async()=>{
       await authorize(scope,departmentId,false);
-      const at=clock(),policy=await configuration(departmentId);
+      const at=snapshotAt??clock(),policy=await configuration(departmentId);
       return response(departmentId,at,policy,await totals(departmentId,at));
     },{level:'REPEATABLE READ',readOnly:true});
   }
@@ -162,6 +162,8 @@ export function createPostgresDepartmentDailyQuota(store,{clock=Date.now,readPoo
     if(policy.limit===0n)throw fail(403,'当前部门的滚动7天额度已暂停，请联系公司管理员','department_daily_quota_paused');
     const prior=await store.get('SELECT reserve_atoms::text,department_id,day_start,price_version FROM harbor.department_daily_quota_holds WHERE request_id=$1',requestId);
     if(prior&&(prior.department_id!==departmentId||prior.day_start!==start||prior.price_version!==revision))throw invalid();
+    // A hold is diagnostic. Missing or conservative upper bounds never represent settled spend.
+    const measurable=!!revision&&typeof boundAtoms==='bigint'&&boundAtoms>=0n&&boundAtoms<=maxAtoms;
     if(policy.limit!==null){
       const at=clock();
       let used;
@@ -177,8 +179,6 @@ export function createPostgresDepartmentDailyQuota(store,{clock=Date.now,readPoo
       if(used>=policy.limit)
         throw fail(403,'部门额度已用完，滚动7天已计价用量已达上限，请联系公司管理员或等待早期用量移出窗口','department_daily_quota_exhausted');
     }
-    // A hold is diagnostic. Missing or conservative upper bounds never represent settled spend.
-    const measurable=!!revision&&typeof boundAtoms==='bigint'&&boundAtoms>=0n&&boundAtoms<=maxAtoms;
     if(measurable&&(!prior||boundAtoms>BigInt(prior.reserve_atoms)))
       await store.run(`INSERT INTO harbor.department_daily_quota_holds(request_id,department_id,day_start,price_version,reserve_atoms,created)
         VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(request_id) DO UPDATE SET reserve_atoms=EXCLUDED.reserve_atoms

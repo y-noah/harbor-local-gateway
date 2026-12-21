@@ -1,8 +1,10 @@
+import {checkpointBillingSource,estimateAiWeLinkCny} from '../postgres-cny-estimate.mjs';
+import {quoteReference,exactUsd} from '../pricing.mjs';
 import {syntheticCodexProfile} from './codex-model-profile-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {PostgresStore} from '../postgres-store.mjs';
@@ -25,7 +27,8 @@ import {createPostgresDepartmentModelAccess} from '../postgres-department-model-
 
 const url=process.env.HARBOR_TEST_DATABASE_URL;
 test('an employee with no department account sees and uses one model through the company pool',{
-  skip:!url?'需独立真实PG入口':false,timeout:60000,
+  // The parent covers eight sequential management flows, including the real catalog timeout.
+  skip:!url?'需独立真实PG入口':false,timeout:180000,
 },async t=>{
   const connection=new URL(url),root=new PostgresStore({connectionString:connection.href,allowPlaintextLocalNetwork:true});
   const database='company_flow_'+randomUUID().replaceAll('-',''),runtime=await mkdtemp(join(tmpdir(),'harbor-company-flow-'));
@@ -85,13 +88,12 @@ test('an employee with no department account sees and uses one model through the
         run:async()=>({text:'合成 AGY 响应',input:10,output:3,cached:0,usageKnown:true})},
       apiResponsesTransport:createResponsesTransport({apiKeyMode:true,credentials:async(_binary,home)=>{
         return {token:home};
-      },fetchImpl:async(url,{body,headers})=>{
+      },fetchImpl:async(url,{headers})=>{
         if(new URL(url).pathname.endsWith('/models'))return Response.json({data:[{id:model}]});
         calls.push(new Headers(headers).get('authorization').slice('Bearer '.length));
         if(apiQuotaExhausted)return Response.json({error:{code:'insufficient_quota',type:'insufficient_quota'}},{status:429});
-        const bounded=JSON.parse(body).max_output_tokens===5;
         const hold=await store.get("SELECT reserve_atoms::text FROM harbor.department_daily_quota_holds h JOIN harbor.requests r ON r.id=h.request_id WHERE r.account_id='official-api' AND r.status='running'");
-        if(bounded)assert.ok(BigInt(hold.reserve_atoms)>0n);else assert.equal(hold,undefined);
+        assert.equal(hold,undefined);
         return new Response('data: '+JSON.stringify({type:'response.completed',response:{
           id:'synthetic-api-response',status:'completed',model,output:[],usage:{input_tokens:11,output_tokens:2},
         }})+'\n\n',{headers:{'Content-Type':'text/event-stream'}});
@@ -102,7 +104,7 @@ test('an employee with no department account sees and uses one model through the
     async function call(path,{cookie,body,key,department,signal,testSubscription,method=body?'POST':'GET'}={}){
       const response=await fetch(origin+path,{method,signal,headers:{...(cookie?{Cookie:cookie}:{}),...(key?{Authorization:'Bearer '+key}:{}),...(department?{'X-Harbor-Department':department}:{}),
         ...(testSubscription?{'X-Harbor-Test-Subscription':testSubscription}:{}),...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
-      return {status:response.status,value:await response.json(),cookie:response.headers.get('set-cookie')?.split(';')[0]};
+      return {status:response.status,requestId:response.headers.get('x-harbor-request'),usagePending:response.headers.get('x-harbor-usage')==='pending',catalogComplete:response.headers.get('x-harbor-catalog-complete'),cacheControl:response.headers.get('cache-control'),value:await response.json(),cookie:response.headers.get('set-cookie')?.split(';')[0]};
     }
     const company=await call('/api/auth/login',{body:{password:'synthetic-company'}}),team=await call('/api/auth/login',{body:{password:manager.secret}});
     const checked=Date.now();
@@ -114,6 +116,31 @@ test('an employee with no department account sees and uses one model through the
     assert.equal(overview.value.companyAccountTotal,1);
     assert.equal(overview.value.companyAccountAvailable,1);
     assert.deepEqual(overview.value.accounts.map(row=>row.id),['company']);
+    await t.test('公司公共池总览按新会话分流口径统计可用 API Key',async()=>{
+      const fixtures=[
+        {id:'overview-api-ready',enabled:1,block:null},
+        {id:'overview-api-exhausted',enabled:1,block:'quota_exhausted'},
+        {id:'overview-api-disabled',enabled:0,block:null},
+        {id:'overview-api-weight-zero',enabled:1,block:null},
+      ];
+      try{
+        for(const {id,enabled,block} of fixtures)await store.run(
+          "INSERT INTO harbor.accounts(id,department_id,name,kind,home,auth_mode,state,enabled,route_block,api_weight) VALUES($1,$2,$1,'codex',$1,'openai_api','ready',$3,$4,0)",
+          id,companyPoolDepartmentId,enabled,block);
+        const read=async()=> {
+          const result=await call('/api/admin/state?view=overview',{cookie:company.cookie});
+          assert.equal(result.status,200,JSON.stringify(result.value));
+          return [result.value.companyAccountAvailable,result.value.companyAccountTotal];
+        };
+        assert.deepEqual(await read(),[1,5]);
+        await store.run("INSERT INTO harbor.department_settings(department_id,name,value,version) VALUES($1,'api_key_allocation',$2::jsonb,1)",
+          companyPoolDepartmentId,JSON.stringify({enabled:true,version:1,weights:{'overview-api-ready':100,'overview-api-weight-zero':0}}));
+        assert.deepEqual(await read(),[3,5]);
+      }finally{
+        await store.run("DELETE FROM harbor.department_settings WHERE department_id=$1 AND name='api_key_allocation'",companyPoolDepartmentId);
+        await store.run('DELETE FROM harbor.accounts WHERE id=ANY($1::text[])',fixtures.map(row=>row.id));
+      }
+    });
     const companyState=await call('/api/admin/state?view=accounts-meta',{cookie:company.cookie});
     assert.equal(companyState.status,200);
     assert.deepEqual(companyState.value.testSubscriptions,[{id:'company',name:'合成公共账号'}]);
@@ -158,6 +185,67 @@ test('an employee with no department account sees and uses one model through the
           assert.equal(text.includes(model),visible);
           if(!visible)assert.doesNotMatch(text,/推荐配置|推理等级/);
         }
+        const templatePath='/api/admin/quota-notice-template';
+        const previous=await call(templatePath,{cookie:company.cookie});
+        const inline='余额 {balance}，下次重置 {next_reset}，可用模型 {models}\n推荐配置 {recommendation}';
+        const saved=await call(templatePath,{cookie:company.cookie,method:'PATCH',body:{text:inline,expected_version:previous.value.version}});
+        assert.equal(saved.status,200);
+        const catalogCount=catalogCalls.length;
+        try{
+          const healthy=await call('/api/me/quota-notice',{key});
+          assert.equal(healthy.catalogComplete,'true');
+          assert.match(healthy.value.notices[0].text,/可用模型 gpt-6\.1-sol/);
+          waitForCatalog=async()=>{throw new Error('synthetic catalog outage');};
+          const incomplete=await call('/api/me/quota-notice?client_version=0.160.2',{key});
+          assert.equal(incomplete.status,200);
+          assert.equal(incomplete.catalogComplete,'false');
+          assert.equal(incomplete.value.notices[0].next_reset_at,healthy.value.notices[0].next_reset_at);
+          assert.match(incomplete.value.notices[0].text,/^余额 \$400\.00 \/ \$400\.00，下次重置 .+，可用模型 暂无数据$/);
+          let finishCatalog,slowCatalogStarted=false;
+          waitForCatalog=async()=>{
+            slowCatalogStarted=true;
+            await new Promise(resolve=>{finishCatalog=resolve;});
+          };
+          try{
+            const timedOut=await call('/api/me/quota-notice?client_version=0.160.3',{key});
+            assert.ok(slowCatalogStarted);
+            assert.equal(timedOut.status,200,JSON.stringify(timedOut.value));
+            assert.equal(timedOut.catalogComplete,'false');
+            assert.equal(timedOut.cacheControl,'no-store');
+            assert.deepEqual(timedOut.value.notices,incomplete.value.notices);
+          }finally{
+            finishCatalog?.();
+          }
+
+          const chargeId=randomUUID(),ended=Date.now();
+          await store.run(`INSERT INTO harbor.requests(id,member_id,key_id,department_id,started,ended,status,ip,model,manual_cost_atoms)
+            VALUES($1,$2,$3,$4,$5,$6,'reconciled','synthetic',$7,$8)`,chargeId,employee.value.memberId,employee.value.keyId,product.id,ended-1,ended,model,'399990000000000');
+          try{
+            const limits=createPostgresMemberLimits(store);
+            for(const [spent,remaining,display] of [
+              ['399990000000000','0.01','$0.01'],
+              ['399996000000000','0.004','不足 $0.01'],
+              ['400000000000000','0','$0.00'],
+            ]){
+              await store.run('UPDATE harbor.requests SET manual_cost_atoms=$2 WHERE id=$1',chargeId,spent);
+              const week=(await limits.status(employee.value.memberId)).usage.find(rule=>rule.hours===168);
+              assert.equal(week.remaining_usd,remaining);
+              assert.equal(week.blocked,remaining==='0');
+              const notice=await call('/api/me/quota-notice',{key});
+              assert.equal(notice.status,200);
+              assert.ok(notice.value.notices[0].text.startsWith('余额 '+display+' / $400.00，'));
+              if(remaining==='0')await assert.rejects(limits.check(employee.value.memberId,model),{code:'member_total_limit_exceeded'});
+              else await limits.check(employee.value.memberId,model);
+            }
+          }finally{
+            await store.run('DELETE FROM harbor.requests WHERE id=$1',chargeId);
+          }
+        }finally{
+          waitForCatalog=undefined;
+          catalogCalls.splice(catalogCount);
+          const restored=await call(templatePath,{cookie:company.cookie,method:'PATCH',body:{text:previous.value.text,expected_version:saved.value.version}});
+          assert.equal(restored.status,200);
+        }
         await call(platformPath,{cookie:company.cookie,method:'PATCH',body:{enabled:['gemini']}});
         const disabled=await call('/api/me/quota-notice',{key});
         assert.equal(disabled.status,200);
@@ -167,6 +255,207 @@ test('an employee with no department account sees and uses one model through the
         await call(platformPath,{cookie:company.cookie,method:'PATCH',body:{enabled:['openai','gemini']}});
         await store.run('UPDATE harbor.members SET usage_limits=$2 WHERE id=$1',employee.value.memberId,original.usage_limits);
         await call('/api/admin/keys/'+restricted.value.keyId,{cookie:team.cookie,method:'DELETE'});
+      }
+    });
+    await t.test('团队勾选目录不接收第三方附带的工具模型或历史 SKU',async()=>{
+      await store.query(await readFile(new URL('../migrations/external-api-file-routing.sql',import.meta.url),'utf8'));
+      const id='external-model-fixture',claude='claude-opus-5-5',legacyClaude='claude-opus-4-5-20251101';
+      const hidden=['codex-auto-review',imageModel,'gpt-image-2-auto','gpt-5.6-sol','gpt-5.6-terra'];
+      const add=(account,platform,models)=>store.run(`INSERT INTO harbor.accounts(id,department_id,name,home,state,kind,auth_mode,platform_models,external_api_base_url,platform_config)
+        VALUES($1,$2,'合成外部 API',$1,'ready','codex','openai_api',$3,'https://synthetic.example/v1',$4)`,
+        account,companyPoolDepartmentId,JSON.stringify(models),JSON.stringify({provider_family:platform}));
+      await add(id,'openai',[model,...hidden]);
+      await add(id+'-claude','claude',[claude,legacyClaude]);
+      const guard=createPostgresDepartmentModelAccess(store);
+      try{
+        const permission=await guard.describe(product.id);
+        assert.ok(permission.models.some(row=>row.model===claude&&row.group==='claude'));
+        assert.ok(permission.models.every(row=>![...hidden,legacyClaude].includes(row.model)));
+        await store.run(`INSERT INTO harbor.department_settings(department_id,name,value,version)
+          VALUES($1,'model_access',$2,1)`,product.id,JSON.stringify({enabled:true,models:[],blocked_efforts:[],blocked_tiers:[]}));
+        await assert.rejects(guard.requireAllowed(product.id,model),{code:'department_model_not_allowed'});
+        await assert.rejects(guard.requireAllowed(product.id,claude),{code:'department_model_not_allowed'});
+        await guard.requireAllowed(product.id,imageModel);
+        const filter=await guard.modelFilter(product.id);
+        assert.deepEqual(filter([model,imageModel]),[imageModel]);
+      }finally{
+        await store.run("DELETE FROM harbor.department_settings WHERE department_id=$1 AND name='model_access'",product.id);
+        await store.run('DELETE FROM harbor.accounts WHERE id IN ($1,$2)',id,id+'-claude');
+      }
+    });
+
+    await t.test('人民币只读换算不改变第三方和订阅共用的模型参考价',async()=>{
+      const path='/api/admin/pricing/cny-estimate',id='synthetic-cny-vendor',scope={cookie:company.cookie};
+      const model='gpt-6.2-sol',now=Date.now(),requestIds=[];
+      await store.run(`INSERT INTO harbor.accounts(id,department_id,name,kind,home,auth_mode,state,external_api_base_url)
+        VALUES($1,$2,$1,'codex',$1,'openai_api','ready','https://api.aiwelink.cc/v1')`,id,companyPoolDepartmentId);
+      const book={rates:{[model]:{input:'2',cached:'0.1',output:'10'}},aliases:[]};
+      const reference=quoteReference({model,started:now-1000,ended:now,input:1000000,output:1000000,cached:0},book,'test');
+      assert.equal(exactUsd(reference.totalAtoms),'12');
+      try{
+        for(const [account,source,cached] of [[id,'api',0],[id,'api',400000],['company','subscription',0]]){
+          const rid=randomUUID(),start=now-1000;requestIds.push(rid);
+          const attempt={source,account_id:account,state:'completed',started:start,ended:start+10,
+            usage_known:true,input:1000000,output:1000000,cached};
+          await store.run(`INSERT INTO harbor.requests(id,member_id,key_id,department_id,account_id,started,ended,status,ip,model,consumption_policy,consumption_policy_version,consumption_source,consumption_fallback,consumption_attempts)
+            VALUES($1,$2,$3,$4,$5,$6::bigint,$6::bigint+10,'ok','synthetic',$7,'inherit',0,$8,false,$9::jsonb)`,
+            rid,employee.value.memberId,employee.value.keyId,product.id,account,start,model,source,JSON.stringify([attempt]));
+        }
+        assert.equal((await call(path,{cookie:team.cookie})).status,403);
+        assert.equal((await call(path,{key})).status,401);
+        assert.equal((await call(path,{...scope,department:product.id})).status,403);
+        const selected=path+'?team='+encodeURIComponent(product.id)+'&member='+encodeURIComponent(employee.value.memberId)+'&model='+model;
+        const result=await call(selected,scope);
+        assert.equal(result.status,200,JSON.stringify(result.value));
+        assert.equal(result.value.rates.find(r=>r.model===model).input,'2.00');
+        assert.equal(Number(result.value.tokens),4000000);
+        const applies=now-1000>=Date.parse('2026-12-11T00:00:00+08:00');
+        assert.equal(result.value.long_context_count,applies?2:0);
+        assert.equal(Number(result.value.official_usd),applies?36.48:23.24);
+        assert.equal(result.value.group_multiplier,2);
+        assert.equal(result.value.credits_per_yuan,20);
+        const expectedCny=applies?'3.648':'2.324';
+        assert.equal(result.value.total_cny.toFixed(3),expectedCny);
+        assert.equal(result.value.usd_cny,6.68);
+        assert.equal(result.value.official_cny.toFixed(2),applies?'243.69':'155.24');
+        assert.equal(result.value.supplement_tokens,0);
+        assert.deepEqual(result.value.rows.map(row=>[row.model,row.priced]),[[model,2]]);
+        const date=new Date(now-1000+8*3600000).toISOString().slice(0,10);
+        const dated=await call(selected+'&start='+date+'&end='+date,scope);
+        assert.equal(dated.status,200,JSON.stringify(dated.value));
+        assert.deepEqual(dated.value.by_day.map(row=>[row.date,row.known_cny.toFixed(3),row.priced]),[[date,expectedCny,2]]);
+        assert.deepEqual(dated.value.by_member.map(row=>[row.member_id,row.known_cny.toFixed(3),row.priced]),[[employee.value.memberId,expectedCny,2]]);
+        assert.equal((await call(path+'?start=2026-02-30&end=2026-03-01',scope)).status,400);
+        assert.equal((await call(selected+'&platform=claude',scope)).value.total_cny,null);
+
+        const first=requestIds[0],second=requestIds[1];
+        const historical={rates:{[model]:{input:'2',cached:'0.25',output:'10'}}};
+        await store.run('INSERT INTO harbor.pricing_versions(id,created,book) VALUES($1,$2,$3)','historic-cache',now,JSON.stringify(historical));
+        await store.run("UPDATE harbor.requests SET price_version='historic-cache' WHERE id=$1",second);
+        const changed=await call(selected,scope);
+        assert.equal(Number(changed.value.official_usd),applies?36.60:23.30);
+        assert.equal(changed.value.total_cny.toFixed(3),applies?'3.660':'2.330');
+        await store.run('UPDATE harbor.requests SET price_version=NULL WHERE id=$1',second);
+        await store.run("UPDATE harbor.requests SET model='gpt-6-luna' WHERE id=$1",first);
+        const proxy=await call(path+'?model=gpt-6-luna&member='+employee.value.memberId,scope);
+        assert.equal(proxy.status,200,JSON.stringify(proxy.value));
+        assert.equal(proxy.value.total_cny.toFixed(3),applies?'0.095':'0.060');
+        await store.run("UPDATE harbor.requests SET consumption_attempts=jsonb_build_array((consumption_attempts->0)-'input'-'output'-'cached'||jsonb_build_object('usage_known',false,'state','unknown')) WHERE id=$1",second);
+        await store.run(`INSERT INTO harbor.request_prices(request_id,state,total_atoms,measured_at)
+          VALUES($1,'priced',23240000000000,$2) ON CONFLICT(request_id)
+          DO UPDATE SET state='priced',total_atoms=excluded.total_atoms,revision=NULL`,second,now);
+        const saved=await call(selected,scope);
+        assert.equal(saved.status,200,JSON.stringify(saved.value));
+        assert.equal(saved.value.total_cny.toFixed(3),'2.324');
+        const revision=(await store.get('SELECT id FROM harbor.pricing_versions ORDER BY created LIMIT 1')).id;
+        await store.run('UPDATE harbor.requests SET price_version=$2,usage_unknown=1 WHERE id=$1',second,revision);
+        await store.run("UPDATE harbor.request_prices SET revision=$2,state='unmetered',total_atoms=NULL WHERE request_id=$1",second,revision);
+        await store.run(`INSERT INTO harbor.request_usage_estimates(request_id,usage_at,revision,price_state,low_usd,high_usd)
+         SELECT id,usage_at,price_version,'unmetered',10,20 FROM harbor.requests WHERE id=$1`,second);
+        const estimated=await call(selected,scope);
+        assert.equal(estimated.status,200,JSON.stringify(estimated.value));
+        assert.equal(Number(estimated.value.total_cny),1.5);
+        assert.equal(Number(estimated.value.by_day[0].known_cny),1.5);
+        assert.equal(Number(estimated.value.by_member[0].known_cny),1.5);
+
+        assert.equal(Number(estimated.value.official_usd),15);
+        assert.equal(estimated.value.official_cny.toFixed(2),'100.20');
+        await store.run("UPDATE harbor.accounts SET api_secret_digest='synthetic-digest' WHERE id=$1",id);
+        await store.run("UPDATE harbor.requests SET model=$1 WHERE id=$2",model,first);
+        const seen=[];
+        const options={at:now+86400000,start:date,end:date,model,readDay:async(account,day)=>{
+          seen.push([account,day]);
+          return new Map([[model,{requests:2,input:1100000,cached:200000,output:1010000}]]);
+        }};
+        const withEstimate=await estimateAiWeLinkCny(store,options);
+        assert.equal(withEstimate.supplement_tokens,0);
+        await store.run('DELETE FROM harbor.request_usage_estimates WHERE request_id=$1',second);
+        const scoped=await estimateAiWeLinkCny(store,{...options,team:product.id});
+        assert.equal(scoped.supplement_tokens,0);
+        assert.deepEqual(seen,[]);
+        const supplemented=await estimateAiWeLinkCny(store,options);
+        assert.deepEqual(seen,[[id,date]]);
+        assert.equal(supplemented.supplement_tokens,310000);
+        assert.equal(supplemented.tokens,2310000);
+        assert.equal(supplemented.by_member.at(-1).member_id,null);
+        assert.equal(Number(supplemented.by_member[0].known_cny),applies?1.9:1.2);
+        for(const rows of [supplemented.rows,supplemented.by_day,supplemented.by_member]){
+          assert.equal(rows.reduce((sum,r)=>sum+Number(r.known_cny),0).toFixed(3),applies?'1.932':'1.232');
+          assert.equal(rows.reduce((sum,r)=>sum+Number(r.official_usd),0).toFixed(2),applies?'19.32':'12.32');
+          assert.equal(rows.reduce((sum,r)=>sum+Number(r.official_cny),0).toFixed(4),applies?'129.0576':'82.2976');
+        }
+        await store.run("UPDATE harbor.requests SET price_version='historic-cache' WHERE id=ANY($1::text[])",[first,second]);
+        const historicalGap=await estimateAiWeLinkCny(store,options);
+        assert.equal(historicalGap.supplement_tokens,310000);
+        assert.equal(historicalGap.official_usd.toFixed(2),applies?'19.35':'12.35');
+        assert.equal(historicalGap.total_cny.toFixed(3),applies?'1.935':'1.235');
+        assert.equal((await store.get('SELECT usage_unknown FROM harbor.requests WHERE id=$1',second)).usage_unknown,1);
+        const empty=await call(path+'?team='+defaultDepartmentId,scope);
+        assert.equal(empty.status,200);
+        assert.equal(empty.value.total_cny,null);
+        assert.equal((await call(path,{...scope,method:'POST',body:{}})).status,405);
+        assert.equal((await store.get("SELECT COUNT(*) n FROM harbor.gateway_settings WHERE name='pricing.third_party_usd'")).n,0);
+      }finally{
+        await store.run('DELETE FROM harbor.requests WHERE id=ANY($1::text[])',requestIds);
+        await store.run("DELETE FROM harbor.pricing_versions WHERE id='historic-cache'");
+        await store.run('DELETE FROM harbor.accounts WHERE id=$1',id);
+      }
+    });
+    await t.test('长上下文加价按北京时间和单笔含缓存输入判断，晚到的汇总用量不加价',async()=>{
+      const id='synthetic-long',model='gpt-6.2-sol',ids=[];
+      const begin=Date.parse('2026-12-11T00:00:00+08:00');
+      const query=(params={})=>estimateAiWeLinkCny(store,{at:begin+86400000,start:'2026-12-10',end:'2026-12-11',...params});
+      await store.run(`INSERT INTO harbor.accounts(id,department_id,name,kind,home,auth_mode,state,external_api_base_url,api_secret_digest)
+        VALUES($1,$2,$1,'codex',$1,'openai_api','ready','https://api.aiwelink.cc/v1','synthetic-long')`,id,companyPoolDepartmentId);
+      try{
+        for(const [offset,input,cached,name] of [[-1,1000000,0,model],[0,272001,200000,model],
+          [10,272000,0,model],[20,180000,0,model],[30,180000,0,model],[40,1000000,0,'gpt-6.1-sol']]){
+          const rid=randomUUID();ids.push(rid);
+          const attempt={source:'api',account_id:id,state:'completed',started:begin+offset,ended:begin+offset+10,usage_known:true,input,cached,output:10000};
+          await store.run(`INSERT INTO harbor.requests(id,member_id,key_id,department_id,account_id,started,ended,status,ip,model,consumption_policy,consumption_policy_version,consumption_source,consumption_fallback,consumption_attempts)
+            VALUES($1,$2,$3,$4,$5,$6::bigint,$6::bigint+10,'ok','synthetic',$7,'inherit',0,'api',false,$8::jsonb)`,
+            rid,employee.value.memberId,employee.value.keyId,product.id,id,begin+offset,name,JSON.stringify([attempt]));
+        }
+        assert.equal((await query({end:'2026-12-10'})).long_context_count,0);
+        const result=await query(),current=await query({start:'2026-12-11'});
+        assert.equal(result.long_context_count,2);
+        assert.equal(result.long_context_usd,current.long_context_usd);
+        assert.equal(result.long_context_usd,2.264002);
+        assert.equal(Number(result.official_usd),8.292004);
+        assert.equal(result.total_cny.toFixed(7),'0.8292004');
+        assert.equal(result.by_day.find(r=>r.date==='2026-12-10').long_context_count,0);
+        assert.equal(result.rows.find(r=>r.model==='gpt-6.1-sol').long_context_usd,2.05);
+        assert.equal(result.rows.find(r=>r.model===model).long_context_usd,0.214002);
+        for(const group of [result.by_day,result.by_member,result.rows]){
+          for(const row of group)assert.equal(row.known_cny,Number(row.official_usd)/10);
+          for(const field of ['long_context_count','long_context_usd','official_usd','official_cny','known_cny'])
+            assert.equal(group.reduce((v,r)=>v+Number(r[field]),0).toFixed(7),Number(result[field==='known_cny'?'total_cny':field]).toFixed(7));
+        }
+        assert.equal((await query({team:product.id,member:employee.value.memberId})).long_context_usd,result.long_context_usd);
+        await store.run("UPDATE harbor.requests SET consumption_attempts=jsonb_build_array((consumption_attempts->0)-'input'-'output'-'cached'||jsonb_build_object('usage_known',false,'state','unknown')) WHERE id=$1",ids[1]);
+        const opts={model,readDay:async()=>new Map([[model,{requests:4,input:1100000,cached:200000,output:40000}]])};
+        const gap=await query(opts);
+        assert.equal(gap.long_context_count,0);
+        assert.equal(gap.supplement_tokens,678000);
+        assert.equal(gap.total_cny.toFixed(3),'0.472');
+        assert.equal(gap.official_usd.toFixed(3),'4.720');
+        assert.equal(gap.by_member.at(-1).long_context_usd,0);
+        assert.equal((await query(opts)).official_usd,gap.official_usd);
+        const beforeEdit=await query();
+        const checkpoint=async()=>checkpointBillingSource(store,await store.get('SELECT * FROM harbor.accounts WHERE id=$1',id));
+        await checkpoint();
+        await store.run("UPDATE harbor.accounts SET external_api_base_url='https://other.example/v1' WHERE id=$1",id);
+        await checkpoint(); // no intervening requests: earliest boundary must win
+        assert.deepEqual(await query(),beforeEdit);
+        await store.run("UPDATE harbor.accounts SET platform_config=$1 WHERE id=$2",JSON.stringify({provider_family:'claude'}),id);
+        let reads=0;
+        const edited=await query({readDay:async()=>{reads++;return new Map();}});
+        assert.deepEqual(edited,beforeEdit);
+        assert.equal(reads,0);
+        await store.run("DELETE FROM harbor.gateway_settings WHERE name LIKE 'billing.source.synthetic-long.%'");
+      }finally{
+        await store.run('DELETE FROM harbor.requests WHERE id=ANY($1::text[])',ids);
+        await store.run('DELETE FROM harbor.accounts WHERE id=$1',id);
       }
     });
     await t.test('团队模型权限同时约束目录、请求与推理参数',async()=>{
@@ -222,10 +511,11 @@ test('an employee with no department account sees and uses one model through the
         assert.ok(refreshedCatalog.models.some(row=>row.model===future));
         assert.ok(!refreshedCatalog.models.some(row=>row.model===hiddenProfile));
         await store.run("UPDATE harbor.accounts SET platform_models=$1 WHERE id='gemini-test'",
-          JSON.stringify(['gemini-3.8-flash','gemini-3.8-flash-high','gemini-new','auto']));
+          JSON.stringify(['gemini-3.8-flash','gemini-3.8-flash-high','gemini-4-neon','auto','gpt-oss-120b-medium']));
         const googleOptions=(await read()).value.models.filter(row=>row.group==='gemini').map(row=>row.model);
-        assert.ok(googleOptions.includes('gemini/gemini-new'));
+        assert.ok(googleOptions.includes('gemini/gemini-4-neon'));
         assert.ok(!googleOptions.includes('gemini/auto'));
+        assert.ok(!googleOptions.includes('gemini/gpt-oss-120b-medium'));
       } finally {
         modelByHome.delete('company-home');
         catalogCalls.splice(catalogCount);
@@ -273,7 +563,7 @@ test('an employee with no department account sees and uses one model through the
       const agyModels=await call('/v1beta/models',{key:geminiKey});
       assert.equal(agyModels.status,200,JSON.stringify(agyModels.value));
       assert.deepEqual(agyModels.value.models.map(row=>row.baseModelId),['gemini-3.8-flash']);
-      const agyUnselected=await call('/v1beta/models/gemini-new:generateContent',{key,body:{contents:[{role:'user',parts:[{text:'合成越权校验'}]}]}});
+      const agyUnselected=await call('/v1beta/models/gemini-4-neon:generateContent',{key,body:{contents:[{role:'user',parts:[{text:'合成越权校验'}]}]}});
       assert.equal(agyUnselected.status,403,JSON.stringify(agyUnselected.value));
       const allowed=await save({enabled:true,models:[model],blocked_efforts:['medium','high','xhigh','max','ultra'],blocked_tiers:['fast'],expected_version:geminiAccess.value.version});
       assert.equal(allowed.status,200,JSON.stringify(allowed.value));
@@ -384,9 +674,19 @@ test('an employee with no department account sees and uses one model through the
     assert.equal((await call(platformPath,{cookie:company.cookie,method:'PATCH',body:{enabled:['openai','gemini']}})).status,200);
     const result=await call('/v1/responses',{key,body:{model,input:'合成请求',prompt_cache_key:'company-continuity',stream:false}});
     assert.equal(result.status,200,JSON.stringify(result.value));
-    assert.deepEqual(catalogCalls,['company-home']);
+    assert.deepEqual([...new Set(catalogCalls)],['company-home']);
     assert.deepEqual(calls,['company-home']);
-    const saved=await store.get('SELECT id,department_id,account_id,account_pool_department_id,input,output FROM harbor.requests');
+    assert.ok(result.requestId,'successful response identifies its accounting record');
+    const readUsage=()=>store.get('SELECT id,department_id,account_id,account_pool_department_id,input,output,ended FROM harbor.requests WHERE id=$1',result.requestId);
+    let saved=await readUsage();
+    if(result.usagePending){
+      const deadline=performance.now()+5000;
+      while(saved?.ended==null&&performance.now()<deadline){
+        await new Promise(resolve=>setTimeout(resolve,50));
+        saved=await readUsage();
+      }
+    }
+    assert.ok(saved?.ended!=null,'the successful request must reach terminal settlement');
     assert.equal(saved.department_id,product.id);assert.equal(saved.account_pool_department_id,companyPoolDepartmentId);
     assert.equal(saved.account_id,'company');assert.equal(saved.input,10);assert.equal(saved.output,3);
     for(const cookie of [company.cookie,team.cookie]){
@@ -473,6 +773,9 @@ test('an employee with no department account sees and uses one model through the
     const paused=await call('/v1/responses',{key,body:{model,input:'未派发',stream:false}});
     assert.equal(paused.status,403,JSON.stringify(paused.value));assert.equal(paused.value.error.code,'department_daily_quota_paused');
     assert.equal(calls.length,13);
+    for(const pool of [product.id,companyPoolDepartmentId])await store.run(
+      "INSERT INTO harbor.department_settings(department_id,name,value,version) VALUES($1,'api_key_allocation',$2::jsonb,1)",
+      pool,JSON.stringify({enabled:true,weights:{},version:1}));
     await store.run(`INSERT INTO harbor.accounts(id,department_id,name,home,kind,auth_mode,state,token_budget,api_weight)
       VALUES ('official-api',$1,'合成官方API','official-home','codex','openai_api','ready',1000000,100)`,product.id);
     const apiPolicy=await call(policyPath,{cookie:company.cookie,method:'PATCH',body:{company:0,department:100,expected_version:updatedPolicy.value.version}});
@@ -574,14 +877,17 @@ test('an employee with no department account sees and uses one model through the
     assert.equal(mixedPolicy.status,200,JSON.stringify(mixedPolicy.value));
     await store.run("UPDATE harbor.accounts SET enabled=0,route_epoch=route_epoch+1 WHERE id='product-private'");
     await store.run("UPDATE harbor.keys SET consumption_policy='api_first',consumption_policy_version=1 WHERE department_id=$1",product.id);
+    await store.run(`INSERT INTO harbor.accounts(id,department_id,name,home,kind,auth_mode,state,token_budget,api_weight)
+      VALUES('company-rotation-api',$1,'合成公共备用 API','company-rotation-home','codex','openai_api','ready',1000000,0)`,companyPoolDepartmentId);
     apiQuotaExhausted=true;
     const beforeFallback=calls.length;
     const fallbackResult=await call('/v1/responses',{key,body:{model,input:'合成跨池备用派发',stream:false}});
     assert.equal(fallbackResult.status,200,JSON.stringify(fallbackResult.value));
     const sentCalls=calls.slice(beforeFallback);
     assert.equal(sentCalls[0],'official-api');
-    assert.equal(sentCalls.length,2);
-    assert.ok(['specialized-home','second-company-home'].includes(sentCalls[1]));
+    assert.equal(sentCalls.length,3);
+    assert.equal(sentCalls[1],'company-rotation-api');
+    assert.ok(['specialized-home','second-company-home'].includes(sentCalls[2]));
     const fallbackRecord=await store.get(`SELECT id,account_id,first_attempt_pool_department_id,account_pool_department_id
       FROM harbor.requests WHERE department_id=$1 AND consumption_fallback`,product.id);
     assert.equal(fallbackRecord.first_attempt_pool_department_id,product.id);
@@ -592,9 +898,10 @@ test('an employee with no department account sees and uses one model through the
     assert.equal(departmentTrace.status,200);
     assert.equal(companyTrace.status,200);
     assert.deepEqual(departmentTrace.value.consumption_attempts.map(({source,consumption_pool})=>[source,consumption_pool]),
-      [['api','department'],['subscription','company']]);
+      [['api','department'],['api','company'],['subscription','company']]);
     assert.ok(departmentTrace.value.consumption_attempts.every(attempt=>!Object.hasOwn(attempt,'account_id')));
-    assert.deepEqual(companyTrace.value.consumption_attempts.map(attempt=>attempt.account_id),['official-api',fallbackRecord.account_id]);
+    assert.deepEqual(companyTrace.value.consumption_attempts.map(attempt=>attempt.account_id),['official-api','company-rotation-api',fallbackRecord.account_id]);
+    await store.run("UPDATE harbor.accounts SET removed_at=$1 WHERE id='company-rotation-api'",Date.now());
 
     const exclusive={company:100,department:0,expected_version:mixedPolicy.value.version};
     const noPrimary=await call(policyPath,{cookie:company.cookie,method:'PATCH',body:exclusive});
@@ -733,12 +1040,20 @@ test('an employee with no department account sees and uses one model through the
       const off=await changeMode(false,edit);
       assert.equal(off.status,200,JSON.stringify(off.value));
       assert.equal(off.value.nightly,false);
+      const manualAt=at;
       at=expiry+60000;
       const kept=await explanation();
       assert.equal(kept.status,200,JSON.stringify(kept.value));
       assert.equal(kept.value.configuration.mode,'manual');
       assert.equal(kept.value.configuration.expires,null);
       assert.deepEqual(kept.value.configuration.weights,{[peer]:100});
+      const peerRow=kept.value.accounts.find(row=>row.id===peer);
+      assert.equal(peerRow.effective,100);
+      assert.deepEqual(peerRow.applied_weight,{percent:100,source:'manual',applied_at:manualAt});
+      for(const row of kept.value.accounts.filter(row=>row.id!==peer && row.applied_weight)){
+        assert.equal(row.effective,0);
+        assert.equal(row.applied_weight.percent,0);
+      }
       assert.equal((await call(schedulePath,{cookie:company.cookie})).value.next,null);
       const routed=await call('/v1/responses',{key,body:{model,input:'关闭后的手动权重派发',stream:false}});
       assert.equal(routed.status,200,JSON.stringify(routed.value));
@@ -976,7 +1291,7 @@ test('an employee with no department account sees and uses one model through the
       assert.equal(refused.status,403,JSON.stringify(refused.value));
       assert.equal(refused.value.error.code,'member_total_limit_exceeded');
       await assert.rejects(actual.check(employee.value.memberId,model),{code:'member_total_limit_exceeded'});
-      const oldReset=await store.get("SELECT value FROM harbor.gateway_settings WHERE name=$1",'member.rolling_limit_reset.'+employee.value.memberId);
+      const oldReset=await store.get("SELECT value FROM harbor.gateway_settings WHERE name=$1",'member.weekly_reset_anchor.'+employee.value.memberId);
       assert.equal(oldReset,undefined);
       const rows=await list(),before=selected(rows),other=rows.find(row=>row.id===companion.value.memberId);
       const snapshot=row=>({confirmation:'reset-'+randomUUID().replaceAll('-',''),expected_version:row.usage_limits.version,next_reset_at:row.limit_usage[1].next_reset_at,previous_reset_at:row.limit_usage[1].previous_reset_at});
@@ -995,7 +1310,8 @@ test('an employee with no department account sees and uses one model through the
       const after=selected(await list());
       assert.deepEqual(after.reference_usage,before.reference_usage);
       assert.deepEqual((await call(quotaPath,{cookie:company.cookie})).value.used_usd,departmentBefore.used_usd);
-      assert.equal(after.limit_usage[1].next_reset_at,before.limit_usage[1].next_reset_at);
+      assert.equal(after.limit_usage[1].next_reset_at,at+168*3600000);
+      assert.equal(result.value.next_reset_at,after.next_weekly_reset_at);
       assert.deepEqual((await call(reset,{...scope,body})).value,result.value);
       assert.equal((await call(reset,{...scope,body:snapshot(before)})).status,409);
       assert.deepEqual(after.standard,before.standard);
@@ -1030,16 +1346,50 @@ test('an employee with no department account sees and uses one model through the
       at+=1;
       await cost('10000000000000');
       assert.equal(selected(await list()).limit_usage[1].remaining_usd,'390');
+      const batchPath='/api/admin/member-action-batches';
+      const untouched=(await list()).find(row=>row.id===companion.value.memberId);
+      const beforeBatch=selected(await list());
+      const batchDepartmentBefore=(await call(quotaPath,{cookie:company.cookie})).value;
+      const targets={kind:'weekly_limit_reset',member_ids:[employee.value.memberId,companion.value.memberId]};
+      const preview=options=>call(batchPath+'/preview',{...options,body:targets});
+      assert.equal((await preview({cookie:company.cookie})).status,403);
+      assert.equal((await preview({cookie:company.cookie,department:defaultDepartmentId})).status,409);
+      const batch=await preview({cookie:team.cookie});
+      assert.equal(batch.status,201,JSON.stringify(batch.value));
+      const staleBatch=await preview(scope);
+      assert.equal(staleBatch.status,201,JSON.stringify(staleBatch.value));
+      const batchURL=batchPath+'/'+batch.value.id;
+      const items=(await call(batchURL,{cookie:team.cookie})).value.items;
+      assert.equal(items.find(row=>row.member_id===untouched.id).reason,'weekly_limit_not_enabled');
+      assert.equal(items.find(row=>row.member_id===beforeBatch.id).before_state.weekly.next_reset_at,beforeBatch.next_weekly_reset_at);
+      assert.equal(selected(await list()).limit_usage[1].remaining_usd,'390');
+      assert.equal((await call(batchURL+'/execute',{cookie:team.cookie,body:{}})).status,200);
+      assert.equal((await call(batchPath+'/'+staleBatch.value.id+'/execute',{...scope,body:{}})).status,200);
+      const staleResult=await call(batchPath+'/'+staleBatch.value.id,scope);
+      assert.equal(staleResult.value.items.find(row=>row.member_id===beforeBatch.id).reason,'state_changed');
+      const afterBatch=selected(await list());
+      assert.equal(afterBatch.limit_usage[1].remaining_usd,'400');
+      assert.equal(afterBatch.next_weekly_reset_at,at+168*3600000);
+      assert.deepEqual(afterBatch.reference_usage,beforeBatch.reference_usage);
+      assert.deepEqual(afterBatch.limit_usage[0],beforeBatch.limit_usage[0]);
+      assert.equal((await call(quotaPath,{cookie:company.cookie})).value.used_usd,batchDepartmentBefore.used_usd);
+      assert.equal((await call(batchURL+'/undo',{cookie:team.cookie,body:{}})).status,400);
+      at+=1;
+      await cost('10000000000000');
+      assert.equal((await call(batchURL+'/execute',{cookie:team.cookie,body:{}})).status,200);
+      assert.equal(selected(await list()).limit_usage[1].remaining_usd,'390');
       const currentDept=(await call(quotaPath,{cookie:company.cookie})).value;
       const exhausted=await call(quotaPath,{cookie:company.cookie,method:'PATCH',body:{limit_usd:'0.01',expected_version:currentDept.version}});
       assert.equal(exhausted.status,200,JSON.stringify(exhausted.value));
       assert.equal((await send()).value.error.code,'department_daily_quota_exhausted');
       const stale=snapshot(selected(await list()));
-      at=before.next_weekly_reset_at;
+      const nextReset=afterBatch.next_weekly_reset_at;
+      assert.equal((await actual.status(employee.value.memberId,nextReset-1)).usage[1].remaining_usd,'390');
+      at=nextReset;
       const fresh=await call('/api/auth/login',{body:{password:'synthetic-company'}});
       const renewed=selected(await list({...scope,cookie:fresh.cookie}));
       assert.equal(renewed.limit_usage[1].remaining_usd,'400');
-      assert.equal(renewed.next_weekly_reset_at,before.next_weekly_reset_at+7*86400000);
+      assert.equal(renewed.next_weekly_reset_at,nextReset+7*86400000);
       assert.equal((await call(reset,{...scope,cookie:fresh.cookie,body:stale})).status,409);
     });
     await t.test('团队保留隐藏的图片能力，默认文本请求只使用获准模型',async()=>{

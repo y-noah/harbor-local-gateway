@@ -1,3 +1,4 @@
+import {enableFixtureApiPool} from './enabled-api-pool-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -800,6 +801,7 @@ test('Gemini subscription follows company and team ownership, model scope and US
   assert.equal(blockedByOpenAI.data.error.code,'company_pool_rollout_blocked');
   await store.run('DELETE FROM harbor.requests WHERE id=$1',previousRequest);
   await store.run('DELETE FROM harbor.accounts WHERE id=$1',previousOpenAI);
+  await enableFixtureApiPool(store,team.id);
   const teamPolicyKey='032c027b-93e8-405b-971b-24c02f5d07f3';
   await store.run(`INSERT INTO harbor.accounts(id,name,home,kind,auth_mode,state,api_weight,department_id)
     VALUES('test-company-subscription','company sub','company sub','codex','subscription','ready',0,$1),

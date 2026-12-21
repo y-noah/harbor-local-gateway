@@ -177,7 +177,7 @@ test('company identity separates global metadata from full management in the sel
       const path='/api/admin/requests/request-other/'+suffix;
       assert.equal((await call(path,query)).status,200,path);
     }
-    assert.equal((await call('/api/admin/accounts/account-other',{...query,method:'PATCH',body:{name:'禁止修改'}})).status,403);
+    assert.equal((await call('/api/admin/accounts/account-other',{...query,method:'PATCH',body:{tokens_per_percent:2000}})).status,403);
    }else{
     assert.deepEqual(requests.value.rows.map(row=>row.id),['request-other']);
     const members=await call('/api/admin/members?view=list',query);
@@ -187,7 +187,9 @@ test('company identity separates global metadata from full management in the sel
     for(const path of ['/api/admin/members/member-own','/api/admin/requests/request-own','/api/admin/accounts/account-own']){
       assert.equal((await call(path,query)).status,404,path);
     }
-    assert.equal((await call('/api/admin/accounts/account-other',{...query,method:'PATCH',body:{name:'团队维护账号'}})).status,200);
+    assert.equal((await call('/api/admin/accounts/account-other',{...query,method:'PATCH',body:{name:'团队维护账号'}})).status,400);
+    assert.equal((await call('/api/admin/accounts/account-other',{...query,method:'PATCH',body:{tokens_per_percent:2000}})).status,200);
+    assert.equal((await store.get("SELECT tokens_per_percent FROM harbor.accounts WHERE id='account-other'")).tokens_per_percent,2000);
    }
    assert.equal((await call('/api/admin/member-types',query)).status,200);
   }

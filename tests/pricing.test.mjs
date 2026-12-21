@@ -171,3 +171,11 @@ test('Gemini 3.1 Pro USD follows the official prompt threshold and pins previous
  const override=pricingPublication({}, {aliases:[],manualRates:{[model]:{input:'5',cached:'6',output:'7'}}});
  assert.deepEqual(priced({...request,input:200001},JSON.parse(override.json)).unitRates,{input:'5',cached:'6',output:'7'});
 });
+
+test('Claude Haiku 5.5 uses the long-prompt rate after 100,000 input tokens including cache hits',async()=>{
+ const {claudeReferenceRates}=await import('../claude-reference-prices.mjs');
+ const book={rates:claudeReferenceRates};
+ const row={model:'claude-haiku-5-5',started:1,ended:2,status:'ok',output:1,cached:60000};
+ assert.equal(quoteReference({...row,input:100000},book).totalAtoms,4600500000n);
+ assert.equal(quoteReference({...row,input:100001},book).totalAtoms,23003000000n);
+});

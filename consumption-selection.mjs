@@ -1,3 +1,4 @@
+import {isApiFirstPolicy,storedConsumptionPolicy,usesAutomaticApi} from './consumption-policy.mjs';
 import {AppError} from './store.mjs';
 import {normalizeConsumptionAttempts} from './postgres-consumption-policy.mjs';
 const code='consumption_rebind_commit_unconfirmed';
@@ -21,7 +22,7 @@ const stable=value=>JSON.stringify(value,(_,item)=>item&&typeof item==='object'&
 function canonicalRotationSelection(value,attempts){
  const item=object(value,['version','request_id','member_id','key_id','session_id','consumption_policy','consumption_policy_version','from','to','prepared_at','failed_at','error_code','prior_attempts']);
  const from=object(item.from,['account_id','route_version']),to=object(item.to,['account_id','route_version','source']);
- if(['request_id','member_id','key_id','session_id'].some(key=>!identifier(item[key]))||!['api_first','api_only'].includes(item.consumption_policy)||
+ if(['request_id','member_id','key_id','session_id'].some(key=>!identifier(item[key]))||!usesAutomaticApi(item.consumption_policy)||
     !['api','subscription'].includes(to.source)||item.consumption_policy==='api_only'&&to.source!=='api'||
     !integer(item.consumption_policy_version)||item.error_code!==code||!identifier(from.account_id)||!identifier(to.account_id)||
     !integer(from.route_version)||to.route_version!==from.route_version+1||!integer(to.route_version)||
@@ -37,10 +38,10 @@ export function canonicalConsumptionSelection(value,attempts){
  if(value===undefined)return undefined;
  if(Object.getOwnPropertyDescriptor(value??{},'version')?.value===2)return canonicalRotationSelection(value,attempts);
  const item=object(value,['version','request_id','member_id','key_id','session_id','consumption_policy','consumption_policy_version','from','to','prepared_at','failed_at','error_code','first_attempt']),from=object(item.from,['account_id','route_version']),to=object(item.to,['account_id','route_version']);
- if(item.version!==1||['request_id','member_id','key_id','session_id'].some(key=>!identifier(item[key]))||item.consumption_policy!=='api_first'||!integer(item.consumption_policy_version)||item.error_code!==code||!identifier(from.account_id)||!identifier(to.account_id)||from.account_id===to.account_id||!integer(from.route_version)||!integer(to.route_version)||to.route_version!==from.route_version+1||!integer(item.prepared_at)||!integer(item.failed_at))invalid();
+ if(item.version!==1||['request_id','member_id','key_id','session_id'].some(key=>!identifier(item[key]))||!isApiFirstPolicy(item.consumption_policy)||!integer(item.consumption_policy_version)||item.error_code!==code||!identifier(from.account_id)||!identifier(to.account_id)||from.account_id===to.account_id||!integer(from.route_version)||!integer(to.route_version)||to.route_version!==from.route_version+1||!integer(item.prepared_at)||!integer(item.failed_at))invalid();
  const first=firstAttempt(item.first_attempt);
  if(first.account_id!==from.account_id||item.prepared_at<first.ended||item.failed_at<item.prepared_at||!Array.isArray(attempts)||attempts.length!==1||stable(firstAttempt(attempts[0]))!==stable(first))invalid();
- const result={version:1,request_id:item.request_id,member_id:item.member_id,key_id:item.key_id,session_id:item.session_id,consumption_policy:'api_first',consumption_policy_version:item.consumption_policy_version,from:{account_id:from.account_id,route_version:from.route_version},to:{account_id:to.account_id,route_version:to.route_version},prepared_at:item.prepared_at,failed_at:item.failed_at,error_code:code,first_attempt:first};
+ const result={version:1,request_id:item.request_id,member_id:item.member_id,key_id:item.key_id,session_id:item.session_id,consumption_policy:item.consumption_policy,consumption_policy_version:item.consumption_policy_version,from:{account_id:from.account_id,route_version:from.route_version},to:{account_id:to.account_id,route_version:to.route_version},prepared_at:item.prepared_at,failed_at:item.failed_at,error_code:code,first_attempt:first};
  if(Buffer.byteLength(JSON.stringify(result),'utf8')>2048)invalid();return result;
 }
 export function assertConsumptionSelectionUsage(result){
@@ -49,7 +50,7 @@ export function assertConsumptionSelectionUsage(result){
 // Called only with the locked historical request row. Current session routing
 // may legitimately have advanced, and is never consulted or changed here.
 export function resolveConsumptionSelection(row,selection){
- if(!row||['request_id','member_id','key_id','session_id','consumption_policy','consumption_policy_version'].some(key=>(key==='request_id'?row.id:row[key])!==selection[key])||['input','output','cached'].some(key=>row[key]!==0)||row.manual_cost_atoms!==null&&row.manual_cost_atoms!==undefined)conflict();
+ if(!row||['request_id','member_id','key_id','session_id','consumption_policy','consumption_policy_version'].some(key=>(key==='request_id'?row.id:row[key])!==(key==='consumption_policy'?storedConsumptionPolicy(selection[key]):selection[key]))||['input','output','cached'].some(key=>row[key]!==0)||row.manual_cost_atoms!==null&&row.manual_cost_atoms!==undefined)conflict();
  if(selection.version===2){
   const prior=selection.prior_attempts;
   let previous;
