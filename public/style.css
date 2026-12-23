@@ -392,8 +392,11 @@ body{font-size:17.6px}
 .trend-grid{stroke:#e8efec;stroke-width:1}
 .trend-point rect,.trend-point text{opacity:0}
 .trend-point text{pointer-events:none;fill:#163d32;font-weight:600}
-.trend-point:is(:hover,:focus) text{opacity:1}
-.trend-point:is(:hover,:focus) rect{opacity:.06}
+/* Only the time band gets a focus ring; all labels share one position. */
+.trend-point:focus{outline:none}
+.trend-point:focus-visible rect{stroke:var(--green);stroke-width:1.5;fill-opacity:.06;opacity:1}
+.trend-point:hover rect{fill-opacity:.06;opacity:1}
+.trend-point:hover text,.trend-plot:not(:has(.trend-point:hover)) .trend-point:focus-visible text{opacity:1}
 .trend-range{display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap;padding:16px 0;margin-top:auto;border-top:1px solid #e6ece7;font-size:13px;color:#647774}
 .trend-panels+.hint{margin-top:14px;color:#647774}
 @media(max-width:1150px){.overview-page .trend-panels{grid-template-columns:minmax(0,1fr)}.overview-page .trend-stats{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:18px}.trend-stats .stat:nth-child(odd){border:0}}
