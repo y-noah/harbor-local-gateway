@@ -3,16 +3,17 @@ import {AppError,checkAllowedModel,storedModelAllowlist} from './store.mjs';
 import {companyPoolDepartmentId} from './department-access.mjs';
 import {createPostgresAudit} from './postgres-audit.mjs';
 import {lockPostgresRouting} from './postgres-routing-lock.mjs';
-import {departmentAllowsModel,departmentSelectableModels,isListedModel} from './model-catalog-visibility.mjs';
+import {departmentAllowsModel,departmentSelectableModels,codexPickerModels,specializedCodexModel,isListedModel} from './model-catalog-visibility.mjs';
 import {createPostgresPlatformAccess} from './postgres-platform-access.mjs';
 import {bundledCodexCapabilities,codexCapabilities,modelSpeedTier} from './codex-model-metadata.mjs';
 
 const setting='model_access';
+const syncedChat=/^gpt-(?:[6-9]|[1-9]\d+)(?:\.\d+)?-(?:astra|sol|terra|luna)$/;
 const capabilitiesSetting='models.codex_capabilities';
 const bundled=bundledCodexCapabilities();
 const baselineOpenAI=new Set(departmentSelectableModels);
 export const agyDefaultModels=new Set(['gemini/default','gemini/auto']);
-const openAIChatModel=model=>baselineOpenAI.has(model)||/^gpt-\d+(?:\.\d+)?-[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(model)&&isListedModel(model);
+const openAIChatModel=model=>!specializedCodexModel(model)&&(baselineOpenAI.has(model)||/^gpt-\d+(?:\.\d+)?-[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(model)&&isListedModel(model));
 const openAIClientSelectable=profile=>profile.visibility==='list'&&validModel(profile.slug)&&
  openAIChatModel(profile.slug);
 // An upstream API inventory can include retired models and internal tools.
@@ -100,9 +101,12 @@ export function createPostgresDepartmentModelAccess(store,{clock=Date.now,platfo
  }
 
  async function capabilities(){
+  // Prices and API inventories do not establish picker visibility.
   const row=await store.get('SELECT value FROM harbor.gateway_settings WHERE name=$1',capabilitiesSetting);
-  const saved=row?JSON.parse(row.value):null;
-  return {checkedAt:saved?.checkedAt??null,models:{...bundled,...saved?.models},selectable:(saved?.selectable??departmentSelectableModels).filter(openAIChatModel)};
+  const saved=row?.value?JSON.parse(row.value):null;
+  const selectable=new Set((saved?.selectable??[]).filter(openAIChatModel));
+  for(const id of codexPickerModels)if(!Object.hasOwn(saved?.models??{},id))selectable.add(id);
+  return {checkedAt:saved?.checkedAt??null,models:{...bundled,...saved?.models},selectable:[...selectable]};
  }
 
  async function subscriptionPoolOwners(departmentId){
@@ -118,7 +122,7 @@ export function createPostgresDepartmentModelAccess(store,{clock=Date.now,platfo
   return [...new Set(pages.flatMap(({platform_models})=>JSON.parse(platform_models).map(id=>'gemini/'+id)).filter(model=>validModel(model)&&agyClientSelectable(model)))];
  }
 
- async function externalModelsByPlatform(departmentId,otherModelOwners=[]){
+ async function externalModelsByPlatform(departmentId){
   // API policies can use a department or company key even at zero subscription share.
   // This is the team configuration inventory. Dispatch still checks each employee's scope.
   const owners=[companyPoolDepartmentId,...(departmentId?[departmentId]:[])];
@@ -135,15 +139,13 @@ export function createPostgresDepartmentModelAccess(store,{clock=Date.now,platfo
     if(!validModel(model))continue;
     // Prefer the matching client protocol even if another inventory lists the same ID.
     const selectable=platform==='claude'&&claudeClientModels.has(model)||platform==='gemini'&&agyClientSelectable(model);
-    if(selectable||otherModelOwners.includes(row.department_id)&&!distinct.has(model))distinct.set(model,platform);
+    if(selectable)distinct.set(model,platform);
    }
   }
   return distinct;
  }
  async function externalCatalog(departmentId){
-  // Preserve the existing scope for vendor-specific entries in member templates.
-  const owners=await subscriptionPoolOwners(departmentId);
-  const [models,enabled]=await Promise.all([externalModelsByPlatform(departmentId,owners),platformAccess.read()]);
+  const [models,enabled]=await Promise.all([externalModelsByPlatform(departmentId),platformAccess.read()]);
   return [...models].filter(([,platform])=>enabled.includes(platform)).map(([model])=>model);
  }
 
@@ -154,21 +156,53 @@ export function createPostgresDepartmentModelAccess(store,{clock=Date.now,platfo
   return [...choices].map(([model,platform])=>({model,platform,group:platform,available:enabled.includes(platform)}));
  }
 
- async function effective(departmentId){
+ // Only a previously successful key can retain access to a model newly
+ // surfaced in the picker. No inherited rights for another key or a new team.
+ const history=new Map();
+ async function continuity(departmentId,policy,member,requested){
+  if(!member?.id||!member.key_id||!policy.enabled||!policy.models.length)return policy;
+  const candidates=policy.controlled.filter(id=>syncedChat.test(id)&&!baselineOpenAI.has(id)&&
+   !policy.models.includes(id)&&(!requested||id===requested));
+  if(!candidates.length)return policy;
+  const key=JSON.stringify([departmentId,member.id,member.key_id,policy.version,policy.models,candidates]);
+  let hit=history.get(key);
+  if(!hit||hit.until<=clock()){
+   // An explicit save after a model was offered must win, including
+   // deselection followed by a catalog disappearance and reappearance.
+   const rows=await store.all(`WITH decision AS MATERIALIZED (
+     SELECT max(a.at) AS at FROM harbor.audit a JOIN harbor.audit_scopes s ON s.audit_id=a.id
+     WHERE s.subject_kind='department' AND s.subject_id=$1 AND a.action='department.model_access.update'
+       AND a.detail::jsonb->>'version'=$2 AND a.detail::jsonb->'models'=$3::jsonb
+   ), eligible AS MATERIALIZED (
+     SELECT model,min(p.created) AS first_price FROM unnest($4::text[]) AS ids(model)
+     JOIN harbor.pricing_versions p ON p.book::jsonb->'rates' ? model
+     GROUP BY model HAVING min(p.created)>(SELECT at FROM decision)
+   )
+   SELECT e.model FROM eligible e WHERE EXISTS(
+     SELECT 1 FROM harbor.requests r WHERE r.department_id=$1 AND r.member_id=$5 AND r.key_id=$6
+       AND r.usage_at>=e.first_price AND r.status='ok' AND r.model=e.model AND r.billing_model=e.model
+   ) ORDER BY e.model`,departmentId,String(policy.version),JSON.stringify(policy.models),candidates,member.id,member.key_id);
+   hit={until:clock()+60000,ids:rows.map(r=>r.model)};
+   if(history.size>=512)history.delete(history.keys().next().value);
+   history.set(key,hit);
+  }
+  return {...policy,models:[...policy.models,...hit.ids]};
+ }
+ async function effective(departmentId,member,requested){
   const policy=await read(departmentId);
   if(!policy.enabled)return {...policy,controlled:[]};
   const options=await catalog(departmentId);
-  return {...policy,controlled:controlledModels(options)};
+  return continuity(departmentId,{...policy,controlled:controlledModels(options)},member,requested);
  }
 
  async function saveCapabilities(profiles){
   const models=codexCapabilities(profiles.filter(profile=>validModel(profile.slug)));
   if(!Object.keys(models).length||Object.keys(models).length>500)
    throw new AppError(502,'上游未提供可验证的模型档位','model_capabilities_unavailable');
-  const reported=new Map(profiles.map(profile=>[profile.slug,profile]));
+  const reported=new Map(profiles.filter(profile=>Object.hasOwn(models,profile.slug)).map(profile=>[profile.slug,profile]));
   const selectable=[...new Set([
-   ...departmentSelectableModels.filter(model=>!reported.has(model)||openAIClientSelectable(reported.get(model))),
-   ...profiles.filter(openAIClientSelectable).map(profile=>profile.slug),
+   ...codexPickerModels.filter(model=>!reported.has(model)||openAIClientSelectable(reported.get(model))),
+   ...[...reported.values()].filter(openAIClientSelectable).map(profile=>profile.slug),
   ])];
   const value={checkedAt:clock(),models,selectable};
   await store.run(`INSERT INTO harbor.gateway_settings(name,value) VALUES($1,$2)
@@ -200,14 +234,10 @@ export function createPostgresDepartmentModelAccess(store,{clock=Date.now,platfo
   await store.query("SELECT pg_advisory_xact_lock(hashtextextended('harbor:department:model-access:'||$1,0))",[departmentId]);
  }
  async function modelFilter(departmentId){
-  if(!departmentId)return models=>models;
-  const [configuration,options,enabled]=await Promise.all([read(departmentId),catalog(departmentId),platformAccess.read()]);
+  const [configuration,options]=await Promise.all([read(departmentId),catalog(departmentId)]);
   const availability=new Map(options.map(row=>[row.model,row.available]));
   const policy={...configuration,controlled:controlledModels(options)};
-  return models=>models==null?models:models.filter(model=>{
-   const platform=modelPlatform(model);
-   return departmentAllowsModel(policy,model)&&(availability.get(model)??(!platform||enabled.includes(platform)));
-  });
+  return models=>models==null?models:models.filter(model=>availability.get(model)===true&&departmentAllowsModel(policy,model));
  }
  async function requireAssignable(departmentId,models){
   if(!departmentId||!models?.length)return;
@@ -242,8 +272,8 @@ export function createPostgresDepartmentModelAccess(store,{clock=Date.now,platfo
   return policy.controlled.filter(model=>modelPlatform(model)===provider&&policy.models.includes(model)&&(keyModels===null||keyModels.includes(model)));
  }
 
- async function defaultModels(departmentId,storedModels,provider='openai'){
-  const policy=await effective(departmentId);
+ async function defaultModels(departmentId,storedModels,provider='openai',member){
+  const policy=await effective(departmentId,member);
   if(!policy.enabled)return null;
   const choices=permittedDefaults(policy,provider,storedModelAllowlist(storedModels));
   if(provider!=='gemini'||!choices.length)return choices;
@@ -251,8 +281,17 @@ export function createPostgresDepartmentModelAccess(store,{clock=Date.now,platfo
   return choices.filter(model=>ready.has(model));
  }
 
- async function requireAllowed(departmentId,model,tools,inference){
-  const policy=await effective(departmentId);
+ async function requireAllowed(departmentId,model,tools,inference,member,{allowed=null,imageRoute=false}={}){
+  const policy=await effective(departmentId,member,model);
+  if(allowed!==null){
+   // Only provider models outside the picker inherit access. Unknown aliases
+   // still require explicit authorization. Keep nested tool checks identical.
+   const controlled=policy.enabled?policy.controlled:allowed.includes(model)&&!tools?.length?null:
+    controlledModels(await catalog(departmentId));
+   const implicit=id=>controlled!==null&&typeof id==='string'&&/^(?:gpt-\d|gpt-image-|codex-auto-review$|claude-|gemini\/)/.test(id)&&
+    !controlled.some(value=>value.toLowerCase()===id.toLowerCase())&&!agyClientSelectable(id);
+   checkAllowedModel(allowed,model,tools,imageRoute,{implicit});
+  }
   if(!departmentAllowsModel(policy,model)){
    const detail=validModel(model)?'模型 '+model:'此模型';
    throw new AppError(403,'该团队未开放'+detail+'，请从可用模型目录中选择。','department_model_not_allowed');
@@ -290,5 +329,5 @@ export function createPostgresDepartmentModelAccess(store,{clock=Date.now,platfo
   }
   return result;
  }
- return {capabilities,saveCapabilities,clientProfile,externalCatalog,effective,permittedDefaults,defaultModels,modelFilter,requireAssignable,describe,save,requireAllowed,prepareResponses};
+ return {catalog,capabilities,saveCapabilities,clientProfile,externalCatalog,effective,permittedDefaults,defaultModels,modelFilter,requireAssignable,describe,save,requireAllowed,prepareResponses};
 }

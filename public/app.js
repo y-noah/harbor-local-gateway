@@ -1287,7 +1287,7 @@ function pricingMissing(r){
   const rows=pricingMissingModels(r);
   return rows.length?`<p>${rows.map(x=>esc(x.model)+'：'+fmt(x.requests)+'条').join(' · ')}</p>`:'<p>近7天暂无待计价模型</p>';
 }
-function pricingStatusSummary(r){return (platformEnabled('openai')?(r.state.error?'更新异常':r.settings.enabled?'OpenAI 自动同步已开启':'OpenAI 自动同步已关闭'):'费率状态')+(pricingMissingModels(r).length?' · '+fmt(pricingMissingModels(r).length)+'个待计价模型':'');}
+function pricingStatusSummary(r){return (platformEnabled('openai')?(r.state.error?'更新异常':r.settings.enabled?'OpenAI 自动同步已开启':'OpenAI 自动同步已关闭'):'费率状态')+(platformEnabled('openai')&&r.modelReleaseState?.error?' · 发布日期同步异常':'')+(pricingMissingModels(r).length?' · '+fmt(pricingMissingModels(r).length)+'个待计价模型':'');}
 function renderPricingMissing(){const target=$('#pricing-missing'),summary=$('#pricing-status-summary');if(target)target.innerHTML=pricingMissing(pricingView);if(summary)summary.textContent=pricingStatusSummary(pricingView);}
 async function loadPricingMissing(){
   const r=pricingView,version=dialogVersion,epoch=authEpoch;
@@ -1303,7 +1303,8 @@ function modelCapabilityLabel(value){
  return ({xhigh:'XHigh',default:'默认',fast:'快速',ultrafast:'超快',none:'None',minimal:'Minimal'})[value]??value.charAt(0).toUpperCase()+value.slice(1);
 }
 function pricingOverview(r){
-  const rates=pricingRates(r).sort((a,b)=>pricingReleaseDate(b).localeCompare(pricingReleaseDate(a))||a.model.localeCompare(b.model,undefined,{numeric:true})),pages=Math.max(1,Math.ceil(rates.length/pricingPageSize));pricingPage=Math.max(1,Math.min(pricingPage,pages));
+  const pending=row=>!pricingReleaseDate(row)&&!row.manual&&/^gpt-\d+(?:\.\d+)?-(?:astra|sol|terra|luna)(?:-law|-healthcare)?$/.test(row.model);
+  const rates=pricingRates(r).sort((a,b)=>Number(pending(b))-Number(pending(a))||(pending(a)?b.model.localeCompare(a.model,undefined,{numeric:true}):0)||pricingReleaseDate(b).localeCompare(pricingReleaseDate(a))||a.model.localeCompare(b.model,undefined,{numeric:true})),pages=Math.max(1,Math.ceil(rates.length/pricingPageSize));pricingPage=Math.max(1,Math.min(pricingPage,pages));
   const capabilities=platformEnabled('openai')?r.modelCapabilities?.models:null;
   const capabilityText=values=>values?.length?values.map(value=>esc(modelCapabilityLabel(value))).join('、'):'—';
   const rows=rates.slice((pricingPage-1)*pricingPageSize,pricingPage*pricingPageSize),aliases=(r.settings.aliases||[]).filter(alias=>platformModelEnabled(alias.target)&&(!/^(?:gemini|google-standard)\//i.test(alias.name)||platformEnabled('gemini')));

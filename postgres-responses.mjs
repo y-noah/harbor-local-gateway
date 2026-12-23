@@ -1,3 +1,4 @@
+import {createResponsesQuality} from './responses-quality.mjs';
 import {estimateAiWeLinkCny} from './postgres-cny-estimate.mjs';
 import {apiKeyBudgetsInstalled,assertApiKeyBudgetDispatch,releaseApiKeyBudget} from './postgres-api-key-budgets.mjs';
 import {referenceModel as messagesRateModel} from './pricing.mjs';
@@ -96,6 +97,7 @@ async function sse(res,event,signal,sessionId,output,timing,contentToken){
 export function createPostgresResponsesHandler({store,companyMode=false,readAiWeLinkDay,readExternalApiBalance,companyGlobalRecordingRetention=false,companyRecording,resetCreditMetadata,queryStore=store,controlStore=store,clientQueryStore=queryStore,adminDepartmentActors,recordings,recordingReader=recordings,pageRecordingReader=recordingReader,buffer,meteringRecovery,resolveRoute,consumptionRouting,sourceAccounts,consumptionPolicyReady,checkLimits,transportForAccount,messagesTransport,adminAuthenticated,adminContext,adminActorContext,revalidateAdminScope,departmentActors,onRouteFailure,requestQueries,keyEncryptionKey,adminStateContext,accountAdmin,deviceIssuer,platformTransport,runChat,chatOptions={},cliProcesses,outputBudget=createOutputBudget(),executionOptions={},pricingOptions={},stageObserver,requestBodies=createRequestBodyBudget({stageObserver}),codexBinary='codex',recordingEnabled=true,captureContext,contextReader,contextIndexEnabled=false,recordingPolicy=()=>true,recordingBackend,recordingKey,recordingStoragePolicy,recordingBackendOptions={},recordingAdminOptions={},maxConcurrent=defaultInferenceConcurrency,maxPerMember=8,maxPendingHandoffs=20000+64,clock=Date.now,extraRuntime=createPostgresExtraRuntime(store,{clock})}={}){
   const quotaSubjectOptions={identity:Buffer.isBuffer(keyEncryptionKey)&&keyEncryptionKey.length===32?createCodexQuotaSubjectIdentity(keyEncryptionKey,{schemaVersion:'0.167.2'}):undefined,clock};
   const quotaSubjects=createPostgresQuotaSubjects(store,quotaSubjectOptions);
+  const quality=createResponsesQuality({clock,active:process.env.HARBOR_REASONING_QUALITY_MODE==='active'});
   const reasoningEvidence=createResponsesReasoningEvidence({clock});
   const continuationWindow=createContinuationWindow(clock);
   if(adminActorContext!==undefined&&typeof adminActorContext!=='function')throw new AppError(503,'管理身份核对依赖无效','postgres_configuration');
@@ -444,6 +446,11 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
       }else throw new AppError(405,'此入口不支持该操作','method_not_allowed');
       return true;
     }
+    if(path==='/api/admin/reasoning-quality'&&req.method==='GET'){
+      const scope=await authorizeAdmin(req);
+      if(!companyOverview(scope))throw new AppError(403,'仅公司管理员可查看推理监测','department_forbidden');
+      json(res,200,quality.snapshot(),true);return true;
+    }
     if(path==='/api/admin/pricing/cny-estimate'){
       const scope=await authorizeAdmin(req);
       if(!companyOverview(scope))throw new AppError(403,'仅公司管理员可查看人民币成本','department_forbidden');
@@ -541,7 +548,7 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
     }
     const controller=new AbortController();active.add(controller);members.set(member.id,(members.get(member.id)||0)+1);stage.emit('lease',{lease:'member',action:'acquire'});const observeCancel=()=>stage.emit('cancel');controller.signal.addEventListener('abort',observeCancel,{once:true});
     const close=()=>{if(!res.writableEnded)controller.abort();};res.on('close',close);
-    let route,output,ticket,releasePreparation,releaseExecution,releaseRouteOwner,requestId,routedAccount,contextReplayable=false,contextComplete=false,continuedFromTranscript=false,accountTracked=false,capture,requestContext,batch=[],batchBytes=0,flushTimer,recordFailed=false,recordFailureReason=null,recordStarted=false,settlementAttempted=false,dispatched=false,extraBoundary,consumption,attemptIndex=-1,attemptPersistence=Promise.resolve(),upstreamEventSeen=false,currentDispatched=false,actualConsumptionSource=null,actualFallback=false,currentReliable=false,consumptionSelection;
+    let dispatchedEffort,route,output,ticket,releasePreparation,releaseExecution,releaseRouteOwner,requestId,routedAccount,contextReplayable=false,contextComplete=false,continuedFromTranscript=false,accountTracked=false,capture,requestContext,batch=[],batchBytes=0,flushTimer,recordFailed=false,recordFailureReason=null,recordStarted=false,settlementAttempted=false,dispatched=false,extraBoundary,consumption,attemptIndex=-1,attemptPersistence=Promise.resolve(),upstreamEventSeen=false,currentDispatched=false,actualConsumptionSource=null,actualFallback=false,currentReliable=false,consumptionSelection;
     const consumptionAttempts=[],upstreamHttp=[];
     const record=operation=>{try{return operation();}catch{capture=undefined;recordFailed=true;recordFailureReason??='capture_failed';return undefined;}};
     let partialRecorded=false,bodyReceipt;
@@ -623,7 +630,7 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
       finally{const count=preparing.get(member.id)-1;if(count)preparing.set(member.id,count);else preparing.delete(member.id);}
       ensureConnected();
       const defaultChoices=!nativeMessages&&!jsonPath&&original?.model==='default'
-        ?await store.departmentModelAccess?.defaultModels(requestScope?.department_id,member.allowed_models):null;
+        ?await store.departmentModelAccess?.defaultModels(requestScope?.department_id,member.allowed_models,'openai',member):null;
       if(defaultChoices?.length===0)throw new AppError(403,'当前 Key 没有可用的默认模型，请联系团队管理员开放一个模型。','department_default_model_unavailable');
       const messagesRequest=nativeMessages?validateMessages(original,{count:path.endsWith('/count_tokens')}):null;
       const payload=messagesRequest?messagesPolicyInput(messagesRequest):jsonPath?validateCodexJson(original,jsonPath):validateResponses(defaultChoices?{...original,model:defaultChoices[0]}:original);
@@ -716,7 +723,7 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
         const demandBound=jsonPath?null:nativeMessages?messagesBound:initialBound;
         const apiBudgetDemand=supportsBudget?
           path.endsWith('/count_tokens')?0n:await store.apiKeySpendBound(payload.model,clock(),demandBound):undefined;
-        const routingOptions={preparing,continuation,retryApi:standby?.retryApi,nativeMessages,imageViaResponses,protocol:jsonPath?'images':'responses',scope,routeWait:routeAdmissionWait,modelSupported,apiBudgetDemand,capacity};
+        const routingOptions={quality:nativeMessages||jsonPath||standby||testAdmin?undefined:quality,preparing,continuation,retryApi:standby?.retryApi,nativeMessages,imageViaResponses,protocol:jsonPath?'images':'responses',scope,routeWait:routeAdmissionWait,modelSupported,apiBudgetDemand,capacity};
         const route=await (consumptionRouting?consumptionRouting.resolve(current,payload,req.headers,routingOptions):resolveRoute(current,payload,req.headers,routingOptions));
         if(standby&&(route?.account?.auth_mode!==(standby.retryApi?'openai_api':'subscription')||route.account.id===standby.accountId||route.session.id!==standby.sessionId))throw standby.error;
         if(!route?.session?.id||!route?.account?.id)throw new AppError(503,'会话路由未准备好','session_account_unavailable');
@@ -822,6 +829,7 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
           outbound=await store.departmentModelAccess.prepareResponses(route.scope?.department_id,outbound);
           inferencePolicy.payload=outbound;inferencePolicy.dispatch=true;
         }
+        dispatchedEffort=outbound.reasoning?.effort;
         continuedFromTranscript=Boolean(route.session.handoff_requires_replay&&route.useTranscript&&Array.isArray(outbound.input));
         if(!jsonPath||payload.prompt_cache_key!==undefined)outbound.prompt_cache_key=route.session.upstream_thread||route.session.id;
         return extraBoundary.run(async({beforeDispatch,onDispatch})=>{
@@ -950,6 +958,9 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
       // A failure after dispatch must not cause a second model call.
       bodyReceipt=confirmRecording(buffer,requestId,recordStarted);
       const settled=await settle(result);
+      if(settled&&!jsonPath&&!nativeMessages&&!testAdmin&&currentReliable&&currentDispatched&&
+         result.terminal?.type==='response.completed'&&!controller.signal.aborted)
+        quality.observe(route.account,payload.model,dispatchedEffort,result.response);
       if(settled&&!jsonPath&&!controller.signal.aborted&&currentReliable&&currentDispatched&&result.terminal?.type==='response.completed'&&result.response?.status==='completed')
         continuationWindow.confirm(route,member,route.checkpointInput,result.response.output?.length?result.response.output:streamedCheckpoint?.output());
       if(!await bodyReceipt){recordFailed=true;recordFailureReason??='capture_failed';}

@@ -1,3 +1,4 @@
+import {analyticsPaths,createAnalytics} from './postgres-dashboard-analytics.mjs';
 import {createAiWeLinkDayReader} from './aiwelink-reconciliation.mjs';
 import {apiKeyBudgetsInstalled} from './postgres-api-key-budgets.mjs';
 import {readOutputJson} from './output-budget.mjs';
@@ -160,7 +161,7 @@ export async function createPostgresGateway(options={}){
   const admissionUsage=createAdmissionUsageCache({clock});
   const diagnostics=options.onDiagnostic&&createGatewayDiagnostics({component:'postgres_gateway',emit:options.onDiagnostic,clock});
   let executionWindowStart=clock();
-  let externalHistoryArchive;
+  let externalHistoryArchive,analytics;
   const inflight=new Set(),loop=monitorEventLoopDelay({resolution:20}),ownership=new AbortController();
   const requireOwnership=()=>{if(lostOwnership)throw new AppError(503,'数据库单实例锁已丢失','gateway_ownership_lost');};
   const loseOwnership=()=>{
@@ -179,6 +180,7 @@ export async function createPostgresGateway(options={}){
     }catch{}
   }
   const cleanup=async()=>{
+    await analytics?.close();
     observeShutdown('cleanup');admissionUsage.close();inputDiagnostics?.close();
     clearInterval(pricingTimer);clearInterval(quotaTimer);clearInterval(recordingTimer);
     await deviceTls?.close({force:true});
@@ -454,6 +456,10 @@ export async function createPostgresGateway(options={}){
     const auditKeyPath=join(data,'dashboard-audit.key');
     const auditKey=departmentInstalled?
       await privateFile(auditKeyPath).then(value=>value.toString('latin1').replace(/\r?\n$/,'')).catch(()=>null):null;
+    analytics=createAnalytics({database,contextAvailable,clock,key:recordKey,secret:auditKey,
+      archive:!!store.historyArchiveControl,local:!!store.historyArchive,activated:store.historyArchiveActivatedAt,
+      cold:options.historyArchiveDatabase??(env.HARBOR_HISTORY_ARCHIVE_DATABASE_URL?{connectionString:env.HARBOR_HISTORY_ARCHIVE_DATABASE_URL}:null),
+      readConfig:async()=>privateFile(join(data,'dashboard-analytics.json')).then(b=>b.length<=32768?b.toString():null).catch(()=>null)});
     const dashboardTaskAudit=createDashboardTaskAudit({store:queryStore,
       secret:auditKey,departmentInstalled,timeline:taskAudit.timeline,clock});
     async function handle(req,res){
@@ -467,6 +473,7 @@ export async function createPostgresGateway(options={}){
         if(req.method==='GET'&&path==='/health')return json(res,200,{ok:true,service:'harbor',storage:'postgres'});
         if(req.method==='GET'&&path==='/ready'){const databaseReady=!closing&&!lostOwnership&&await store.ready(),ready=databaseReady&&!closing&&!lostOwnership;return json(res,ready?200:503,{ready});}
         if(closing||lostOwnership)throw new AppError(503,closing?'服务正在排空':'服务实例所有权已丢失',closing?'service_stopping':'gateway_ownership_lost');
+        if(analyticsPaths.has(path))return json(res,200,await analytics.handle(req,url,body.signal));
         if(dashboardAuditPaths.has(path))return json(res,200,await dashboardTaskAudit(req,url));
         if(path==='/v1/task-audit'||path==='/v1/task-audit/events'){
           const audit=await taskAudit(req,url,body.signal);

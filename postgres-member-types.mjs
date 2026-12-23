@@ -19,6 +19,7 @@ export function createPostgresMemberTypes(store,{readStore=store,clock=Date.now,
     return type.default_version===null?null:await target.get('SELECT version,created,allowed_models,usage_limits FROM harbor.member_type_templates WHERE type_id=$1 AND version=$2'+(type.department_id?' AND department_id=$3':''),type.id,type.default_version,...(type.department_id?[type.department_id]:[]));
   }
   async function knownModels(target,scope){
+    if(target.departmentModelAccess?.catalog)return new Set((await target.departmentModelAccess.catalog(scope?.department_id)).map(row=>row.model));
     const current=await target.get("SELECT p.book FROM harbor.gateway_settings s JOIN harbor.pricing_versions p ON p.id=(s.value::jsonb->>'active') WHERE s.name='pricing.state'");
     const book=current&&JSON.parse(current.book),platforms=await target.all("SELECT kind,platform_models FROM harbor.accounts WHERE removed_at IS NULL AND auth_mode='platform'"+(scope?.view==='department'?' AND department_id=$1':''),...(scope?.view==='department'?[scope.department_id]:[]));
     const known=new Set([...Object.keys(book?.rates??{}).filter(model=>!model.startsWith('google-standard/')),...googlePricedModels(book)]);

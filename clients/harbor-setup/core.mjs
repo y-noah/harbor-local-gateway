@@ -184,7 +184,7 @@ function quotaHookCommand(file){
   if(process.platform!=='win32')return args;
   return 'powershell.exe -NoProfile -NonInteractive -EncodedCommand '+Buffer.from('& '+args,'utf16le').toString('base64');
 }
-export async function installQuotaHook(config,{dir,home,root,conn,auth}){
+export async function installQuotaHook(config,{dir,home,root,conn,auth,trace=true}){
   const script=path.join(dir,'quota-hook.mjs'),provider=config.model_providers[conn.providerId];
   const settings={baseUrl:conn.baseUrl,remoteBase:conn.remoteBase,auth,headers:provider.http_headers??{},envHeaders:provider.env_http_headers??{}};
   await writeFile(script,await readFile(path.join(root,'quota-hook.mjs')),{flag:'wx',mode:0o600});
@@ -195,6 +195,16 @@ export async function installQuotaHook(config,{dir,home,root,conn,auth}){
   if(typeof previous==='string'&&path.basename(previous)==='image-wrapper.mjs'&&path.dirname(path.dirname(previous))===path.join(home,'harbor-setup')){
     const old=quotaHookCommand(path.join(path.dirname(previous),'quota-hook.mjs'));
     config.hooks.Stop=groups.map(group=>({...group,hooks:group.hooks.filter(handler=>handler.command!==old)})).filter(group=>group.hooks.length);
+  }
+  const traceScript=path.join(dir,'task-hook.mjs');
+  if(trace)await writeFile(traceScript,await readFile(path.join(root,'task-hook.mjs')),{flag:'wx',mode:0o600});
+  for(const name of ['UserPromptSubmit','PreToolUse','PostToolUse','Stop']){
+    const old=typeof previous==='string'&&path.dirname(path.dirname(previous))===path.join(home,'harbor-setup')?
+      quotaHookCommand(path.join(path.dirname(previous),'task-hook.mjs')):null;
+    const list=(config.hooks[name]??[]).map(g=>({...g,hooks:g.hooks.filter(h=>h.command!==old)})).filter(g=>g.hooks.length);
+    if(trace)list.push({hooks:[{type:'command',command:quotaHookCommand(traceScript),async:true,timeout:15}]});
+    if(list.length||name==='Stop')config.hooks[name]=list;
+    else delete config.hooks[name];
   }
   config.hooks.Stop.push({hooks:[{type:'command',command:quotaHookCommand(script),async:true,timeout:55}]});
 }

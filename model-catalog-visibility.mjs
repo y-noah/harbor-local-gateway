@@ -2,6 +2,9 @@ export const departmentSelectableModels=Object.freeze([
  'gpt-6.2-sol','gpt-6.2-astra','gpt-6.1-terra','gpt-6.1-sol',
  'gpt-6-astra','gpt-6-sol','gpt-6-luna','gpt-5.6-luna',
 ]);
+// Verified picker additions retain the existing per-key continuity check.
+export const codexPickerModels=Object.freeze([...departmentSelectableModels,'gpt-6.3-astra']);
+export const specializedCodexModel=id=>typeof id==='string'&&/^gpt-\d+(?:\.\d+)?-[a-z0-9]+-(?:healthcare|law)$/i.test(id);
 export function departmentAllowsModel(policy,model){
  if(!policy?.enabled||typeof model!=='string')return true;
  const id=model.toLowerCase();

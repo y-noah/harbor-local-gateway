@@ -58,7 +58,7 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
   const access=createRoutingDepartments(store,{clock}),packages=createPostgresAccountPackages(store,{clock});
   const write=(name,value,scope)=>access.write(scope,name,value);
   const audit=(scope,action,detail,at,subject)=>createPostgresAudit(store,{clock}).write(scope,{action,detail,at,subject});
-  async function state(at,{protocol='responses',model,force=false,persist=true,persistAuto=true,accountIds,excludeAccountId,reservedAccountId,subscriptionOwners,subscriptionOnly=false,apiOnly=false,packagePolicyOverride,scheduleName='routing_schedule',scope,apiPolicy='inherit',modelSupported,discoverModels=false,companyAssetsOnly=false,apiBudgetDemand}={}){
+  async function state(at,{protocol='responses',model,force=false,persist=true,persistAuto=true,accountIds,excludeAccountId,reservedAccountId,subscriptionOwners,subscriptionOnly=false,apiOnly=false,packagePolicyOverride,scheduleName='routing_schedule',scope,apiPolicy='inherit',modelSupported,discoverModels=false,companyAssetsOnly=false,apiBudgetDemand,adjustQuality}={}){
     const department=await access.resolve(scope,{write:persist});
     const saved=persist?await access.settings(department,dispatchRoutingSettings,{lock:true}):
       await readExtraDispatchSettings(store,()=>access.settings(department,dispatchRoutingSettings),access.identity(department));
@@ -108,7 +108,10 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
       const automatic={...distribution,mode:'api_round_robin',eligible,weights};
       const select=async predicate=>{
         const candidates=predicate?eligible.filter(predicate):eligible;
-        const result=selectApiKey(allocation,automatic,candidates,saved.get(scheduleName)||{});
+        const pool=adjustQuality?.({...automatic,eligible:candidates});
+        const result=pool?.mode==='quality_api_round_robin'?
+          routingAllocation(pool,saved.get(scheduleName)||{}):
+          selectApiKey(allocation,automatic,candidates,saved.get(scheduleName)||{});
         if(!result.selected)failure(503,'没有可用且支持当前模型的 API Key','no_account');
         if(result.schedule&&persist)await write(scheduleName,result.schedule,department);
         return result.selected;
@@ -120,7 +123,7 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
     const select=async(predicate)=>{
       if(department){if(!store.context.getStore())failure(503,'部门路由选择必须位于受理事务内','database_transaction_required');await access.resolve(scope,{write:true});}
       const distribution=predicate?{...selectionDistribution,eligible:selectionDistribution.eligible.filter(predicate)}:selectionDistribution;
-      const result=routingAllocation(distribution,saved.get(scheduleName)||{});
+      const result=routingAllocation(adjustQuality?.(distribution)??distribution,saved.get(scheduleName)||{});
       if(!result.selected){if(system.strict)failure(503,'没有可比较且额度允许的套餐预算，请完善套餐依据或设置临时人工比例','package_routing_unavailable');failure(503,'没有生效权重大于0的可用账号，请调整权重或等待额度恢复','no_account');}
       if(result.schedule&&persist)await write(scheduleName,result.schedule,department);
       return result.selected;
@@ -260,7 +263,7 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
       }
     }
   }
-  async function resolveBinding(member,payload,headers,{preparing:requestPreparing,protocol='responses',consumptionScope,scope:departmentScope,routeWait,modelSupported,capacity,deferredWeightAccountId,imageViaResponses=false,apiBudgetDemand}={},fullAccounts){
+  async function resolveBinding(member,payload,headers,{preparing:requestPreparing,protocol='responses',consumptionScope,scope:departmentScope,routeWait,modelSupported,capacity,deferredWeightAccountId,imageViaResponses=false,apiBudgetDemand,quality}={},fullAccounts){
     const select=(view,predicate)=>fullAccounts?.size
       ?view.select(account=>!fullAccounts.has(account.id)&&(!predicate||predicate(account)))
       :view.select(predicate);
@@ -274,7 +277,10 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
     if(session&&!session.enabled)failure(403,'该会话已被禁止访问','session_disabled');
     if(protocol==='images'&&!scope?.externalContinuation&&session&&(await store.get('SELECT auth_mode FROM harbor.accounts WHERE id=$1',session.account_id))?.auth_mode==='openai_api')failure(400,'官方Key接入暂仅支持Responses会话','unsupported_api_route');
     if(scope?.expectedSession&&(!session||['id','account_id','route_version'].some(field=>session[field]!==scope.expectedSession[field])))failure(409,'会话绑定已变化','session_route_conflict');
-    const routing=await consumerState(at,{scope:departmentScope,protocol,model:payload.model,modelSupported,apiBudgetDemand,...(scope?{accountIds:scope.accountIds,subscriptionOnly:scope.source==='subscription',persistAuto:false,scheduleName:'routing_schedule.consumption_'+scope.source,apiPolicy:scope.apiPolicy}:{})});let account=session?routing.accounts.find(a=>a.id===session.account_id&&(a.company_pool_grant_version??null)===(session.company_pool_grant_version??null)):null;
+    // Adjust only the final choice inside the selected pool. Never move an existing session.
+    const adjustQuality=!session&&quality&&protocol==='responses'&&!imageViaResponses?
+      distribution=>quality.adjust(distribution,payload.model,payload.reasoning?.effort):undefined;
+    const routing=await consumerState(at,{scope:departmentScope,protocol,model:payload.model,modelSupported,apiBudgetDemand,adjustQuality,...(scope?{accountIds:scope.accountIds,subscriptionOnly:scope.source==='subscription',persistAuto:false,scheduleName:'routing_schedule.consumption_'+scope.source,apiPolicy:scope.apiPolicy}:{})});let account=session?routing.accounts.find(a=>a.id===session.account_id&&(a.company_pool_grant_version??null)===(session.company_pool_grant_version??null)):null;
     const originalBound=(session&&routing.poolPolicy)?
       account??await store.get('SELECT id,department_id,kind,auth_mode,enabled,removed_at FROM harbor.accounts WHERE id=$1',session.account_id):null;
     const companyReassign=(originalBound?.department_id===companyPoolDepartmentId||session?.company_pool_grant_version!=null)&&session.company_reassign_requested!==null&&

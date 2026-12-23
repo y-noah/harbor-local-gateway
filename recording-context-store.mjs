@@ -46,6 +46,12 @@ export class RecordingContextStore{
  }
  #seal(bytes,id,ordinal,scope){const iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',this.key,iv);cipher.setAAD(Buffer.from(`context:v1:${this.keyVersion}:${scope.toString('hex')}:${id}:${ordinal}`));return Buffer.concat([iv,cipher.update(bytes),cipher.final(),cipher.getAuthTag()]);}
  #open(bytes,id,ordinal,scope){try{const decipher=createDecipheriv('aes-256-gcm',this.key,bytes.subarray(0,12));decipher.setAAD(Buffer.from(`context:v1:${this.keyVersion}:${scope.toString('hex')}:${id}:${ordinal}`));decipher.setAuthTag(bytes.subarray(-16));return Buffer.concat([decipher.update(bytes.subarray(12,-16)),decipher.final()]);}catch{fail(503,'上下文密文无法验证','recording_context_unreadable');}}
+ // Only authenticated, single-part context envelopes from an already scoped query.
+ openContextEnvelope(row,authority){
+  const scope=this.scopeDigestForSource(authority);
+  if(!equal(scope,row.scope_digest)||row.key_version!==this.keyVersion||row.parts!==1||row.kind!=="context")return null;
+  return JSON.parse(this.#open(row.content_cipher,row.object_id,1,scope));
+ }
  async #authority(requestId,{lock=false,allowMissing=false,departmentScope=null,workerRead=false}={}){
   if(typeof requestId!=='string'||!requestId||requestId.length>200)fail(400,'上下文请求标识无效');
   const args=[requestId],predicate=(workerRead?this.#workerDepartments.predicate:departmentPredicate)(departmentScope,'r',args),relationship=departmentScope===null?'TRUE':'(r.session_id IS NULL OR (s.member_id=r.member_id AND s.department_id=r.department_id))';

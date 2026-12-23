@@ -42,7 +42,7 @@ export async function installDashboardTaskAudit(store,runtimeRole){
   });
 }
 
-function gitLabUser(req,secret,now){
+export function gitLabUser(req,secret,now){
   const {headers}=req;
   const userId=headers['x-harbor-gitlab-user'],issuer=headers['x-harbor-gitlab-issuer'];
   const time=headers['x-harbor-audit-time'];

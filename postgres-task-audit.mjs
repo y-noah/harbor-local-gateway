@@ -20,7 +20,7 @@ const fields=new Set([
   'taskId','eventId','kind','stepId','parentStepId','previousStepId','attempt','requestId',
   'startedAt','endedAt','outcome','project','topic','harnessVersion','promptVersion',
   'skillVersion','toolName','toolVersion','requestedModel','routedModel','upstreamModel',
-  'missingReason','fieldMissingReasons','purposes'
+  'sessionHash','turnId','callId','parallelGroup','missingReason','fieldMissingReasons','purposes'
 ]);
 const name=/^[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,199}$/;
 const id=/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
@@ -50,6 +50,11 @@ export function taskAuditEvent(input){
   };
   if(!kinds.has(event.kind))throw invalid();
   for(const key of ['parentStepId','previousStepId','requestId'])if(input[key]!==undefined)event[key]=string(input[key],id);
+  for(const key of ['sessionHash','turnId','callId','parallelGroup']){
+    if(input[key]===undefined)continue;
+    if(!['tool','task'].includes(event.kind)||event.kind!=='tool'&&['callId','parallelGroup'].includes(key))throw invalid();
+    event[key]=string(input[key],/^[a-f0-9]{64}$/);
+  }
   if(event.parentStepId===event.stepId||event.previousStepId===event.stepId)throw invalid();
   for(const key of ['project','harnessVersion','promptVersion','skillVersion','toolName','toolVersion',
     'requestedModel','routedModel','upstreamModel'])if(input[key]!==undefined)event[key]=string(input[key],name);

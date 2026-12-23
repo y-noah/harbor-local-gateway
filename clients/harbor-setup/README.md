@@ -33,3 +33,9 @@ bash ./harbor-codex-setup.sh
 `vendor/smol-toml` 是 BSD-3-Clause 的 1.9.1，来源与完整性见其 `source.json`。模型 schema 来自工程 `codex-model-profile-contract.mjs`（OpenAI Codex rust-v0.167.2，Apache-2.0），保留完整类型校验和许可，不从模型 slug 猜测能力。
 
 验证入口：`node --test tests/codex-setup-core.test.mjs`。真实 Windows 测试使用合成 Key、独立临时 CODEX_HOME 和回环 HTTP 上游，覆盖 DPAPI、配置提交与恢复、桌面内置 CLI 的目录及模型请求、设备自定义请求头和 npm-only 入口。WSL 完整 SH、Windows DPAPI 互通、脚本退出后的凭据加载、实际 Codex 0.169.1 的目录和合成回复及恢复也已通过；完整提示后立即粘贴无回显。没有付费调用，这些结果不替代正式员工 Key 的首次目录与公司池调用验收。本分支按用户要求不部署。
+
+### 普通客户端任务统计
+
+更新接入脚本后，Windows 和 WSL 各自重新配置，重启 Codex，在 /hooks 核对并信任 Harbor 的 UserPromptSubmit、PreToolUse、PostToolUse 和 Stop。使用设备桥时需同步更新桥程序。安装前设置环境变量 HARBOR_TASK_TRACE=0 可移除本脚本的任务钩子，保留原额度提醒。
+
+脚本通过原员工凭据异步发送会话、轮次及调用摘要、Git 工程目录名、主题分类、工具名、时间和结果。不发送提问、路径、工具参数或输出正文。单次输入超过 1 MiB、缺少轮次或凭据、上报失败时跳过，不拦截对话。子代理事件不纳入。未提供重试号时不推算。详见 [Codex Hooks](https://developers.openai.com/codex/hooks/)。

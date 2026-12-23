@@ -25,14 +25,17 @@ export function createResponsesReasoningEvidence({clock=Date.now}={}){
     return createHmac('sha256',key).update(fields).digest('base64url');
   }
   function capture(digests,item){
-    if(digests.size>=maxItems)return;
     const hash=digest(item);
-    if(hash)digests.add(hash);
+    if(hash){
+      digests.delete(hash);digests.add(hash);
+      if(digests.size>maxItems)digests.delete(digests.values().next().value);
+    }
   }
   function candidates(input){
     const found=new Map();
     if(!Array.isArray(input))return found;
-    for(const item of input){
+    for(let i=input.length-1;i>=0;i--){
+      const item=input[i];
       if(found.size>=maxItems)break;
       const hash=digest(item);
       if(hash)found.set(item,hash);

@@ -277,7 +277,7 @@ test('an employee with no department account sees and uses one model through the
         await assert.rejects(guard.requireAllowed(product.id,claude),{code:'department_model_not_allowed'});
         await guard.requireAllowed(product.id,imageModel);
         const filter=await guard.modelFilter(product.id);
-        assert.deepEqual(filter([model,imageModel]),[imageModel]);
+        assert.deepEqual(filter([model,imageModel]),[]);
       }finally{
         await store.run("DELETE FROM harbor.department_settings WHERE department_id=$1 AND name='model_access'",product.id);
         await store.run('DELETE FROM harbor.accounts WHERE id IN ($1,$2)',id,id+'-claude');
@@ -458,6 +458,78 @@ test('an employee with no department account sees and uses one model through the
         await store.run('DELETE FROM harbor.accounts WHERE id=$1',id);
       }
     });
+    await t.test('仅客户端可选模型进入权限，费率变体默认可用，既有 Key 保留新系列权限',async()=>{
+      const beforeCalls=calls.length,beforeCatalog=catalogCalls.length;
+      const name='pricing.official',old=await store.get('SELECT value FROM harbor.gateway_settings WHERE name=$1',name);
+      const ids=['gpt-6.3-astra','gpt-6.3-astra-law','gpt-6.3-astra-healthcare','gpt-7-sol'];
+      const original=await store.get("SELECT value FROM harbor.gateway_settings WHERE name='pricing.state'");
+      const state=JSON.parse(original.value);
+      const book=JSON.parse((await store.get('SELECT book FROM harbor.pricing_versions WHERE id=$1',state.active)).book);
+      const path='/api/admin/departments/'+product.id+'/model-access',global={cookie:company.cookie};
+      const guard=createPostgresDepartmentModelAccess(store);
+      try{
+        const saved=await call(path,{...global,method:'PATCH',body:{enabled:true,models:[model],blocked_efforts:[],blocked_tiers:[],expected_version:0}});
+        assert.equal(saved.status,200);
+        await new Promise(resolve=>setTimeout(resolve,10));
+        for(const id of ids)book.rates[id]=book.rates[model];
+        await store.run('INSERT INTO harbor.pricing_versions(id,created,book) VALUES($1,$2,$3)','sync-test',Date.now(),JSON.stringify(book));
+        await store.run("UPDATE harbor.gateway_settings SET value=$1 WHERE name='pricing.state'",JSON.stringify({...state,active:'sync-test'}));
+        await store.run('INSERT INTO harbor.gateway_settings(name,value) VALUES($1,$2) ON CONFLICT(name) DO UPDATE SET value=EXCLUDED.value',name,JSON.stringify(book.rates));
+        const options=(await call(path,global)).value.models;
+        assert.deepEqual(options.filter(m=>m.platform==='openai').map(m=>m.model).sort(),
+          ['gpt-5.6-luna','gpt-6-astra','gpt-6-luna','gpt-6-sol','gpt-6.1-sol','gpt-6.1-terra','gpt-6.2-astra','gpt-6.2-sol','gpt-6.3-astra']);
+        for(const id of ids.slice(1)){
+          await guard.requireAllowed(product.id,id);
+          await assert.rejects(guard.requireAssignable(product.id,[id]),{code:'department_model_assignment_denied'});
+        }
+        const actor={id:employee.value.memberId,key_id:employee.value.keyId};
+        const prior=ids[0],now=Date.now();
+        await store.run(`INSERT INTO harbor.requests(id,member_id,key_id,department_id,started,ended,status,ip,model,billing_model)
+          VALUES('previous-success',$1,$2,$3,$4,$4,'ok','fixture',$5,$5)`,actor.id,actor.key_id,product.id,now,prior);
+        await guard.requireAllowed(product.id,prior,[],undefined,actor);
+        modelByHome.set('company-home',[model,...ids]);
+        await store.run("UPDATE harbor.accounts SET route_epoch=route_epoch+1 WHERE id='company'");
+        await store.run('UPDATE harbor.keys SET allowed_models=NULL WHERE id=$1',actor.key_id);
+        const menu=await call('/v1/models',{key});
+        assert.ok(menu.value.data.some(r=>r.id===prior),JSON.stringify(menu.value));
+        const invoke=()=>call('/v1/responses',{key,body:{model:prior,input:'synthetic',stream:false}});
+        const reply=await invoke();
+        assert.equal(reply.status,200,JSON.stringify(reply.value));
+        assert.ok((await guard.defaultModels(product.id,null,'openai',actor)).includes(prior));
+        assert.ok(!(await guard.defaultModels(product.id,JSON.stringify([model]),'openai',actor)).includes(prior));
+        for(const who of [{...actor,key_id:'other'},{...actor,id:'other'}])
+          await assert.rejects(guard.requireAllowed(product.id,prior,[],undefined,who),{code:'department_model_not_allowed'});
+        await store.run('UPDATE harbor.keys SET allowed_models=$1 WHERE id=$2',JSON.stringify([model]),actor.key_id);
+        for(const id of ids.slice(1)){
+          const response=await call('/v1/responses',{key,body:{model:id,input:'synthetic',stream:false}});
+          assert.equal(response.status,200,JSON.stringify(response.value));
+        }
+        await store.run('UPDATE harbor.keys SET allowed_models=NULL WHERE id=$1',actor.key_id);
+        const patch=await call(path,{...global,method:'PATCH',body:{enabled:true,models:[model],blocked_efforts:[],blocked_tiers:[],expected_version:1}});
+        assert.equal(patch.status,200,JSON.stringify(patch.value));
+        await assert.rejects(guard.requireAllowed(product.id,prior,[],undefined,actor),{code:'department_model_not_allowed'});
+        assert.equal((await invoke()).value.error.code,'department_model_not_allowed');
+        const listed=(await call('/api/admin/member-types',{cookie:team.cookie})).value.models;
+        assert.deepEqual(ids.filter(id=>listed.includes(id)),[]);
+        await guard.requireAssignable(product.id,[model]);
+        await guard.requireAllowed(product.id,model);
+        await assert.rejects(guard.requireAssignable(product.id,[ids[2]]),{code:'department_model_assignment_denied'});
+        await guard.requireAllowed(product.id,ids[2]);
+      }finally{
+        await store.run("DELETE FROM harbor.department_settings WHERE department_id=$1 AND name='model_access'",product.id);
+        calls.splice(beforeCalls);catalogCalls.splice(beforeCatalog);
+        modelByHome.delete('company-home');
+        await store.run("UPDATE harbor.accounts SET route_epoch=route_epoch+1 WHERE id='company'");
+        await store.run('UPDATE harbor.keys SET allowed_models=$1 WHERE id=$2',JSON.stringify([model,alternateModel]),employee.value.keyId);
+        const traceSessions=await store.all("DELETE FROM harbor.requests WHERE id='previous-success' OR price_version='sync-test' RETURNING session_id");
+        await store.run('DELETE FROM harbor.sessions WHERE id=ANY($1::text[])',traceSessions.map(r=>r.session_id).filter(Boolean));
+        await store.run("UPDATE harbor.gateway_settings SET value=$1 WHERE name='pricing.state'",original.value);
+        await store.run("DELETE FROM harbor.pricing_versions WHERE id='sync-test'");
+        if(old)await store.run('UPDATE harbor.gateway_settings SET value=$1 WHERE name=$2',old.value,name);
+        else await store.run('DELETE FROM harbor.gateway_settings WHERE name=$1',name);
+      }
+    });
+
     await t.test('团队模型权限同时约束目录、请求与推理参数',async()=>{
       const access='/api/admin/departments/'+product.id+'/model-access';
       const global={cookie:company.cookie};
@@ -471,7 +543,7 @@ test('an employee with no department account sees and uses one model through the
       assert.equal(baseline.status,200,JSON.stringify(baseline.value));
       assert.deepEqual(baseline.value.configuration,{enabled:false,models:[],blocked_efforts:[],blocked_tiers:[],version:0});
       assert.ok(baseline.value.models.some(row=>row.model===model&&row.available));
-      assert.deepEqual(baseline.value.models.filter(row=>row.platform==='openai').map(row=>row.model),['gpt-6.2-sol','gpt-6.2-astra','gpt-6.1-terra','gpt-6.1-sol','gpt-6-astra','gpt-6-sol','gpt-6-luna','gpt-5.6-luna']);
+      assert.deepEqual(baseline.value.models.filter(row=>row.platform==='openai').map(row=>row.model),['gpt-6.2-sol','gpt-6.2-astra','gpt-6.1-terra','gpt-6.1-sol','gpt-6-astra','gpt-6-sol','gpt-6-luna','gpt-5.6-luna','gpt-6.3-astra']);
       assert.ok(baseline.value.models.some(row=>row.platform==='gemini'&&row.available));
       assert.deepEqual(baseline.value.platformGroups.find(group=>group.id==='openai').speedTiers,['default','fast','ultrafast']);
       assert.ok(baseline.value.platformGroups.find(group=>group.id==='gemini').efforts.includes('gemini:high'));
@@ -498,7 +570,7 @@ test('an employee with no department account sees and uses one model through the
       assert.equal((await call(capabilityPath,{cookie:team.cookie})).status,403);
       const catalogCount=catalogCalls.length;
       const future='gpt-6.3-model',hiddenProfile='gpt-6.3-default-only';
-      modelByHome.set('company-home',[model,future,hiddenProfile]);
+      modelByHome.set('company-home',[model,future,hiddenProfile,'gpt-6.3-astra-law']);
       let refreshed;
       try{
         refreshed=await call(capabilityPath,{...global,body:{}});
@@ -509,7 +581,7 @@ test('an employee with no department account sees and uses one model through the
         const refreshedCatalog=(await read()).value;
         assert.ok(refreshedCatalog.speedTiers.includes('ultrafast'));
         assert.ok(refreshedCatalog.models.some(row=>row.model===future));
-        assert.ok(!refreshedCatalog.models.some(row=>row.model===hiddenProfile));
+        assert.ok(!refreshedCatalog.models.some(row=>[hiddenProfile,'gpt-6.3-astra-law'].includes(row.model)));
         await store.run("UPDATE harbor.accounts SET platform_models=$1 WHERE id='gemini-test'",
           JSON.stringify(['gemini-3.8-flash','gemini-3.8-flash-high','gemini-4-neon','auto','gpt-oss-120b-medium']));
         const googleOptions=(await read()).value.models.filter(row=>row.group==='gemini').map(row=>row.model);
@@ -1408,7 +1480,7 @@ test('an employee with no department account sees and uses one model through the
         VALUES('image-test-agy',$1,'合成 AGY','image-gemini-home','ready','gemini','platform',$2)`,imageDepartment.id,JSON.stringify(['gemini-3.8-flash']));
       await store.run(`INSERT INTO harbor.accounts(id,department_id,name,home,state,token_budget)
         VALUES('image-test-account',$1,'合成图片池','image-test-home','ready',1000000)`,imageDepartment.id);
-      const imageEmployee=await call('/api/admin/members',{...teamScope,body:{name:'图片权限合成员工',quota:null,expires:null,allowed_models:[model,imageModel,agy]}});
+      const imageEmployee=await call('/api/admin/members',{...teamScope,body:{name:'图片权限合成员工',quota:null,expires:null,allowed_models:[model,agy]}});
       assert.equal(imageEmployee.status,201,JSON.stringify(imageEmployee.value.error??{}));
       const key=imageEmployee.value.secret,callStart=calls.length;
       const restricted=await save({enabled:true,models:[model,agy],blocked_efforts:[],blocked_tiers:[],expected_version:0});

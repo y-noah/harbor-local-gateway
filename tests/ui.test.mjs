@@ -4350,3 +4350,15 @@ test('API 实时负载忽略历史权重，耗尽时即使旧值为100也显示�
  assert.equal(weight({api_effective_weight:50}),'50.00%');
  assert.equal(weight({}),'待确认');
 });
+
+test('新系列未取得发布日期仍可在费率首页编辑，并提示日期同步异常',async()=>{
+ const data=pricingState();
+ data.modelReleaseState={error:'unavailable'};
+ data.rates=[...Array.from({length:24},(_,i)=>({model:'fixture-'+i,release_date:'2026-11-11'})),{model:'gpt-6.3-astra'}].map(r=>({...r,input:'1',cached:null,output:'2'}));
+ const page=await ui(()=>response(data));
+ page.run('admin=true;state='+JSON.stringify(snapshot()));
+ await page.click('pricing-settings');
+ const html=page.node('#modal-content').innerHTML;
+ assert.match(html,/发布日期同步异常/);
+ assert.match(html,/<td>gpt-6\.3-astra<\/td>/);
+});

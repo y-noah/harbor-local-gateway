@@ -3,7 +3,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 const root=path.dirname(fileURLToPath(import.meta.url));
 function bundle(baseUrl){const files={};function collect(dir){for(const entry of readdirSync(path.join(root,dir),{withFileTypes:true})){const rel=path.posix.join(dir,entry.name);if(entry.isDirectory())collect(rel);else files[rel]=readFileSync(path.join(root,rel)).toString('base64');}}
- for(const name of ['core.mjs','client-probe.mjs','runtime.mjs','credential-helper.ps1','image-wrapper.mjs','quota-hook.mjs','model-profile-contract.mjs','model-profile-LICENSE.txt'])files[name]=readFileSync(path.join(root,name)).toString('base64');collect('vendor');files['image-mcp.mjs']=readFileSync(path.join(root,'..','image-mcp.mjs')).toString('base64');files['settings.json']=Buffer.from(JSON.stringify({baseUrl})).toString('base64');return Buffer.from(JSON.stringify(files)).toString('base64');}
+ for(const name of ['core.mjs','client-probe.mjs','runtime.mjs','credential-helper.ps1','image-wrapper.mjs','quota-hook.mjs','task-hook.mjs','model-profile-contract.mjs','model-profile-LICENSE.txt'])files[name]=readFileSync(path.join(root,name)).toString('base64');collect('vendor');files['image-mcp.mjs']=readFileSync(path.join(root,'..','image-mcp.mjs')).toString('base64');files['settings.json']=Buffer.from(JSON.stringify({baseUrl})).toString('base64');return Buffer.from(JSON.stringify(files)).toString('base64');}
 function windowsSetup(payload,wslScript){return String.raw`# Harbor Codex setup; contains no employee Key.
 param([switch]$LegacyLocalCatalog,[string]$Restore)
 $ErrorActionPreference = 'Stop'

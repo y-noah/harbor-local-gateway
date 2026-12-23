@@ -50,11 +50,12 @@ async function main(){
   const token=await command(auth.command,auth.args,{failure:'Windows 凭据回读验证失败，原配置未修改'});if(!token)throw Error('凭据回读失败');
   const verify=await fetchCatalog({...conn,key:token,clientVersion});if(JSON.stringify(verify)!==JSON.stringify(models))throw Error('模型目录在配置期间发生变化，请重新运行');
   if(args.includes('--legacy-local-catalog'))await writeFile(path.join(dir,'models.json'),JSON.stringify({models}),{flag:'wx',mode:0o600});
-  await installQuotaHook(parsed,{dir,home,root,conn,auth});
+  await installQuotaHook(parsed,{dir,home,root,conn,auth,trace:process.env.HARBOR_TASK_TRACE!=='0'});
   await installImageMcp(parsed,{dir,home,root,conn,auth});
   resultPlan.text=stringify(parsed);parse(resultPlan.text);
  }});
  console.log(`配置完成：${result.file}\n可用模型：${resultPlan.models.join('、')}\n默认模型：${resultPlan.model}\n请完全退出并重启 Codex。`);
+ if(process.env.HARBOR_TASK_TRACE!=='0')console.log('任务统计：请在 /hooks 核对并信任 Harbor 任务钩子。仅上报工程名、分类、脱敏标识与工具执行状态，不上报正文。');
  console.log('自动额度提醒：重启后请在 Codex 的 /hooks 中检查并信任 Harbor 的 Stop 提醒。手动查询仍可使用。');
  if(resultPlan.removedLocalCatalog)console.log('已备份并解除旧本地模型目录覆盖。');
  if(conn.device)console.log('设备接入仍须从现有设备辅助入口启动，以获取本机令牌。');

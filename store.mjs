@@ -38,16 +38,16 @@ export function storedModelAllowlist(value) {
 }
 const builtInImageModel='gpt-image-2';
 export const isImageSourceChannel=channel=>channel==='images/generations'||channel==='images/edits';
-export function checkAllowedModel(allowed,model,tools,imageRoute=false,{allowBuiltInImages=true,visible}={}){
+export function checkAllowedModel(allowed,model,tools,imageRoute=false,{allowBuiltInImages=true,visible,implicit}={}){
   if(allowed===null&&!visible)return;
-  if(visible&&!visible(model)||allowed!==null&&!(allowBuiltInImages&&imageRoute&&model===builtInImageModel)&&!allowed.includes(model))
+  if(visible&&!visible(model)||allowed!==null&&!(allowBuiltInImages&&imageRoute&&model===builtInImageModel)&&!allowed.includes(model)&&!implicit?.(model))
     throw new AppError(403,allowed===null?'当前模型不可用':'此Key只允许使用：'+allowed.join('、'),'model_not_allowed');
   const stack=[tools];while(stack.length){const items=stack.pop();if(!Array.isArray(items))continue;for(const tool of items){
     if(!tool||typeof tool!=='object')continue;
     const imageTool=tool.type==='image_generation';
     const toolModel=!allowBuiltInImages&&imageTool&&tool.model===undefined?builtInImageModel:tool.model;
     const builtInImageTool=allowBuiltInImages&&imageTool&&toolModel===builtInImageModel;
-    if(toolModel!==undefined&&(visible&&!visible(toolModel)||allowed!==null&&!builtInImageTool&&!allowed.includes(toolModel)))throw new AppError(403,'工具模型不在此Key允许列表中','model_not_allowed');
+    if(toolModel!==undefined&&(visible&&!visible(toolModel)||allowed!==null&&!builtInImageTool&&!allowed.includes(toolModel)&&!implicit?.(toolModel)))throw new AppError(403,'工具模型不在此Key允许列表中','model_not_allowed');
     stack.push(tool.tools);
   }}
 }

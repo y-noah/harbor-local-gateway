@@ -1,6 +1,9 @@
+import {traceEvent} from '../clients/harbor-setup/task-hook.mjs';
+import {RecordingContextStore} from "../recording-context-store.mjs";
 import assert from 'node:assert/strict';
 import {createHash,createHmac,randomUUID} from 'node:crypto';
-import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {RecordingStore} from "../recording-store.mjs";
+import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {request as httpsRequest} from 'node:https';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -33,7 +36,7 @@ test('PostgreSQL 网关校验公司 GitLab 审计列表、轨迹隔离标识和�
       await root.query('CREATE DATABASE '+db);created=true;
       await root.query('CREATE ROLE '+role+' NOLOGIN');roleCreated=true;
       store=new PostgresStore(options(db));
-      await store.migrate();await store.initializePricing();
+      await store.migrate({recordingContext:true});await store.initializePricing();
       const migration=postgresMigrationArguments(['--dashboard-audit',role]);
       await assert.rejects(migratePostgres(options(db),migration),{code:'department_unavailable'});
       await migrateDepartmentIsolation(store,{apply:true});
@@ -94,6 +97,121 @@ test('PostgreSQL 网关校验公司 GitLab 审计列表、轨迹隔离标识和�
           });
           req.on('error',reject);req.end();
         });
+      }
+      {
+        const config=join(directory,'dashboard-analytics.json');
+        const grant={issuer,user:'101',member:a.member.id,department:dept,scope:'department',summary:true,samples:false};
+        const permit=()=>writeFile(config,JSON.stringify({grants:[grant],projects:{'/private/fixture':'fixture'}}),{mode:0o600});
+        const analytics=(suffix,version='v3')=>{
+          const target='/v1/dashboard/analytics/'+suffix,time=Math.floor(now/1000);
+          const signature=createHmac('sha256',secret).update(
+            ['harbor-dashboard-audit-'+version,'GET',target,issuer,'101',time].join('\n')).digest('hex');
+          return fetch(base+target,{headers:{'X-Harbor-Gitlab-Issuer':issuer,'X-Harbor-Gitlab-User':'101',
+            'X-Harbor-Audit-Time':String(time),'X-Harbor-Audit-Signature':signature}});
+        };
+        const query='module=projects&range=3h&to='+now;
+        assert.equal((await analytics('coverage')).status,403);
+        await permit();
+        assert.equal((await analytics('coverage','v2')).status,403);
+        assert.equal((await analytics('summary?'+query+'&department=other-dept')).status,403);
+        const recording=new RecordingStore(store,{encryptionKey:await readFile(join(directory,'recording-encryption.key')),clock:()=>now-1000});
+        await store.run("INSERT INTO harbor.accounts(id,name,home,state,token_budget,department_id) VALUES('acct','test','fixture','ready',1000000,'department-default')");
+        await store.run("INSERT INTO harbor.sessions(id,member_id,account_id,department_id,protocol,created,updated) VALUES('test',$1,'acct',$2,'responses',$3,$3)",a.member.id,dept,now-3000);
+        await store.run("UPDATE harbor.requests SET session_id='test' WHERE id=$1",request);
+        await recording.start(request,{turnState:'known'});
+        await recording.append(request,[
+          {sourceKey:'a',kind:'tool_call',provenance:'upstream',content:{name:'search',callId:'sensitive',text:'sensitive'}},
+          {sourceKey:'b',kind:'tool_result',provenance:'client',content:{callId:'sensitive',status:'failed',output:'sensitive'}}
+        ]);
+        await recording.finish(request);
+        const ctx=new RecordingContextStore(store,{encryptionKey:await readFile(join(directory,'recording-encryption.key')),clock});
+        await ctx.writeSnapshot(request,[{kind:'context',content:{source:'input',value:{role:'user',content:'<environment_context><cwd>/private/fixture/src</cwd></environment_context>'}}}]);
+        const concurrent=await Promise.all([analytics('summary?'+query),analytics('summary?'+query)]);
+        assert.deepEqual(concurrent.map(r=>r.status).sort(),[200,429]);
+        assert.equal(concurrent.find(r=>!r.ok).headers.get("retry-after"),"3");
+        const summary=concurrent.find(r=>r.ok);
+        assert.equal(summary.status,200);
+        const report=await summary.json();
+        assert.equal(report.coverage.requests,1);
+        assert.equal(report.rows[0].tokens,3);
+        assert.equal(report.rows[0].project,'fixture');
+        const samples='samples?'+query+'&rowRef='+report.rows[0].rowRef;
+        assert.equal((await analytics(samples)).status,403);
+        grant.samples=true;await permit();
+        await new Promise(resolve=>setTimeout(resolve,300));
+        const refreshed=await (await analytics('summary?'+query)).json();
+        await new Promise(resolve=>setTimeout(resolve,300));
+        const detail=await analytics('samples?'+query+'&rowRef='+refreshed.rows[0].rowRef);
+        assert.equal(detail.status,200);
+        assert.equal((await detail.json()).samples.length,1);
+        const tools=query.replace('projects','tools');
+        await new Promise(resolve=>setTimeout(resolve,300));
+        const stats=await (await analytics('summary?'+tools)).json();
+        assert.equal(stats.rows[0].failed,1);
+        await new Promise(resolve=>setTimeout(resolve,300));
+        const sample=await (await analytics('samples?'+tools+'&outcome=failed&rowRef='+stats.rows[0].rowRef)).json();
+        assert.equal(sample.total,1);
+        assert.equal(sample.samples[0].outcome,'failed');
+        assert.ok(!JSON.stringify(sample).includes('sensitive'));
+        await new Promise(resolve=>setTimeout(resolve,300));
+        assert.equal((await analytics('samples?'+tools+'&rowRef='+'1'.repeat(32))).status,409);
+        await new Promise(resolve=>setTimeout(resolve,300));
+        const metadata=await (await analytics('coverage?range=30d')).json();
+        assert.equal(metadata.coverage.recorded,1);
+        await store.run("UPDATE harbor.sessions SET client_key=$1 WHERE id='test'",createHash('sha256').update('session-test').digest('hex'));
+        const hook={session_id:'session-test',turn_id:'turn-test',tool_use_id:'sensitive',tool_name:'search',prompt:'排查敏感问题',tool_response:{exit_code:1}};
+        for(const [secret,expected] of [[b.secret,0],[a.secret,1]]){
+          for(const [i,k] of ['UserPromptSubmit','PreToolUse','PostToolUse','Stop'].entries()){
+            const event=await traceEvent({...hook,hook_event_name:k},new Date(now-1000+i).toISOString());
+            const post=()=>fetch(base+'/v1/task-audit/events',{method:'POST',headers:{authorization:'Bearer '+secret,'content-type':'application/json'},body:JSON.stringify(event)});
+            assert.equal((await post()).status,201);
+            assert.equal((await post()).status,200);
+          }
+          await store.run("UPDATE harbor.task_audit_events SET received_at=$1 WHERE task_id LIKE 'codex.%'",now-10);
+          await new Promise(resolve=>setTimeout(resolve,300));
+          const page=await (await analytics('summary?'+query.replace('projects','workflows'))).json();
+          assert.equal(page.coverage.clientLinkedRequests,expected);
+          assert.equal(page.coverage.knownTurns,expected);
+          assert.deepEqual(page.coverage.workflowReasons.tasks,expected?{single_tool:1}:{});
+          assert.doesNotMatch(JSON.stringify(page),/敏感|sensitive|session-test|turn-test/);
+        }
+        await store.run("DELETE FROM harbor.task_audit_events WHERE task_id LIKE 'codex.%'");
+        // One dense hour per six-hour bucket. Include a sparse older audit anchor and an out-of-scope department.
+        await store.run(`INSERT INTO harbor.requests(id,member_id,department_id,started,ended,status,ip,model)
+          SELECT 'spread-'||i,$1,$2,t,t,'ok','test','fixture' FROM generate_series(0,3359) i
+          CROSS JOIN LATERAL (SELECT $3::bigint-10000-(i/60)::bigint*21600000-i AS t) a`,
+          a.member.id,dept,now);
+        await store.run(`INSERT INTO harbor.requests(id,member_id,department_id,started,ended,status,ip,model)
+          VALUES ('outside',$1,'other-dept',$2,$2,'ok','test','fixture')`,c.member.id,now-1000);
+        await store.run(`INSERT INTO harbor.task_audit_events(member_id,department_id,task_id,event_id,request_id,received_at,event)
+          VALUES ($1,$2,'rare','anchor','spread-1679',$3,'{"kind":"model"}')`,a.member.id,dept,now-1);
+        for(const days of [7,14]){
+          const params='module=projects&range='+days+'d&to='+now;
+          await new Promise(resolve=>setTimeout(resolve,300));
+          const page=await (await analytics('summary?'+params)).json();
+          const cv=page.coverage;
+          assert.equal(cv.requests,days*240+1);
+          assert.equal(cv.scanned,1024);
+          assert.equal(cv.linkedRequests,1);
+          assert.ok(cv.scannedFrom<now-(days-1)*86400000);
+          assert.equal(page.rows.reduce((sum,r)=>sum+r.requests,0),1024);
+          await new Promise(resolve=>setTimeout(resolve,300));
+          const again=await (await analytics('summary?'+params)).json();
+          assert.deepEqual(again.rows,page.rows);
+          assert.deepEqual(again.coverage,page.coverage);
+          await new Promise(resolve=>setTimeout(resolve,300));
+          const evidence=await (await analytics('samples?'+params+'&rowRef='+page.rows[0].rowRef)).json();
+          assert.equal(evidence.total,page.rows[0].requests);
+          assert.equal(evidence.samples.length,20);
+        }
+        await store.run("DELETE FROM harbor.task_audit_events WHERE event_id='anchor'");
+        await store.run("DELETE FROM harbor.requests WHERE id LIKE 'spread-%' OR id='outside'");
+        await store.run('DELETE FROM harbor.dashboard_gitlab_employee_bindings WHERE gitlab_user_id=$1 AND gitlab_issuer=$2','101',issuer);
+        await new Promise(resolve=>setTimeout(resolve,300));
+        assert.equal((await analytics(samples)).status,403);
+        await store.run('INSERT INTO harbor.dashboard_gitlab_employee_bindings VALUES($1,$2,$3)',issuer,'101',a.member.id);
+        grant.samples=false;await permit();
+        assert.equal((await analytics(samples)).status,403);
       }
       const path='/v1/dashboard/task-audit';
       const write=(key,event)=>fetch(base+'/v1/task-audit/events',{method:'POST',

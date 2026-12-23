@@ -267,8 +267,8 @@ export class PostgresStore{
     const key=await this.get('SELECT allowed_models'+department+' FROM harbor.keys WHERE id=$1 AND member_id=$2 AND removed_at IS NULL',member.key_id,member.id);
     if(!key)throw new AppError(401,'Key无效','invalid_api_key');
     let allowed;try{allowed=key.allowed_models===null?null:modelAllowlist(JSON.parse(key.allowed_models));}catch{throw new AppError(403,'Key模型权限配置无效，请联系管理员','model_policy_invalid');}
-    checkAllowedModel(allowed,model,tools,imageRoute);
-    await this.departmentModelAccess?.requireAllowed(key.department_id,model,tools,inference);
+    if(this.departmentModelAccess)await this.departmentModelAccess.requireAllowed(key.department_id,model,tools,inference,member,{allowed,imageRoute});
+    else checkAllowedModel(allowed,model,tools,imageRoute);
   }
   async pricingBook(revision){const row=await this.get('SELECT book FROM harbor.pricing_versions WHERE id=$1',revision);return row?JSON.parse(row.book):null;}
   // Books are immutable versioned inputs; reuse only within this one operation.

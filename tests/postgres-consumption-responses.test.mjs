@@ -1630,7 +1630,7 @@ for(const companySource of [false,true])test('团队模型限制独立于订阅�
  let restricted=await save([model],0);
  await f.store.run("UPDATE harbor.accounts SET platform_models='[]' WHERE id=$1",owner);
  await assert.rejects(access.requireAllowed(defaultDepartmentId,target),{code:'department_model_not_allowed'});
- assert.deepEqual((await access.modelFilter(defaultDepartmentId))([target,legacy]),[legacy]);
+ assert.deepEqual((await access.modelFilter(defaultDepartmentId))([target,legacy]),[]);
  await f.store.run("UPDATE harbor.accounts SET platform_models=$1 WHERE id=$2",JSON.stringify([target,legacy]),owner);
  for(const department of [0,50,100]){
   const before=f.calls.length;
@@ -1645,7 +1645,7 @@ for(const companySource of [false,true])test('团队模型限制独立于订阅�
   assert.ok(!models.some(row=>row.model===legacy));
   const external=await access.externalCatalog(defaultDepartmentId);
   assert.ok(external.includes(target));
-  assert.equal(external.includes(legacy),companySource?department<100:department>0);
+  assert.equal(external.includes(legacy),false);
   await access.requireAllowed(defaultDepartmentId,legacy);
   const approved=await save([model,target],restricted.version);
   const accepted=await send();
@@ -2570,4 +2570,35 @@ test('Responses 冲突终态不交付、不转订阅、不把其他响应的用�
   assert.deepEqual([row.status,row.billing_model,row.usage_unknown,row.input,row.output,row.state,row.total_atoms,row.spent_atoms],
     valid?['ok',model,0,10000,1000,'priced','30000000000','30000000000']:['failed',model,1,0,0,'unmetered',null,null]);
  }
+});
+
+test('reasoning monitor counts settled Responses once and only the company admin can inspect aggregates',integration,async t=>{
+ const f=await fixture(t,{testRouting:true,fileRouting:true,policy:'api_only'});
+ f.state.apiEvents=[{type:'response.completed',response:{id:'resp_quality',model,status:'completed',output:[],
+   usage:{input_tokens:100,output_tokens:600,output_tokens_details:{reasoning_tokens:516}}}}];
+ const result=await f.send({extra:{reasoning:{effort:'high'}}});
+ assert.equal(result.status,200);
+ const get=cookie=>fetch(f.origin+'/api/admin/reasoning-quality',{headers:{cookie}});
+ assert.equal((await get('synthetic-team')).status,403);
+ assert.equal((await get('')).status,401);
+ const response=await get('synthetic-admin');
+ assert.equal(response.status,200);
+ const {mode,groups}=await response.json();
+ assert.equal(mode,'observe');assert.equal(groups.length,1);
+ assert.equal(groups[0].exact516,1);assert.equal(groups[0].effort,'high');
+ assert.equal(groups[0].account_id,f.apiId);assert.equal(f.calls.length,1);
+});
+
+test('quality cooldown selects another eligible subscription only for new sessions',integration,async t=>{
+ const f=await fixture(t,{second:true,api:false,policy:'subscription_only'});
+ const {createResponsesQuality}=await import('../responses-quality.mjs');
+ const quality=createResponsesQuality({active:true});
+ const person=await f.store.authenticate(f.member.secret);
+ const resolve=thread=>f.store.transaction(()=>f.router.resolve(person,{model,input:'ok',reasoning:{effort:'high'}},{'thread-id':thread},{quality}));
+ const thread=randomUUID(),first=await resolve(thread);
+ const other=first.account.id===f.accountId?f.otherId:f.accountId;
+ for(const [id,n] of [[other,3000],[first.account.id,516]])for(let i=0;i<120;i++)
+   quality.observe({id,auth_mode:'subscription'},model,'high',{status:'completed',usage:{output_tokens:5000,output_tokens_details:{reasoning_tokens:n}}});
+ assert.equal((await resolve(thread)).account.id,first.account.id);
+ for(let i=0;i<4;i++)assert.equal((await resolve(randomUUID())).account.id,other);
 });

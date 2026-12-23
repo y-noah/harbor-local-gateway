@@ -7,7 +7,7 @@ import {allowsCompanyPool} from './postgres-company-pool-policy.mjs';
 import {companyPoolDepartmentId} from './department-access.mjs';
 import {createPostgresApiAccountScope,apiAccountScopeAllowed} from './postgres-api-account-scope.mjs';
 import {codexWebCatalogVersion,codexEligibilityCatalogVersion,resolveCodexModelMetadata} from './codex-model-metadata.mjs';
-import {departmentSelectableModels,isListedModel} from './model-catalog-visibility.mjs';
+import {departmentSelectableModels,isListedModel,specializedCodexModel} from './model-catalog-visibility.mjs';
 import {createRoutingDepartments} from './postgres-routing-departments.mjs';
 import {openSync,readSync,closeSync} from 'node:fs';
 import {isDeepStrictEqual as equal} from 'node:util';
@@ -161,7 +161,7 @@ export function createPostgresClientCatalog(store,{deviceAccess,transportForAcco
    if(internalAlternatives){const ids=new Set(internalAlternatives.map(row=>row.id));sourceRows=sourceRows.filter(row=>ids.has(row.id));}
    if(pinned)sourceRows=sourceRows.filter(row=>row.id===pinned.id);
    if(!pinned&&fixed.length&&(pools||policy&&policy.consumption_policy!=='inherit')){const eligible=new Set((await explicitSources(policy?.consumption_policy??'inherit',signal,new Set(fixed.map(row=>row.id)),scope)).map(row=>row.id));sourceRows=sourceRows.filter(row=>eligible.has(row.id));}
-   const departmentModels=await store.departmentModelAccess?.effective(department?.department_id);
+   const departmentModels=await store.departmentModelAccess?.effective(department?.department_id,current);
    const keyModels=storedModelAllowlist(key.allowed_models);
    const allowed=departmentModels?.enabled
     ?store.departmentModelAccess.permittedDefaults(departmentModels,'openai',keyModels):keyModels;
@@ -385,7 +385,7 @@ export function createPostgresClientCatalog(store,{deviceAccess,transportForAcco
    if(!notice&&!successful.length&&fixed.length){if(changed)fail(409,'固定目录来源已变化，请重新读取','client_catalog_sources_changed');fail(502,'全部上游模型目录暂不可用，请稍后重试','client_catalog_unavailable');}
    const observed=new Map();for(const entry of successful)for(const model of entry.models){if(!observed.has(model.slug))observed.set(model.slug,new Set());if(entry.source)observed.get(model.slug).add(entry.source);}
    const externalModels=new Set(successful.filter(row=>row.external).flatMap(row=>row.models.map(model=>model.slug)));
-   const metadata=resolveCodexModelMetadata(successful.map(entry=>({...entry,models:entry.models.filter(model=>entry.external||(store.departmentModelAccess&&departmentSelectableModels.includes(model.slug))||isListedModel(model.slug))})),{allowed:current.allowed});if(observed.size>maxModels)fail(503,'合并目录超过模型数量预算','client_catalog_capacity');
+   const metadata=resolveCodexModelMetadata(successful.map(entry=>({...entry,models:entry.models.filter(model=>!specializedCodexModel(model.slug)&&(entry.external||(store.departmentModelAccess&&departmentSelectableModels.includes(model.slug))||isListedModel(model.slug)))})),{allowed:current.allowed});if(observed.size>maxModels)fail(503,'合并目录超过模型数量预算','client_catalog_capacity');
    const apiFirst=isApiFirstPolicy(initial.policy?.consumption_policy),models=metadata.models.map(model=>store.departmentModelAccess?.clientProfile(model,current.versions.departmentModels)??model).map(model=>explicit?{...model,consumption_sources:[...observed.get(model.slug)].sort(),protocol_compatibility:'unknown',...(apiFirst?{fallback_compatibility:'unknown'}:{})}:model),catalog_status={complete:failed===0&&changed===0,model_metadata:metadata.status,sources:{total:fixed.length,successful:successful.length,failed,changed},...(explicit?{...initial.policy,source_support:sourceSupport,...(apiFirst?{fallback_compatibility:'unknown'}:{})}:{})},value=url.pathname==='/v1/codex/models'?{models,catalog_status}:{object:'list',data:[...(current.allowed===null&&!explicit&&!initial.pinned&&!selected?['codex','claude']:[]).map(id=>({id,object:'model',owned_by:'local'})),...metadata.available.map(slug=>({id:slug,object:'model',owned_by:externalModels.has(slug)?'external_api':'openai'}))],models,catalog_status};
    let response=value;
    if(notice){

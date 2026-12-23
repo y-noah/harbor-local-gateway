@@ -260,7 +260,7 @@ test('Gemini subscription follows company and team ownership, model scope and US
         const hold=blockedCatalog;blockedCatalog=null;hold.entered.resolve();await hold.release.promise;
       }
       return account.department_id===companyPoolDepartmentId
-        ?['gemini-4-neon-high','gemini-public-only',longModel.split('/')[1]]:['gemini-4-neon-high','gemini-draft'];
+        ?['gemini-4-neon-high','gemini-4-argon-high',longModel.split('/')[1]]:['gemini-4-neon-high','gemini-4-carbon-high'];
     },
     run:async (account,credential,params,signal,{spawnProcess}={})=>{
       if(account.kind==='gemini')assert.equal(typeof spawnProcess,'function');
@@ -313,7 +313,7 @@ test('Gemini subscription follows company and team ownership, model scope and US
   assert.equal((await admin(path+'/login/complete',owner,'POST',authorization,remote)).status,403);
   assert.equal((await admin(path+'/login/complete',owner,'POST',{...authorization,code:'bad\nextra'})).status,400);
   assert.equal((await admin(path+'/login',owner,'POST',{})).status,409);
-  assert.deepEqual((await admin(path+'/login/complete',owner,'POST',authorization)).data.models,['gemini/gemini-4-neon-high','gemini/gemini-draft']);
+  assert.deepEqual((await admin(path+'/login/complete',owner,'POST',authorization)).data.models,['gemini/gemini-4-neon-high','gemini/gemini-4-carbon-high']);
   assert.equal((await admin(path+'/login/complete',owner,'POST',authorization)).status,409);
   const priorHostIdentity=await store.get('SELECT route_epoch FROM harbor.accounts WHERE id=$1',creation.data.id);
   await store.run("UPDATE harbor.accounts SET quota_json='{}',quota_error='stale-host' WHERE id=$1",creation.data.id);
@@ -332,7 +332,7 @@ test('Gemini subscription follows company and team ownership, model scope and US
   const browserReauth=await admin(path+'/login',owner,'POST',{});
   assert.equal(browserReauth.data.type,'gemini_browser');
   assert.equal((await admin(path+'/check',owner,'POST',{})).data.error.code,'gemini_login_busy');
-  assert.ok((await admin('/catalog',owner)).data.models.includes('gemini/gemini-draft'));
+  assert.ok((await admin('/catalog',owner)).data.models.includes('gemini/gemini-4-carbon-high'));
   const reauth={loginId:browserReauth.data.loginId,code:'4/synthetic'};
   assert.equal((await admin(path+'/login/complete',owner,'POST',reauth,remote)).status,403);
   const busyLoginRequest=randomUUID();
@@ -356,21 +356,23 @@ test('Gemini subscription follows company and team ownership, model scope and US
   assert.equal(afterExpired.route_epoch,priorHostIdentity.route_epoch+1);
   assert.equal((await admin(path+'/check',owner,'POST',{})).data.error.code,'gemini_login_pending');
   assert.equal((await admin(path+'/login',owner,'POST',{},remote)).data.error.code,'gemini_login_transport');
-  assert.ok(!(await admin('/catalog',owner)).data.models.includes('gemini/gemini-draft'));
+  assert.ok(!(await admin('/catalog',owner)).data.models.includes('gemini/gemini-4-carbon-high'));
   const retryAuth=await admin(path+'/login',owner,'POST',{});
   assert.equal(retryAuth.data.type,'gemini_browser');
   assert.equal((await admin(path+'/login/complete',owner,'POST',{...reauth,loginId:retryAuth.data.loginId})).status,200);
   assert.deepEqual(await store.get('SELECT quota_json,quota_error,route_epoch FROM harbor.accounts WHERE id=$1',creation.data.id),
     {quota_json:null,quota_error:null,route_epoch:priorHostIdentity.route_epoch+2});
-  assert.deepEqual((await admin(path+'/check',owner,'POST',{})).data.models,['gemini/gemini-4-neon-high','gemini/gemini-draft']);
+  assert.deepEqual((await admin(path+'/check',owner,'POST',{})).data.models,['gemini/gemini-4-neon-high','gemini/gemini-4-carbon-high']);
   assert.deepEqual((await admin('/catalog',stranger)).data.models,[]);
   const at=Date.now(),secret='synthetic-multiplatform-key';
-  const allowed=['gemini/gemini-4-neon-high','deepseek/deepseek-chat'];
+  const allowed=['gemini/gemini-4-neon-high'];
   await store.run("INSERT INTO harbor.members(id,name,created,department_id) VALUES('test-gemini-member','合成人员',$1,$2)",at,team.id);
   await store.run("INSERT INTO harbor.keys(id,member_id,digest,prefix,created,department_id) VALUES('032c027b-93e8-405b-971b-24c02f5d07f3','test-gemini-member',$1,'synthetic',$2,$3)",hash(secret),at,team.id);
   const saved=await fetch(origin+'/api/admin/keys/032c027b-93e8-405b-971b-24c02f5d07f3',{method:'PATCH',headers:{cookie:owner,'content-type':'application/json'},
     body:JSON.stringify({allowed_models:allowed,expected_model_policy_version:0})});
   assert.equal(saved.status,200,await saved.text());
+  // Existing legacy grants are still honored, but are no longer picker options.
+  await store.run("UPDATE harbor.keys SET allowed_models=$1 WHERE id='032c027b-93e8-405b-971b-24c02f5d07f3'",JSON.stringify([...allowed,'deepseek/deepseek-chat']));
   const encryptionKey=await readFile(join(root,"data","key-encryption.key"));
   const creds=JSON.stringify({token:'synthetic-deepseek'});
   await store.run(`INSERT INTO harbor.accounts(id,name,home,kind,auth_mode,state,platform_models,department_id,api_secret_cipher,api_secret_digest)
@@ -384,7 +386,7 @@ test('Gemini subscription follows company and team ownership, model scope and US
       headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify({model,...(sessionId?{session_id:sessionId}:{}),messages:[{role:'user',content:'合成问题'}]})});
     return {status:response.status,data:await response.json()};
   }
-  const forbidden=await infer('gemini/gemini-draft');
+  const forbidden=await infer('gemini/gemini-4-carbon-high');
   assert.equal(forbidden.status,403);
   assert.equal(selected.length,0);
   const allowedRun=await infer('gemini/gemini-4-neon-high');
@@ -421,17 +423,17 @@ test('Gemini subscription follows company and team ownership, model scope and US
   await store.run("UPDATE harbor.accounts SET quota_json=$1,quota_error='synthetic-stale' WHERE id=$2",
     JSON.stringify({google:{checked:Date.now()-600000,windows:[]}}),shared.data.id);
   assert.equal((await company(sharedPath+'/login/complete',global,sharedAuth,remote)).status,403);
-  const sharedModels=['gemini/gemini-4-neon-high','gemini/gemini-public-only',longModel];
+  const sharedModels=['gemini/gemini-4-neon-high','gemini/gemini-4-argon-high',longModel];
   assert.deepEqual((await company(sharedPath+'/login/complete',global,sharedAuth,sameOrigin)).data.models,sharedModels);
   assert.deepEqual(await store.get('SELECT quota_json,quota_error,route_epoch FROM harbor.accounts WHERE id=$1',shared.data.id),
     {quota_json:JSON.stringify({google_refresh_ready:true}),quota_error:null,route_epoch:priorIdentity.route_epoch+1});
   assert.deepEqual((await company(sharedPath+'/check',global,{})).data.models,sharedModels);
-  assert.deepEqual((await admin('/catalog',publicAdmin)).data.models,sharedModels);
+  assert.deepEqual((await admin('/catalog',publicAdmin)).data.models,sharedModels.slice(0,2));
   const companyCatalog=await admin('/catalog',global);
   assert.equal(companyCatalog.status,200,JSON.stringify(companyCatalog.data));
-  assert.deepEqual(companyCatalog.data.models,sharedModels);
-  assert.ok(!companyCatalog.data.models.includes('gemini/gemini-draft'));
-  assert.equal((await admin('/catalog',owner)).data.models.includes('gemini/gemini-public-only'),false);
+  assert.deepEqual(companyCatalog.data.models,sharedModels.slice(0,2));
+  assert.ok(!companyCatalog.data.models.includes('gemini/gemini-4-carbon-high'));
+  assert.equal((await admin('/catalog',owner)).data.models.includes('gemini/gemini-4-argon-high'),false);
 
   const sharedSecret='synthetic-public-gemini-key';
   await store.run("INSERT INTO harbor.members(id,name,created,department_id) VALUES('test-gemini-public-member','合成公司池人员',$1,$2)",at,publicTeam.id);
@@ -704,6 +706,8 @@ test('Gemini subscription follows company and team ownership, model scope and US
   const legacyOther='test-other-legacy-platform';
   await store.run(`INSERT INTO harbor.accounts(id,name,home,kind,auth_mode,state,platform_models,department_id)
     VALUES($1,$1,$1,'deepseek','platform','ready',$2,$3)`,legacyOther,JSON.stringify(['deepseek-chat']),other.id);
+  await store.run(`INSERT INTO harbor.accounts(id,name,home,kind,auth_mode,state,platform_models,department_id)
+    VALUES('test-scope-gemini','scope','scope','gemini','platform','ready','["gemini-4-carbon-high"]',$1)`,other.id);
   const legacyPolicy='/api/admin/departments/'+other.id+'/pool-policy';
   await store.run(`INSERT INTO harbor.department_settings(department_id,name,value)
     VALUES($1,'routing.company-pool-policy',$2)
@@ -722,9 +726,12 @@ test('Gemini subscription follows company and team ownership, model scope and US
   const beforeLegacy=await management(legacyPolicy,global);
   assert.equal(beforeLegacy.data.department,0);
   assert.ok(!(await admin('/catalog',stranger)).data.models.includes('deepseek/deepseek-chat'));
+  assert.ok(!(await admin('/catalog',stranger)).data.models.includes('gemini/gemini-4-carbon-high'));
   const enabledLegacy=await management(legacyPolicy,global,'PATCH',{company:90,department:10,expected_version:beforeLegacy.data.version});
   assert.equal(enabledLegacy.status,200,JSON.stringify(enabledLegacy.data));
-  assert.ok((await admin('/catalog',stranger)).data.models.includes('deepseek/deepseek-chat'));
+  assert.ok(!(await admin('/catalog',stranger)).data.models.includes('deepseek/deepseek-chat'));
+  assert.ok((await admin('/catalog',stranger)).data.models.includes('gemini/gemini-4-carbon-high'));
+  await store.run("DELETE FROM harbor.accounts WHERE id='test-scope-gemini'");
   await store.run('DELETE FROM harbor.accounts WHERE id=$1',legacyOther);
 
   const poolPolicy='/api/admin/departments/'+team.id+'/pool-policy';
@@ -927,7 +934,11 @@ test('Gemini subscription follows company and team ownership, model scope and US
   await store.run("UPDATE harbor.keys SET allowed_models=$1 WHERE id='test-gemini-public-key'",JSON.stringify(['gemini/'+partnerModels[0]]));
   const restrictedCatalog=await fetch(origin+'/v1beta/models',{headers:nativeKey});
   assert.deepEqual((await restrictedCatalog.json()).models.map(model=>model.baseModelId),[partnerModels[0]]);
-  const denied=await fetch(origin+'/v1beta/models/'+partnerModels[1]+':generateContent',{
+  const hidden=await fetch(origin+'/v1beta/models/'+partnerModels[1]+':generateContent',{
+    method:'POST',headers:{...nativeKey,'content-type':'application/json'},body:JSON.stringify({contents:[{parts:[{text:'hidden capability'}]}]})
+  });
+  assert.equal(hidden.status,200);
+  const denied=await fetch(origin+'/v1beta/models/'+nativeModel+':generateContent',{
     method:'POST',headers:{...nativeKey,'content-type':'application/json'},body:JSON.stringify({contents:[{parts:[{text:'Key policy blocks this model'}]}]})
   });
   assert.equal(denied.status,403);
