@@ -773,7 +773,7 @@ let testModels=[],testDirectoryVersion=0,testSubscriptionAccount='',testSubscrip
 const platformNames={codex:'OpenAI Codex',gemini:'Google Antigravity',claude:'Claude'};
 const groupedAccountPools=()=>state?.capabilities?.accountProviderGroups===true;
 function accountProvider(account){
- return account.provider_family||(account.kind==='gemini'?'gemini':account.kind==='claude'?'claude':'openai');
+ return account.provider_family||(account.kind==='gemini'?'gemini':account.kind==='claude'||account.external_protocol==='messages'?'claude':'openai');
 }
 function accountTypeLabel(account){
  return apiAccount(account)?externalApiAccount(account)&&!account.official_key?'第三方 Key':'官方 Key':'订阅';
@@ -800,10 +800,24 @@ function isApiEntry(mode){return mode==='openai_api'||mode==='external_api';}
 function providerFamilyControl(account){
  const active=accountProvider(account);
  const families=[['openai','OpenAI'],['claude','Claude']].filter(([id])=>platformEnabled(id));
- return `<label>平台<select name="provider_family">${families.map(([id,label])=>`<option value="${id}" ${active===id?'selected':''}>${label}</option>`).join('')}</select></label>`;
+ if(active==='gemini'&&platformEnabled('gemini'))families.push(['gemini','AGY']);
+ return `<label>平台<select name="provider_family" id="external-provider-family">${families.map(([id,label])=>`<option value="${id}" ${active===id?'selected':''}>${label}</option>`).join('')}</select></label>`;
 }
-function externalProtocolControl(value='responses',hidden=false){
- return `<label ${hidden?'id="external-protocol-label" hidden':''}>接口协议<select ${hidden?'id="external-api-protocol"':''} name="external_protocol"><option value="responses" ${value==='responses'?'selected':''}>Responses（Codex）</option><option value="messages" ${value==='messages'?'selected':''}>Messages（Claude Code）</option></select></label>`;
+function externalProtocolOptions(provider,value){
+ const messages=value==='messages';
+ const allowMessages=platformEnabled('claude')&&(!provider||provider==='claude');
+ return `<option value="responses" ${!messages?'selected':''}>Responses（Codex）</option>`+
+  (allowMessages?`<option value="messages" ${messages?'selected':''}>Messages（Claude Code）</option>`:
+   messages?'<option value="messages" disabled selected>Messages（需改用 Claude 平台）</option>':'');
+}
+function externalProtocolControl(value='responses',hidden=false,provider){
+ return `<label ${hidden?'id="external-protocol-label" hidden':''}>接口协议<select id="external-api-protocol" name="external_protocol">${externalProtocolOptions(provider,value)}</select></label>`;
+}
+function selectProviderProtocol(provider){
+ const value=provider==='claude'?'messages':'responses';
+ const protocol=$('#external-api-protocol');
+ protocol.innerHTML=externalProtocolOptions(provider,value);
+ protocol.value=value;
 }
 function externalUrlControl(){return '<label id="external-url-label" hidden>服务地址（Base URL）<input id="external-api-url" type="url" name="base_url" placeholder="https://service.example/v1"></label>'+externalProtocolControl('responses',true);}
 function syncExternalUrl(mode){
@@ -3784,7 +3798,7 @@ function openGroupedAccountCreation(company){
  };
  const selectPlatform=()=>{
   type.innerHTML=groupedTypes(platform.value).map(([id,label])=>`<option value="${id}">${label}</option>`).join('');
-  type.value='subscription';$('#external-api-protocol').value=platform.value==='claude'?'messages':'responses';
+  type.value='subscription';selectProviderProtocol(platform.value);
   showType();
  };
  platform.onchange=selectPlatform;type.onchange=showType;selectPlatform();
@@ -4808,7 +4822,13 @@ document.addEventListener('click',async e=>{
         try{const value=await api('/api/admin/accounts/'+identifier);if(!admin||epoch!==authEpoch||version!==dialogVersion||scope!==departmentView)return;a={...a,...value};}
         catch(error){if(admin&&epoch===authEpoch&&version===dialogVersion&&scope===departmentView)modal(`<h2>API 账号设置</h2><p class="notice warn">${esc(error.message)}</p><div class="actions">${button('api-account-settings','重试','primary',identifier)}${button('manage-account','返回','secondary',identifier)}</div>`);return;}
       }
-      return formModal('API 账号设置','',`<label>名称<input name="name" maxlength="60" required value="${esc(a.name)}"></label>${apiUsageScopeControl(a)}${groupedAccountPools()&&a.base_url&&!a.official_key?providerFamilyControl(a):''}${a.base_url&&!a.official_key?'<label>服务地址（Base URL）<input type="url" name="base_url" required value="'+esc(a.base_url)+'"></label>'+externalProtocolControl(a.external_protocol):''}<label>新 API Key<input name="api_key" type="password" autocomplete="new-password" maxlength="4096" placeholder="留空保持不变"></label>`,async (f,formCurrent)=>{const key=f.get('api_key').trim(),newName=(f.get('name')??a.name).trim(),scope=apiUsageScopeFields(f,a),body={...(scope.api_usage_scope!==a.api_usage_scope?scope:{}),...(newName!==a.name?{name:newName}:{}),...(a.base_url&&!a.official_key&&a.base_url!==f.get('base_url')?{base_url:f.get('base_url')}:{}),...(a.base_url&&!a.official_key&&f.get('provider_family')&&f.get('provider_family')!==accountProvider(a)?{provider_family:f.get('provider_family')}:{}),...(a.base_url&&f.get('external_protocol')&&f.get('external_protocol')!==(a.external_protocol||'responses')?{external_protocol:f.get('external_protocol')}:{}),...(key?{api_key:key}:{})};if(!Object.keys(body).length)return;await api('/api/admin/accounts/'+identifier,'PATCH',body);if(!formCurrent())return;await refresh();if(!formCurrent())return;openAccountManagement(identifier);toast(key?'已保存，请检查连接':'已保存');},{cancelAction:'manage-account',cancelId:identifier});
+      const groupedExternal=groupedAccountPools()&&a.base_url&&!a.official_key;
+      formModal('API 账号设置','',`<label>名称<input name="name" maxlength="60" required value="${esc(a.name)}"></label>${apiUsageScopeControl(a)}${groupedExternal?providerFamilyControl(a):''}${a.base_url&&!a.official_key?'<label>服务地址（Base URL）<input type="url" name="base_url" required value="'+esc(a.base_url)+'"></label>'+externalProtocolControl(a.external_protocol,false,accountProvider(a)):''}<label>新 API Key<input name="api_key" type="password" autocomplete="new-password" maxlength="4096" placeholder="留空保持不变"></label>`,async (f,formCurrent)=>{const key=f.get('api_key').trim(),newName=(f.get('name')??a.name).trim(),scope=apiUsageScopeFields(f,a),body={...(scope.api_usage_scope!==a.api_usage_scope?scope:{}),...(newName!==a.name?{name:newName}:{}),...(a.base_url&&!a.official_key&&a.base_url!==f.get('base_url')?{base_url:f.get('base_url')}:{}),...(a.base_url&&!a.official_key&&f.get('provider_family')&&f.get('provider_family')!==accountProvider(a)?{provider_family:f.get('provider_family')}:{}),...(a.base_url&&f.get('external_protocol')&&f.get('external_protocol')!==(a.external_protocol||'responses')?{external_protocol:f.get('external_protocol')}:{}),...(key?{api_key:key}:{})};if(!Object.keys(body).length)return;await api('/api/admin/accounts/'+identifier,'PATCH',body);if(!formCurrent())return;await refresh();if(!formCurrent())return;openAccountManagement(identifier);toast(key?'已保存，请检查连接':'已保存');},{cancelAction:'manage-account',cancelId:identifier});
+      if(groupedExternal){
+        const platform=$('#external-provider-family');
+        platform.onchange=()=>selectProviderProtocol(platform.value);
+      }
+      return;
     }
     if(action==='fixed-member-search'||action==='fixed-member-page'){const view=fixedMemberChoice;if(!view||!typeCurrent(view)||view.busy)return;return (view.load??openPagedFixedSession)(view.accountId,action==='fixed-member-search'?$('#fixed-member-search').value:view.q,action==='fixed-member-search'?1:Number(identifier));}
     if(action==='subscription-owner')return openSubscriptionOwner(identifier);

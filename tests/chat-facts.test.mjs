@@ -14,3 +14,11 @@ test('critical Chat facts keep only typed metadata and reject credential-shaped 
 test('Chat cursor derives from only the admitted delta and actual cumulative counters',()=>{
  const admission={account:{route_epoch:3},session:{upstream_id:null,message_count:0,history_digest:'',cum_input:0,cum_output:0,cum_cached:0},delta:[{role:'user',content:'synthetic'}]},result={text:'reply',threadId:'synthetic-thread',input:10,output:5,cached:1,usageKnown:true};const value=chatSettlementFacts(admission,result);assert.equal(value.accountEpoch,3);assert.equal(value.cursor.historyDigest,digestChatMessages('',[...admission.delta,{role:'assistant',content:'reply'}]));assert.equal(value.cursor.messageCount,2);assert.equal(chatSettlementFacts(admission,{...result,cumulativeUsage:{input:20,output:5,cached:1}}).cursor,null);assert.equal(chatSettlementFacts(admission,{...result,usageKnown:false}).cursor,null);assert.equal(chatSettlementFacts(admission,{...result,status:'failed'}).cursor,null);
 });
+
+test('legacy Chat does not silently discard required output or tool behavior',()=>{
+ const messages=[{role:'user',content:'hello'}];
+ for(const required of [{response_format:{type:'json_schema'}},{stop:'END'},{n:2},{tool_choice:'required'},{function_call:{name:'read'}},{logprobs:true}]){
+  assert.throws(()=>validateLegacyChat({messages,...required}),{status:400,code:'unsupported_chat_option'});
+ }
+ assert.deepEqual(validateLegacyChat({messages,n:1,stop:null,response_format:{type:'text'},tool_choice:'none'}).messages,messages);
+});

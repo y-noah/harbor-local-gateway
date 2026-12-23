@@ -176,3 +176,37 @@ test('修改 API 账号名称保留原凭据与路由版本',integration,async t
  assert.equal((await f.call('a',path)).value.name,'新 API 名称');
  assert.deepEqual(await config(),before);
 });
+
+test('Messages 只允许 Claude 平台，历史错配只诊断，修正后可重新检查',integration,async t=>{
+ let probes=0;
+ const f=await fixture(t,{externalApiEnabled:true,checkApi:async()=>{probes++;return [{slug:'claude-test'}];},
+  checkExternalResponses:async()=>{probes++;}});
+ const {readFile}=await import('node:fs/promises');
+ await f.store.query(await readFile(new URL('../migrations/external-api-file-routing.sql',import.meta.url),'utf8'));
+ const body={name:'合成渠道',auth_mode:'external_api',base_url:'https://synthetic.example/v1',api_key:'synthetic-key',external_protocol:'messages'};
+ const mismatch={status:400,value:{code:'external_protocol_platform_mismatch'}};
+ for(const provider_family of ['openai','gemini'])
+  assert.deepEqual(await f.call('a','/api/admin/accounts','POST',{...body,provider_family}),mismatch);
+ const id=await create(f,'a',body),path='/api/admin/accounts/'+id;
+ assert.equal((await f.call('a',path)).value.provider_family,'claude');
+ const patch=payload=>f.call('a',path,'PATCH',payload);
+ const read=()=>f.store.get('SELECT state,platform_config,route_epoch,platform_models FROM harbor.accounts WHERE id=$1',id);
+ const original=await read();
+ assert.deepEqual(await patch({provider_family:'openai'}),mismatch);
+ assert.deepEqual(await read(),original);
+ assert.equal((await patch({external_protocol:'responses'})).status,200);
+ assert.equal((await f.call('a',path)).value.provider_family,'claude');
+ assert.equal((await patch({provider_family:'openai'})).status,200);
+ assert.deepEqual(await patch({external_protocol:'messages'}),mismatch);
+ await f.store.run("UPDATE harbor.accounts SET platform_config=$1,state='ready' WHERE id=$2",JSON.stringify({provider_family:'openai',external_protocol:'messages'}),id);
+ const broken=await read();
+ assert.deepEqual(await f.call('a',path+'/check','POST',{}),mismatch);
+ assert.equal(probes,0);
+ assert.equal((await patch({name:'仅改名'})).status,200);
+ assert.deepEqual(await read(),broken);
+ assert.equal((await patch({provider_family:'claude'})).status,200);
+ const checked=await f.call('a',path+'/check','POST',{});
+ assert.equal(checked.status,200);
+ assert.equal(checked.value.external_protocol,'messages');
+ assert.equal(probes,2);
+});

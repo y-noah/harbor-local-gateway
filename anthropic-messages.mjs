@@ -78,9 +78,12 @@ const badResponse=()=>new AppError(502,'Claude 上游未返回完整 Messages �
 async function streamMessages(response,{output,onEvent,official}){
  let rest='',started=false,stopped=false,usage={},model,terminal;
  const parser=new TextDecoder('utf-8',{fatal:true});
- const feed=async(line)=>{
-  if(!line.startsWith('data:'))return;
-  const event=JSON.parse(line.slice(5).trimStart());
+ const feed=async(frame)=>{
+  // SSE dispatches one event per blank line. Multiple data fields share one JSON value.
+  const data=frame.split('\n').filter(line=>line.startsWith('data:'))
+   .map(line=>line.startsWith('data: ')?line.slice(6):line.slice(5)).join('\n');
+  if(!data)return;
+  const event=JSON.parse(data);
   if(!event||typeof event.type!=='string'||!/^[a-z_]+$/.test(event.type)||stopped)throw badResponse();
   if(event.type==='error')throw Object.assign(new AppError(502,'Claude 上游在回答过程中返回错误','upstream_interrupted'),official?officialErrorFields(event.error,{type:true}):{});
   if(event.type==='message_start'){
@@ -101,15 +104,26 @@ async function streamMessages(response,{output,onEvent,official}){
   await onEvent(event);
  };
  try{
+  let previousCR=false;
   for await(const chunk of response.body){
-   rest+=parser.decode(chunk,{stream:true});
+   let text=parser.decode(chunk,{stream:true});
+   if(!text)continue;
+   // Treat CR as a newline immediately, even if its optional LF arrives later.
+   if(previousCR&&text.startsWith('\n'))text=text.slice(1);
+   previousCR=text.endsWith('\r');
+   const scan=Math.max(0,rest.length-1);
+   rest+=text.replace(/\r\n?/g,'\n');
    if(rest.length>2*1024*1024)throw badResponse();
    output?.resize('messages:sse',rest.length*2);
-   let end;
-   while((end=rest.indexOf('\n'))>=0){const line=rest.slice(0,end).trimEnd();rest=rest.slice(end+1);await feed(line);}
+   let offset=0,end=rest.indexOf('\n\n',scan);
+   while(end>=0){
+    await feed(rest.slice(offset,end));
+    offset=end+2;end=rest.indexOf('\n\n',offset);
+   }
+   rest=rest.slice(offset);
    if(stopped)break;
   }
-  if(!stopped){rest+=parser.decode();if(rest.trim())await feed(rest.trimEnd());}
+  if(!stopped){rest+=parser.decode();if(rest.trim())await feed(rest);}
   if(!stopped)throw badResponse();
   return {...usageFacts(usage,{stream:true}),actualModel:model,terminal};
  }catch(error){

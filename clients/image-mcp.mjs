@@ -31,6 +31,9 @@ async function gatewayImageError(response){
         if(done){
           const code=JSON.parse(Buffer.concat(chunks).toString()).error?.code;
           if(code==='department_model_not_allowed')detail='团队未开放图片模型，请联系管理员';
+          if(code==='protected_subscription_unavailable')detail='文件保护要求使用内部订阅，当前没有可用订阅';
+          if(code==='protected_file_requires_subscription')detail='此会话含受保护材料，需使用内部订阅';
+          if(code==='image_channel_unavailable')detail='没有符合当前策略并支持该图片请求的账号';
           break;
         }
         length+=value.length;

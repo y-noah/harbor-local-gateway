@@ -4362,3 +4362,45 @@ test('新系列未取得发布日期仍可在费率首页编辑，并提示日�
  assert.match(html,/发布日期同步异常/);
  assert.match(html,/<td>gpt-6\.3-astra<\/td>/);
 });
+
+test('第三方账号新增和编辑按平台展示协议，旧错配可修正，保留 Claude Responses',async()=>{
+ const account={id:'api-one',name:'测试 API',kind:'codex',auth_mode:'openai_api',provider_family:'openai',
+  access_method:'external_api',base_url:'https://synthetic.example/v1',external_protocol:'messages'};
+ const value={...snapshot(),capabilities:{accountProviderGroups:true,externalApi:true},enabledPlatforms:['openai','claude'],accounts:[account]};
+ const writes=[];
+ const page=await ui((path,options)=>{
+  if(options.method==='PATCH')writes.push(JSON.parse(options.body));
+  return response(path==='/api/admin/accounts/api-one'?account:value);
+ });
+ page.run('admin=true;state='+JSON.stringify(value)+';tab="accounts";');
+ const provider=page.node('#grouped-account-platform'),protocol=page.node('#external-api-protocol');
+ page.node('#grouped-account-price').querySelector=()=>({});
+ for(const company of [true,false]){
+  page.run('openGroupedAccountCreation('+company+')');
+  assert.equal(protocol.value,'responses');
+  assert.doesNotMatch(protocol.innerHTML,/messages/);
+  provider.value='claude';provider.onchange();
+  assert.equal(protocol.value,'messages');
+  assert.match(protocol.innerHTML,/responses/);
+  provider.value='openai';provider.onchange();
+  assert.doesNotMatch(protocol.innerHTML,/messages/);
+ }
+ await page.click('api-account-settings','api-one');
+ assert.match(page.node('#modal-content').innerHTML,/需改用 Claude/);
+ const edit=page.node('#external-provider-family');
+ edit.value='claude';edit.onchange();
+ assert.match(protocol.innerHTML,/messages/);
+ assert.equal(protocol.value,'messages');
+ edit.value='openai';edit.onchange();
+ assert.equal(protocol.value,'responses');
+ assert.doesNotMatch(protocol.innerHTML,/messages/);
+ edit.value='claude';edit.onchange();
+ useSyntheticForm(page,{name:account.name,provider_family:edit.value,external_protocol:protocol.value,base_url:account.base_url,api_key:''});
+ await page.node('#dialog-form').onsubmit({preventDefault(){},target:{querySelector(){return {disabled:false};}}});
+ assert.deepEqual(writes,[{provider_family:'claude'}]);
+ account.provider_family='claude';account.external_protocol='responses';
+ await page.click('api-account-settings','api-one');
+ assert.match(page.node('#modal-content').innerHTML,/value="responses" selected/);
+ page.run("state.enabledPlatforms=['openai']");
+ assert.doesNotMatch(page.run('externalUrlControl()'),/messages/);
+});

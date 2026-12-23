@@ -263,7 +263,7 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
       }
     }
   }
-  async function resolveBinding(member,payload,headers,{preparing:requestPreparing,protocol='responses',consumptionScope,scope:departmentScope,routeWait,modelSupported,capacity,deferredWeightAccountId,imageViaResponses=false,apiBudgetDemand,quality}={},fullAccounts){
+  async function resolveBinding(member,payload,headers,{preparing:requestPreparing,protocol='responses',consumptionScope,scope:departmentScope,routeWait,modelSupported,capacity,deferredWeightAccountId,apiImageCompatible=false,apiBudgetDemand,quality}={},fullAccounts){
     const select=(view,predicate)=>fullAccounts?.size
       ?view.select(account=>!fullAccounts.has(account.id)&&(!predicate||predicate(account)))
       :view.select(predicate);
@@ -278,7 +278,7 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
     if(protocol==='images'&&!scope?.externalContinuation&&session&&(await store.get('SELECT auth_mode FROM harbor.accounts WHERE id=$1',session.account_id))?.auth_mode==='openai_api')failure(400,'官方Key接入暂仅支持Responses会话','unsupported_api_route');
     if(scope?.expectedSession&&(!session||['id','account_id','route_version'].some(field=>session[field]!==scope.expectedSession[field])))failure(409,'会话绑定已变化','session_route_conflict');
     // Adjust only the final choice inside the selected pool. Never move an existing session.
-    const adjustQuality=!session&&quality&&protocol==='responses'&&!imageViaResponses?
+    const adjustQuality=!session&&quality&&protocol==='responses'&&!apiImageCompatible?
       distribution=>quality.adjust(distribution,payload.model,payload.reasoning?.effort):undefined;
     const routing=await consumerState(at,{scope:departmentScope,protocol,model:payload.model,modelSupported,apiBudgetDemand,adjustQuality,...(scope?{accountIds:scope.accountIds,subscriptionOnly:scope.source==='subscription',persistAuto:false,scheduleName:'routing_schedule.consumption_'+scope.source,apiPolicy:scope.apiPolicy}:{})});let account=session?routing.accounts.find(a=>a.id===session.account_id&&(a.company_pool_grant_version??null)===(session.company_pool_grant_version??null)):null;
     const originalBound=(session&&routing.poolPolicy)?
@@ -300,7 +300,7 @@ export function createPostgresRouter(store,{clock=Date.now,preparing=new Set(),i
         if(fixed&&!transferredBinding&&!scope?.internalRecovery&&!scope?.externalContinuation)failure(409,'固定会话的额度来源已停用，请重新选择','company_pool_fixed_scope_changed');
       }else if(fixed&&!scope.internalRecovery&&!scope.externalContinuation||!scope.rebind)failure(409,'固定会话或上下文不允许改变消耗来源','consumption_source_conflict');
       const busy=routeWait?.capture();const pending=await store.get("SELECT id FROM harbor.requests WHERE session_id=$1 AND status IN ('queued','running') AND ($2::text IS NULL OR id<>$2) LIMIT 1",session.id,scope?.excludeRequestId??null);if(pending)throw busy?busy(pending.id):routeAdmissionBusy(pending.id);
-      if(protocol==='responses'&&!scope?.internalRecovery&&!(imageViaResponses&&scope?.externalContinuation)&&hasAccountScopedReferences(payload))failure(409,'本次请求引用了无法转移的上游状态','session_context_unsupported');
+      if(protocol==='responses'&&!scope?.internalRecovery&&!(apiImageCompatible&&scope?.externalContinuation)&&hasAccountScopedReferences(payload))failure(409,'本次请求引用了无法转移的上游状态','session_context_unsupported');
       const dedicated=companyReassign?await state(at,{scope:store.companyPoolPolicy.companyScope,protocol,model:payload.model,
         excludeAccountId:session.account_id,accountIds:scope?.accountIds,apiPolicy:scope?.apiPolicy,persistAuto:false,modelSupported}):null;
       const target=await select(dedicated??routing),from=session.account_id;

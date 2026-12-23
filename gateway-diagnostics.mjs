@@ -16,6 +16,11 @@ function fingerprint(value){
   return createHash('sha256').update(value.toLowerCase()).digest('hex');
 }
 
+function imageOperation(url){
+  const match=/^\/v1\/images\/(generations|edits)(?:\?|$)/.exec(url);
+  return match?{image_operation:match[1]}:{};
+}
+
 function route(url){
   const path=url?.split('?',1)[0]||'';
   if(path==='/v1/responses')return 'responses';
@@ -47,7 +52,7 @@ export function createGatewayDiagnostics({component,emit,clock=Date.now}){
         const headers=req.headers;
         const sessionId=headers['thread-id']||headers['session-id']||headers.session_id||headers['x-codex-thread-id']||session;
         event('harbor_request_error',{
-          route:route(path),delivery,http_status:res.headersSent?res.statusCode:null,error_status:errorStatus??res.statusCode,
+          route:route(path),delivery,...imageOperation(path),http_status:res.headersSent?res.statusCode:null,error_status:errorStatus??res.statusCode,
           code:error??'http_error',diagnostic_id:res.getHeader('X-Harbor-Diagnostic-Id')??null,
           request_fingerprint:fingerprint(context?.requestId??res.getHeader('X-Harbor-Request-Id')??res.getHeader('X-Harbor-Request')),
           session_fingerprint:fingerprint(sessionId),
@@ -58,7 +63,7 @@ export function createGatewayDiagnostics({component,emit,clock=Date.now}){
             member_active:context.memberActive,member_limit:context.memberLimit}:{}),
         });
       }
-      if(fallback)event('harbor_upstream_fallback',{route:route(path),delivery,http_status:res.headersSent?res.statusCode:null,request_fingerprint:fingerprint(fallback)});
+      if(fallback)event('harbor_upstream_fallback',{route:route(path),delivery,...imageOperation(path),http_status:res.headersSent?res.statusCode:null,request_fingerprint:fingerprint(fallback)});
       if(delivery==='finished'&&res.statusCode>=200&&res.statusCode<300&&['POST','PUT','PATCH','DELETE'].includes(req.method)){
         const operation=managementWrites.exec(path||'')?.[1];
         if(operation)event('harbor_management_write',{operation,method:req.method,http_status:res.statusCode});

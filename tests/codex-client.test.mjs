@@ -4,7 +4,7 @@ import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {tmpdir} from 'node:os';
-import {runAppServer} from './codex-client-fixture.mjs';
+import {runAppServer,fixtureImageCall,fixtureEndpoints} from './codex-client-fixture.mjs';
 import {createGateway} from '../server.mjs';
 import {createResponsesTransport} from '../responses.mjs';
 
@@ -22,7 +22,7 @@ test('official Codex authenticates with employee Key, discovers and executes MCP
    'const r=await tools.mcp__harbor_image__image_generate({prompt:"fixture blue circle",output_path:"generated.png"}); for(const c of r.content)if(c.type==="image")image(c);else if(c.type==="text")text(c.text);',
    'const r=await tools.mcp__harbor_image__image_generate({prompt:"fixture red circle",output_path:"edited.png",reference_paths:["generated.png"]}); for(const c of r.content)if(c.type==="image")image(c);else if(c.type==="text")text(c.text);'
   ];
-  const item=turns<=inputs.length?{type:'custom_tool_call',id:'ct_'+turns,call_id:'call_'+turns,name:'exec',input:inputs[turns-1]}:{type:'message',id:'msg_final',role:'assistant',content:[{type:'output_text',text:'Fixture complete'}]};
+  const item=turns<=inputs.length?fixtureImageCall(payload,turns,{type:'custom_tool_call',id:'ct_'+turns,call_id:'call_'+turns,name:'exec',input:inputs[turns-1]}):{type:'message',id:'msg_final',role:'assistant',content:[{type:'output_text',text:'Fixture complete'}]};
   const response={id:'resp_'+turns,status:'completed',output:[item],usage:{input_tokens:10,output_tokens:5,total_tokens:15}};
   return new Response([{type:'response.created',response:{id:response.id}},{type:'response.output_item.done',output_index:0,item},{type:'response.completed',response}].map(e=>'data: '+JSON.stringify(e)+'\n\n').join(''),{headers:{'Content-Type':'text/event-stream'}});
  }});
@@ -31,7 +31,7 @@ test('official Codex authenticates with employee Key, discovers and executes MCP
  await new Promise(r=>app.server.listen(0,'127.0.0.1',r));
  t.after(async()=>{await app.close();rmSync(root,{recursive:true,force:true});});
  const member=app.store.createMember('Fixture native client',null,null);
- const config=readFileSync(new URL('../clients/harbor.example.toml',import.meta.url),'utf8').replace(/base_url = "[^"]+"/,'base_url = "http://127.0.0.1:'+app.server.address().port+'/v1"');
+ const config=fixtureEndpoints(readFileSync(new URL('../clients/harbor.example.toml',import.meta.url),'utf8'),'http://127.0.0.1:'+app.server.address().port);
  writeFileSync(join(home,'config.toml'),config+'\n[mcp_servers.harbor_image]\ncommand = '+JSON.stringify(process.execPath)+'\nargs = '+JSON.stringify([fileURLToPath(new URL('../clients/image-mcp.mjs',import.meta.url)),root])+'\nenv_vars = ["HARBOR_API_KEY", "HARBOR_BASE_URL"]\ndefault_tools_approval_mode = "approve"\n');
  const env={...process.env,CODEX_HOME:home,RUST_LOG:'off',HARBOR_API_KEY:member.secret,HARBOR_BASE_URL:'http://127.0.0.1:'+app.server.address().port+'/v1'};delete env.OPENAI_API_KEY;
  const result=await runAppServer({binary,cwd:root,env});assert.equal(result.code,0,result.stderr);

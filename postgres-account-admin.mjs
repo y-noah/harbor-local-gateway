@@ -25,6 +25,12 @@ import {createPostgresPlatformAdmin} from './postgres-platform-admin.mjs';
 import {createCodexQuotaSubjectIdentity} from './quota-subject.mjs';
 import {invalidateQuotaSubjectIdentity} from './postgres-quota-subjects.mjs';
 
+// Messages dispatch accepts only Claude accounts. Responses also serves other providers.
+function requireExternalProtocolPlatform(protocol,provider){
+  if(protocol==='messages'&&provider!=='claude')
+    throw new AppError(400,'Messages 协议仅支持 Claude 平台，请在 API 账号设置中改用 Claude 或选择 Responses 协议','external_protocol_platform_mismatch');
+}
+
 export function createPostgresAccountAdmin(store,{runtime,encryptionKey,router,externalApiEnabled=false,checkApi,checkExternalResponses,checkSubscription,clock=Date.now,checks={},startLogin,reserveLogin,local=true,readQuota,recordResetSnapshot,platformTransport}={}){
   if(typeof runtime!=='string'||!runtime||!router||typeof router.disableAccount!=='function'||typeof router.block!=='function'||typeof checkApi!=='function'||typeof checkSubscription!=='function')throw new AppError(503,'账号管理依赖尚未配置完整','account_configuration');
   const departments=createAdminDepartments(store),access=createAccountDepartments(store,{clock});
@@ -65,6 +71,7 @@ export function createPostgresAccountAdmin(store,{runtime,encryptionKey,router,e
   async function check(current,options={}){
     await access.account(current.id,options,{write:true});
     if(current.state==='login')throw new AppError(409,'账号正在登录，请先完成或取消登录');
+    if(current.auth_mode==='openai_api')requireExternalProtocolPlatform(externalProtocol(current),accountPlatform(current));
     const key=current.id+':'+current.route_epoch+':'+access.identity(options);if(pending.has(key))return pending.get(key);
     const task=queue.run(async()=>{
       if(stopping)throw new AppError(503,'账号管理正在关闭','service_stopping');
@@ -165,6 +172,7 @@ export function createPostgresAccountAdmin(store,{runtime,encryptionKey,router,e
       const baseUrl=officialClaude?'https://api.anthropic.com/v1':external?externalApiEndpoint(payload.base_url):null;
       if(officialClaude&&Object.hasOwn(payload,'base_url'))throw new AppError(400,'Claude 官方 Key 使用官方服务地址');
       const apiProtocol=officialClaude?'messages':payload.external_protocol===undefined?(provider==='claude'?'messages':'responses'):validateExternalProtocol(payload.external_protocol);
+      if(external)requireExternalProtocolPlatform(apiProtocol,provider);
       if(!external&&payload.external_protocol!==undefined)throw new AppError(400,'仅外部 API 可配置接口协议');
       if(!external&&Object.hasOwn(payload,'base_url'))throw new AppError(400,'仅外部 API 支持配置服务地址');
       const kind=payload.kind||'codex',mode=external?'openai_api':payload.auth_mode||'subscription',accountId=id(),accountName=name(payload.name);
@@ -250,6 +258,8 @@ export function createPostgresAccountAdmin(store,{runtime,encryptionKey,router,e
         const config=accountApiConfiguration(current),protocol=payload.external_protocol===undefined?externalProtocol(current):validateExternalProtocol(payload.external_protocol);
         const provider=payload.provider_family??config.provider_family??(protocol==='messages'?'claude':'openai');
         if(!['openai','claude','gemini'].includes(provider)||config.official_key&&(provider!=='claude'||protocol!=='messages'))throw new AppError(400,'接口协议或平台无效');
+        requireExternalProtocolPlatform(protocol,provider);
+        if(provider!==accountPlatform(current))await store.platformAccess?.requirePlatform(provider,{fresh:true});
         if(protocol!==externalProtocol(current)||provider!==accountPlatform(current))billingChanged=true;
         if(protocol!==externalProtocol(current)||provider!==config.provider_family)await store.run("UPDATE harbor.accounts SET platform_config=$1,platform_models='[]',state='offline',route_epoch=route_epoch+1,route_block=NULL,last_error=NULL WHERE id=$2",JSON.stringify({...config,external_protocol:protocol,provider_family:provider}),current.id);
       }

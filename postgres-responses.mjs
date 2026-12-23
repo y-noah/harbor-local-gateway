@@ -1,3 +1,5 @@
+import {createResponsesObservation} from './responses-observation.mjs';
+import {createReasoningRecovery} from './responses-reasoning-recovery.mjs';
 import {createResponsesQuality} from './responses-quality.mjs';
 import {estimateAiWeLinkCny} from './postgres-cny-estimate.mjs';
 import {apiKeyBudgetsInstalled,assertApiKeyBudgetDispatch,releaseApiKeyBudget} from './postgres-api-key-budgets.mjs';
@@ -40,7 +42,8 @@ import {createPostgresRouter,findPostgresResponseSession,lockPostgresRouting} fr
 import {realpathSync} from 'node:fs';
 import {AppError,usageWindow} from './store.mjs';
 import {responseBodyBytes} from './request-body.mjs';
-import {responseModelPolicyInput,validateResponses,validateCodexJson,codexJsonRoutes,isResponsesDispatchSource,officialResponsesTokenBound,responsesTokenBound,responsesImagePayload,supportsResponsesImageAccount} from './responses.mjs';
+import {imageApiPlan,apiImageShape} from './image-capabilities.mjs';
+import {responseModelPolicyInput,validateResponses,validateCodexJson,codexJsonRoutes,isResponsesDispatchSource,officialResponsesTokenBound,responsesTokenBound} from './responses.mjs';
 import {captureCodexJsonInput,captureCodexJsonOutput} from './codex-json-recording.mjs';
 import {ConversationCapture,currentInput} from './conversation-capture.mjs';
 import {observeRequestContextAsync,incompleteRequestContext} from './recording-context-capture.mjs';
@@ -48,7 +51,7 @@ import {postgresRequestObservation} from './postgres-observability.mjs';
 import {createPostgresRequestQueries} from './postgres-request-query.mjs';
 import {createPostgresStateQueries,stateQuery} from './postgres-state-query.mjs';
 import {readFilePolicy} from './file-routing-settings.mjs';
-import {isProvenFileReason} from './protected-file-input.mjs';
+import {isProvenFileReason,protectedFileReason} from './protected-file-input.mjs';
 import {createPostgresQueryQueue} from './postgres-query-queue.mjs';
 import {createPostgresMemberAdmin} from './postgres-member-admin.mjs';
 import {requestsQuery,historyQuery} from './observability.mjs';
@@ -94,6 +97,9 @@ async function sse(res,event,signal,sessionId,output,timing,contentToken){
 // Composable asynchronous endpoint. Routing and shared-limit adapters are
 // mandatory: this must never silently replace an existing policy with LRU or
 // an unlimited default while the PostgreSQL migration is being developed.
+function observeSafely(fn){
+  try{return fn();}catch{return undefined;}
+}
 export function createPostgresResponsesHandler({store,companyMode=false,readAiWeLinkDay,readExternalApiBalance,companyGlobalRecordingRetention=false,companyRecording,resetCreditMetadata,queryStore=store,controlStore=store,clientQueryStore=queryStore,adminDepartmentActors,recordings,recordingReader=recordings,pageRecordingReader=recordingReader,buffer,meteringRecovery,resolveRoute,consumptionRouting,sourceAccounts,consumptionPolicyReady,checkLimits,transportForAccount,messagesTransport,adminAuthenticated,adminContext,adminActorContext,revalidateAdminScope,departmentActors,onRouteFailure,requestQueries,keyEncryptionKey,adminStateContext,accountAdmin,deviceIssuer,platformTransport,runChat,chatOptions={},cliProcesses,outputBudget=createOutputBudget(),executionOptions={},pricingOptions={},stageObserver,requestBodies=createRequestBodyBudget({stageObserver}),codexBinary='codex',recordingEnabled=true,captureContext,contextReader,contextIndexEnabled=false,recordingPolicy=()=>true,recordingBackend,recordingKey,recordingStoragePolicy,recordingBackendOptions={},recordingAdminOptions={},maxConcurrent=defaultInferenceConcurrency,maxPerMember=8,maxPendingHandoffs=20000+64,clock=Date.now,extraRuntime=createPostgresExtraRuntime(store,{clock})}={}){
   const quotaSubjectOptions={identity:Buffer.isBuffer(keyEncryptionKey)&&keyEncryptionKey.length===32?createCodexQuotaSubjectIdentity(keyEncryptionKey,{schemaVersion:'0.167.2'}):undefined,clock};
   const quotaSubjects=createPostgresQuotaSubjects(store,quotaSubjectOptions);
@@ -136,6 +142,8 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
   const routeAdmissionWait=createRouteAdmissionWait();
   const active=new Set(),members=new Map(),preparing=new Map(),accounts=new Map();let stopping=false;
   const execution=createInferenceBudget({...executionOptions,maxConcurrent,maxPerMember:Math.min(maxPerMember,maxConcurrent)});
+  const recovery=createReasoningRecovery(clock);
+  const observations=createResponsesObservation({clock,occupancy:execution.accountOccupancy,limit:execution.status().maxPerAccount});
   const requestConcurrency=memberId=>({
     memberId,
     gatewayActive:active.size,gatewayLimit:maxConcurrent,
@@ -449,7 +457,7 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
     if(path==='/api/admin/reasoning-quality'&&req.method==='GET'){
       const scope=await authorizeAdmin(req);
       if(!companyOverview(scope))throw new AppError(403,'仅公司管理员可查看推理监测','department_forbidden');
-      json(res,200,quality.snapshot(),true);return true;
+      json(res,200,{...quality.snapshot(),...observations.snapshot()},true);return true;
     }
     if(path==='/api/admin/pricing/cny-estimate'){
       const scope=await authorizeAdmin(req);
@@ -548,7 +556,7 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
     }
     const controller=new AbortController();active.add(controller);members.set(member.id,(members.get(member.id)||0)+1);stage.emit('lease',{lease:'member',action:'acquire'});const observeCancel=()=>stage.emit('cancel');controller.signal.addEventListener('abort',observeCancel,{once:true});
     const close=()=>{if(!res.writableEnded)controller.abort();};res.on('close',close);
-    let dispatchedEffort,route,output,ticket,releasePreparation,releaseExecution,releaseRouteOwner,requestId,routedAccount,contextReplayable=false,contextComplete=false,continuedFromTranscript=false,accountTracked=false,capture,requestContext,batch=[],batchBytes=0,flushTimer,recordFailed=false,recordFailureReason=null,recordStarted=false,settlementAttempted=false,dispatched=false,extraBoundary,consumption,attemptIndex=-1,attemptPersistence=Promise.resolve(),upstreamEventSeen=false,currentDispatched=false,actualConsumptionSource=null,actualFallback=false,currentReliable=false,consumptionSelection;
+    let leaveQueue,dispatchedEffort,route,output,ticket,releasePreparation,releaseExecution,releaseRouteOwner,requestId,routedAccount,contextReplayable=false,contextComplete=false,continuedFromTranscript=false,accountTracked=false,capture,requestContext,batch=[],batchBytes=0,flushTimer,recordFailed=false,recordFailureReason=null,recordStarted=false,settlementAttempted=false,dispatched=false,extraBoundary,consumption,attemptIndex=-1,attemptPersistence=Promise.resolve(),upstreamEventSeen=false,currentDispatched=false,actualConsumptionSource=null,actualFallback=false,currentReliable=false,consumptionSelection;
     const consumptionAttempts=[],upstreamHttp=[];
     const record=operation=>{try{return operation();}catch{capture=undefined;recordFailed=true;recordFailureReason??='capture_failed';return undefined;}};
     let partialRecorded=false,bodyReceipt;
@@ -672,7 +680,7 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
         }
       }
       const policyInput=jsonPath?payload:responseModelPolicyInput(payload);
-      const imageViaResponses=!!responsesImagePayload(jsonPath,payload);
+      const apiImageCompatible=!!jsonPath&&apiImageShape(payload);
       const inferencePolicy=jsonPath||nativeMessages?undefined:{protocol:'responses',payload};
       const initialBound=!jsonPath&&!nativeMessages?responsesTokenBound(payload):null;
       if(identified.session)await ticket.bind(identified.session.id);
@@ -723,7 +731,15 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
         const demandBound=jsonPath?null:nativeMessages?messagesBound:initialBound;
         const apiBudgetDemand=supportsBudget?
           path.endsWith('/count_tokens')?0n:await store.apiKeySpendBound(payload.model,clock(),demandBound):undefined;
-        const routingOptions={quality:nativeMessages||jsonPath||standby||testAdmin?undefined:quality,preparing,continuation,retryApi:standby?.retryApi,nativeMessages,imageViaResponses,protocol:jsonPath?'images':'responses',scope,routeWait:routeAdmissionWait,modelSupported,apiBudgetDemand,capacity};
+        let simulatedPool;
+        const monitor=nativeMessages||jsonPath||standby||testAdmin?undefined:{
+          adjust(...args){
+            const pool=quality.adjust(...args);
+            simulatedPool=pool;
+            return pool;
+          }
+        };
+        const routingOptions={quality:monitor,preparing,continuation,retryApi:standby?.retryApi,nativeMessages,apiImageCompatible,protocol:jsonPath?'images':'responses',scope,routeWait:routeAdmissionWait,modelSupported,apiBudgetDemand,capacity};
         const route=await (consumptionRouting?consumptionRouting.resolve(current,payload,req.headers,routingOptions):resolveRoute(current,payload,req.headers,routingOptions));
         if(standby&&(route?.account?.auth_mode!==(standby.retryApi?'openai_api':'subscription')||route.account.id===standby.accountId||route.session.id!==standby.sessionId))throw standby.error;
         if(!route?.session?.id||!route?.account?.id)throw new AppError(503,'会话路由未准备好','session_account_unavailable');
@@ -751,7 +767,8 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
         const handoffInput=!retainedReasoning&&(useTranscript||contextReplayable)?'replayable':'opaque';
         // Replay is an outbound transformation. Once a binding is selected,
         // its history marker must not reject input accepted by the protocol.
-        if(jsonPath&&account.auth_mode==='openai_api'&&!(imageViaResponses&&supportsResponsesImageAccount(account)))throw new AppError(400,'官方Key接入暂仅支持Responses会话','unsupported_api_route');
+        const imagePlan=jsonPath&&account.auth_mode==='openai_api'?imageApiPlan(account,payload):null;
+        if(jsonPath&&account.auth_mode==='openai_api'&&!imagePlan)throw new AppError(400,'当前 API Key 不支持该图片请求','unsupported_api_route');
         stage.emit('admission-attempt');releaseExecution=execution.acquire({memberId:current.id,accountId:account.id,identity:executionIdentity(account)});if(releaseExecution){stage.emit('lease',{lease:'execution',action:'acquire'});stage.emit('admission-granted');}if(!releaseExecution)throw new AppError(429,'账号执行容量已满，请稍后重试','inference_capacity_busy');
         if(modelSupported&&!modelSupported(account))throw new AppError(409,'绑定账号的模型资格无法确认，请选择可用模型或新建会话','account_model_unavailable');
         const nativePricing=nativeMessages&&!path.endsWith('/count_tokens')?
@@ -774,9 +791,16 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
         await store.run('UPDATE harbor.accounts SET last_used=$1 WHERE id=$2',clock(),account.id);
         const extraAdmission={...await extraRuntime.admit({requestId,account,model:payload.model,protocol:jsonPath?'images':'responses',scope}),fixed:!!identified.fixed||route.apiVerification===true};
         await quotaSubjects.admit(requestId,account,{mode:extraAdmission.mode});
-        receipt.callbackCompleted=true;return {requestId,account,session,extraAdmission,scope,nativePricing,useTranscript,retainedReasoning,deferredWeight:route.deferredWeight,outageTranscript,
+        receipt.callbackCompleted=true;return {requestId,account,session,extraAdmission,imagePlan,scope,nativePricing,simulatedPool,useTranscript,retainedReasoning,deferredWeight:route.deferredWeight,outageTranscript,
           continuation,rememberedRequestId,checkpointInput:(clientHistory&&!normalizedTranscript?null:outageTranscript??continuation??(!identified.session&&!jsonPath&&!nativeMessages?clientVisibleTranscript(payload):null))?.input,...(route.consumption?{consumption:route.consumption}:{})};
       },{routingTimingStage:'admission'}),{signal:controller.signal,inTransaction:()=>!!store.context.getStore()});
+      if(!jsonPath&&!nativeMessages&&!testAdmin){
+        if(route.simulatedPool){
+          if(!identified.session)observeSafely(()=>observations.compare(route.simulatedPool,route.account,payload.model));
+          delete route.simulatedPool;
+        }
+        leaveQueue=observations.queued(route.account.id);
+      }
       receipt.timing?.preDispatch('admissionEnd');
       if(route.useTranscript){contextReplayable=!route.retainedReasoning;res.setHeader('x-harbor-continuity','visible-transcript');}
       requestId=route.requestId;consumption=route.consumption;if(consumption?.schemaAvailable)sourceHeaders();if(receipt.nested)receipt.publish('source-unavailable');else receipt.publish('accepted',{accepted:true,recordingExpected:captureEnabled});routedAccount=route.account;accounts.set(routedAccount.id,(accounts.get(routedAccount.id)||0)+1);accountTracked=true;
@@ -791,11 +815,15 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
           }
           if(account.auth_mode==='openai_api'&&!path.endsWith('/count_tokens'))await assertApiKeyBudgetDispatch(store,account.id,requestId);
           if(account.auth_mode==='openai_api'){const latestPolicy=route.consumption?.schemaAvailable?await consumptionPolicies.read(member.key_id,{memberId:member.id,lock:true}):{consumption_policy:'inherit'};if(jsonPath&&latestPolicy.consumption_policy==='subscription_only')throw new AppError(409,'当前员工 Key 仅允许使用订阅','consumption_source_conflict');await createPostgresApiAccountScope(store,{clock}).assertAccount(account,{scope:store.companyPoolPolicy&&route.account.department_id===store.companyPoolPolicy.companyScope.department_id?store.companyPoolPolicy.companyScope:route.scope,policy:latestPolicy.consumption_policy});}const current=await store.get("SELECT * FROM harbor.sessions WHERE id=$1 FOR SHARE",request.session_id);
-          if(account.auth_mode==='openai_api'&&isProvenFileReason(current?.protected_file_reason)&&!(imageViaResponses&&current.protected_file_reason==='subscription_image_route')&&(await readFilePolicy(store)).protect_files)
-            throw new AppError(409,'此会话已受保护，请使用内部订阅','protected_file_requires_subscription');
+          if(account.auth_mode==='openai_api'&&(jsonPath||isProvenFileReason(current?.protected_file_reason))){
+            const policy=await readFilePolicy(store);
+            if(policy.protect_files&&(isProvenFileReason(current?.protected_file_reason)||protectedFileReason(payload,policy.file_types)))
+              throw new AppError(409,'此会话已受保护，请使用内部订阅','protected_file_requires_subscription');
+          }
           if(account.id!==route.account.id||account.route_epoch!==route.account.route_epoch||!current||current.id!==route.session.id||current.member_id!==member.id||!current.enabled||current.protocol!=='responses'||current.account_id!==account.id||current.route_version!==request.route_version)throw new AppError(409,'会话或账号身份已变化，请重新请求','session_route_conflict');if(jsonPath&&account.auth_mode==='openai_api'){
             const imageAccount=await store.get('SELECT auth_mode,external_api_base_url,platform_config,platform_models FROM harbor.accounts WHERE id=$1',account.id);
-            if(!imageViaResponses||!supportsResponsesImageAccount(imageAccount))throw new AppError(400,'当前 API Key 暂不支持该图片请求','unsupported_api_route');
+            const fresh=imageApiPlan(imageAccount,payload);
+            if(!fresh||fresh.mode!==route.imagePlan?.mode||fresh.endpoint!==route.imagePlan?.endpoint)throw new AppError(400,'当前 API Key 暂不支持该图片请求','unsupported_api_route');
           }ensureConnected();},
         quotaSubjectOptions
       });
@@ -815,16 +843,26 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
       }
       receipt.timing?.preDispatch('captureReady');
       const reasoningOutput=new Set();
-      let streamedCheckpoint;
+      let streamedCheckpoint,attemptObservation,sentPayload;
+      let recoveryStream;
       const dispatch=async()=>{
         attemptIndex=-1;upstreamEventSeen=false;currentDispatched=false;currentReliable=false;
         reasoningOutput.clear();
+        attemptObservation=sentPayload=undefined;
         streamedCheckpoint=original.stream&&route.checkpointInput&&!jsonPath&&!nativeMessages?createStreamCheckpoint():null;
         const transport=nativeMessages?messagesTransport:await transportForAccount(route.account);
         ensureConnected();if(jsonPath&&typeof transport.runJson!=='function')throw Object.assign(new AppError(503,'上游JSON通道尚未配置','upstream_configuration'),{usageKnown:true});
         const reliable=isResponsesDispatchSource(transport);
-        const transcript=route.retainedReasoning?clientVisibleTranscript(payload,{retainedReasoning:route.retainedReasoning})??visibleTranscript:visibleTranscript;
-        let outbound={...(route.outageTranscript??(route.useTranscript?transcript:payload))};currentReliable=reliable;
+        const monitor=reliable&&!jsonPath&&!nativeMessages&&!testAdmin;
+        recoveryStream=monitor?recovery.stream():null;
+        const replay=monitor&&!standby&&!route.outageTranscript&&!route.session.handoff_requires_replay?
+          observeSafely(()=>recovery.prepare(route,member,payload)):undefined;
+        const prepared=replay?.payload??payload;
+        const retainedReasoning=new Set(route.retainedReasoning);
+        if(replay?.restored)for(const item of replay.items)retainedReasoning.add(item);
+        const transcript=route.useTranscript&&(retainedReasoning.size||replay?.removed)?
+          clientVisibleTranscript(prepared,{retainedReasoning})??visibleTranscript:visibleTranscript;
+        let outbound={...(route.outageTranscript??(route.useTranscript?transcript:prepared))};currentReliable=reliable;
         if(inferencePolicy&&store.departmentModelAccess){
           outbound=await store.departmentModelAccess.prepareResponses(route.scope?.department_id,outbound);
           inferencePolicy.payload=outbound;inferencePolicy.dispatch=true;
@@ -832,12 +870,18 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
         dispatchedEffort=outbound.reasoning?.effort;
         continuedFromTranscript=Boolean(route.session.handoff_requires_replay&&route.useTranscript&&Array.isArray(outbound.input));
         if(!jsonPath||payload.prompt_cache_key!==undefined)outbound.prompt_cache_key=route.session.upstream_thread||route.session.id;
+        if(monitor)sentPayload=outbound;
         return extraBoundary.run(async({beforeDispatch,onDispatch})=>{
           if(!reliable)noteDispatch(route.account,{confirmed:false});
-          return (jsonPath?transport.runJson:transport.run).call(transport,{path:nativeMessages?path.slice(3):jsonPath,binary:codexBinary,home:route.account.auth_mode==='openai_api'?route.account.id:route.account.home,payload:nativeMessages?original:outbound,sessionId:route.session.upstream_thread||route.session.id,signal:controller.signal,protocolHeaders:req.headers,collectOutput:!original.stream,output,timing:receipt.timing,
-            beforeDispatch,onDispatch:()=>{receipt.queueObservation?.dispatch();receipt.timing?.dispatch();onDispatch();noteDispatch(route.account);},
+          return (jsonPath?transport.runJson:transport.run).call(transport,{path:nativeMessages?path.slice(3):jsonPath,binary:codexBinary,home:route.account.auth_mode==='openai_api'?route.account.id:route.account.home,imagePlan:route.imagePlan,payload:nativeMessages?original:outbound,sessionId:route.session.upstream_thread||route.session.id,signal:controller.signal,protocolHeaders:req.headers,collectOutput:!original.stream,output,timing:receipt.timing,
+            beforeDispatch,onDispatch:()=>{receipt.queueObservation?.dispatch();receipt.timing?.dispatch();onDispatch();noteDispatch(route.account);
+              leaveQueue?.();
+              if(monitor)attemptObservation=observeSafely(()=>observations.start(route.account,original,outbound,replay));
+            },
             onEvent:async event=>{
+              if(attemptObservation)observeSafely(()=>attemptObservation.event(event));
               streamedCheckpoint?.observe(event);
+              if(recoveryStream&&event.type==='response.output_item.done')observeSafely(()=>recoveryStream.observe(event));
               if(reliable&&original.stream&&route.session.upstream_thread&&event.type==='response.output_item.done')
                 reasoningEvidence.capture(reasoningOutput,event.item);
               upstreamEventSeen=true;if(consumption?.schemaAvailable){actualConsumptionSource=consumptionSource(route.account);actualFallback=consumptionAttempts.length>1&&actualConsumptionSource==='subscription';}sourceHeaders();const contentToken=receipt.timing?.upstreamEvent(event);if(!replayableResponsesEvent(event))contextReplayable=false;if(event.type==='response.completed')contextComplete=true;record(()=>capture?.event(event));if(!jsonPath&&original.stream)await sse(res,event,controller.signal,route.session.id,output,receipt.timing,contentToken);else receipt.timing?.bufferContent(contentToken);}});
@@ -846,11 +890,14 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
       let result;
       for(;;){
         const observeUpstream=value=>{
+          if(attemptObservation)observeSafely(()=>attemptObservation.finish(value));
           if(value.upstreamHttpStatus!==undefined)upstreamHttp.push({status:value.upstreamHttpStatus,account_id:route.account.id,request_id:value.upstreamRequestId});
         };
         try{result=await dispatch();observeUpstream(result);break;}
         catch(error){
           observeUpstream(error);
+          if(sentPayload&&currentDispatched&&!upstreamEventSeen&&!controller.signal.aborted)
+            observeSafely(()=>recovery.reject(route,member,sentPayload,error));
           if(error.code==='upstream_overloaded'&&currentReliable&&currentDispatched)
             consumptionRouting?.noteOverload?.(route.account,payload.model);
           finishAttempt(error,{failed:true});
@@ -866,7 +913,7 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
           // standby, re-admit only after the first rejection is durably settled.
           const rejected=consumptionAttempts[0];
           if(!standby&&!testAdmin&&!jsonPath&&!nativeMessages&&!route.extraAdmission.fixed&&
-             consumptionRouting?.supportsApiStandby&&consumption?.schemaAvailable&&!imageViaResponses&&
+             consumptionRouting?.supportsApiStandby&&consumption?.schemaAvailable&&
              consumption.consumption_policy==='inherit'&&route.account.auth_mode==='openai_api'&&
              currentReliable&&currentDispatched&&!upstreamEventSeen&&!res.headersSent&&!controller.signal.aborted&&
              isTrustedApiQuotaRejection(error)&&consumptionAttempts.length===1&&rejected.usage_known&&
@@ -973,6 +1020,15 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
           res.setHeader('X-Harbor-Session',route.session.id);
           await writeOutput(res,result.response,{output,signal:controller.signal,timing:receipt.timing,contentToken:receipt.timing?.bufferedContentToken(result.response)??(result.timingTerminalObserved?result.timingTerminalToken:undefined),headers:{'Content-Type':'application/json; charset=utf-8'}});
         }
+        if(settled&&sentPayload&&currentDispatched&&result.terminal?.type==='response.completed'&&
+           result.response?.status==='completed'&&!controller.signal.aborted&&!res.destroyed)
+          observeSafely(()=>{
+            // The client JSON may collapse gaps and duplicate indices. Only the raw
+            // terminal output or indexed done events can establish adjacency.
+            const items=result.terminal.response?.output;
+            if(items?.length)recovery.confirm(route,member,payload.model,items);
+            else recoveryStream?.confirm(route,member,payload.model);
+          });
         if(!jsonPath&&route.session.upstream_thread&&currentReliable&&currentDispatched&&
           result.terminal?.type==='response.completed'&&result.response?.status==='completed'&&!controller.signal.aborted&&!res.destroyed){
           if(Array.isArray(result.response.output)){
@@ -1018,6 +1074,7 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
       if(flushTimer)clearInterval(flushTimer);
       if(!bodyReceipt&&recordStarted&&!await confirmRecording(buffer,requestId,true)){recordFailed=true;recordFailureReason??='capture_failed';}
       await markPartialRecording();
+      leaveQueue?.();
       if(accountTracked){const n=accounts.get(routedAccount.id)-1;if(n)accounts.set(routedAccount.id,n);else accounts.delete(routedAccount.id);void chat?.wake();}
       if(releaseExecution){releaseExecution();stage.emit('lease',{lease:'execution',action:'release'});}else stage.emit('lease',{lease:'execution',action:'not-acquired'});output?.close();if(output)stage.emit('lease',{lease:'output',action:'release'});res.off('close',close);controller.signal.removeEventListener('abort',observeCancel);active.delete(controller);const count=members.get(member.id)-1;if(count)members.set(member.id,count);else members.delete(member.id);stage.emit('lease',{lease:'member',action:'release'});ticket?.close();
      }finally{releaseRouteOwner?.();}
@@ -1067,5 +1124,5 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
     }
   };
   return {runManagementCost:costQueryQueue.run,
-    handle,takeExecutionWindow:execution.takeWindow,companyPoolCoverage:clientCatalog.companyPoolCoverage,initialOverview:({signal,scope}={})=>readAdminState(stateQuery(new URLSearchParams('view=overview&people=none')),{signal,scope}),stageObserverStatus:()=>({handler:stages.status(),requestBodies:requestBodies.stageObserverStatus?.()??{enabled:false},preparation:preparation.stageObserverStatus(),handoff:sessionHandoffs.stageObserverStatus()}),recordingBackend:recordingJobs,preparation,sessionHandoffs,handoffAdmin,deviceAccess,recoverHandoffs:handoffAdmin.recover,status:()=>({consumptionRouting:{configured:!!consumptionRouting,sourceAccounts:typeof sourceAccounts==='function'},streamTiming:{...timingPersistence},clientCatalog:clientCatalog.status(),recordingAdmin:recordingAdmin?.status()??null,typeStatistics:typeStatisticsAdmin.status(),handoffAdmin:handoffAdmin.status(),sessionHandoffs:sessionHandoffs.status(),outputBuffers:outputBudget.status(),execution:execution.status(),requestBodies:requestBodies.status(),active:active.size,preparing:[...preparing.values()].reduce((sum,n)=>sum+n,0),routingPreparation:preparation.status(),queries:queries.status(),separateQueryQueues:{page:pageQueries.status(),control:controlQueryQueue.status(),client:clientQueryQueue.status(),cost:costQueryQueue.status()},chat:chat?.status()??null,meteringRecovery:meteringRecovery.status(),stopping}),closeRecording:options=>recordingAdmin?.close(options),tickPricing:async()=>{await Promise.allSettled([pricingAdmin.tick(),refreshCapabilities()]);},closeQueries:async()=>{continuationWindow.close();await pricingAdmin.close();return Promise.all([adminJsonCompression.close(),typeStatisticsAdmin.close(),recordingAdmin?.close(),clientCatalog.close(),handoffAdmin.close(),queries.close(),...(pageQueries===queries?[]:[pageQueries.close()]),states.close(),...(controlStates===states?[]:[controlStates.close()]),...(costQueryQueue===queryQueue?[]:[costQueryQueue.close()]),...(clientQueryQueue===queryQueue?[]:[clientQueryQueue.close()])]);},drain:()=>{stopping=true;void pricingAdmin.close().catch(()=>{});clientCatalog.stop();handoffAdmin.stop();chat?.drain();},abort:()=>{stopping=true;void pricingAdmin.close().catch(()=>{});void recordingAdmin?.close({force:true,timeoutMs:0});clientCatalog.stop();handoffAdmin.stop();chat?.drain();for(const controller of active)controller.abort(new AppError(503,'服务排空超时或实例失去所有权','service_shutdown'));}};
+    handle,takeExecutionWindow:execution.takeWindow,companyPoolCoverage:clientCatalog.companyPoolCoverage,initialOverview:({signal,scope}={})=>readAdminState(stateQuery(new URLSearchParams('view=overview&people=none')),{signal,scope}),stageObserverStatus:()=>({handler:stages.status(),requestBodies:requestBodies.stageObserverStatus?.()??{enabled:false},preparation:preparation.stageObserverStatus(),handoff:sessionHandoffs.stageObserverStatus()}),recordingBackend:recordingJobs,preparation,sessionHandoffs,handoffAdmin,deviceAccess,recoverHandoffs:handoffAdmin.recover,status:()=>({consumptionRouting:{configured:!!consumptionRouting,sourceAccounts:typeof sourceAccounts==='function'},streamTiming:{...timingPersistence},clientCatalog:clientCatalog.status(),recordingAdmin:recordingAdmin?.status()??null,typeStatistics:typeStatisticsAdmin.status(),handoffAdmin:handoffAdmin.status(),sessionHandoffs:sessionHandoffs.status(),outputBuffers:outputBudget.status(),execution:execution.status(),requestBodies:requestBodies.status(),active:active.size,preparing:[...preparing.values()].reduce((sum,n)=>sum+n,0),routingPreparation:preparation.status(),queries:queries.status(),separateQueryQueues:{page:pageQueries.status(),control:controlQueryQueue.status(),client:clientQueryQueue.status(),cost:costQueryQueue.status()},chat:chat?.status()??null,meteringRecovery:meteringRecovery.status(),stopping}),closeRecording:options=>recordingAdmin?.close(options),tickPricing:async()=>{await Promise.allSettled([pricingAdmin.tick(),refreshCapabilities()]);},closeQueries:async()=>{continuationWindow.close();recovery.clear();await pricingAdmin.close();return Promise.all([adminJsonCompression.close(),typeStatisticsAdmin.close(),recordingAdmin?.close(),clientCatalog.close(),handoffAdmin.close(),queries.close(),...(pageQueries===queries?[]:[pageQueries.close()]),states.close(),...(controlStates===states?[]:[controlStates.close()]),...(costQueryQueue===queryQueue?[]:[costQueryQueue.close()]),...(clientQueryQueue===queryQueue?[]:[clientQueryQueue.close()])]);},drain:()=>{stopping=true;void pricingAdmin.close().catch(()=>{});clientCatalog.stop();handoffAdmin.stop();chat?.drain();},abort:()=>{stopping=true;void pricingAdmin.close().catch(()=>{});void recordingAdmin?.close({force:true,timeoutMs:0});clientCatalog.stop();handoffAdmin.stop();chat?.drain();for(const controller of active)controller.abort(new AppError(503,'服务排空超时或实例失去所有权','service_shutdown'));}};
 }

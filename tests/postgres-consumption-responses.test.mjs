@@ -90,10 +90,10 @@ async function fixture(t,{second=false,initial=50,api=true,recording=false,admin
    state.catalogCalls.push(api?(req.headers.authorization==='Bearer synthetic-api'?apiId:state.alternateApi):req.headers['chatgpt-account-id']);
    res.setHeader('content-type','application/json');
    res.end(JSON.stringify(api?{data:state.apiCatalog??[{id:model},{id:'private-model'}]}:{models:state.subscriptionCatalog?.(req.headers['chatgpt-account-id'])??[{slug:model},{slug:'company-model'}]}));return;
-  }const chunks=[];for await(const chunk of req)chunks.push(chunk);calls.push({account_id:req.headers['chatgpt-account-id']||(req.headers.authorization==='Bearer synthetic-api'?apiId:req.headers.authorization==='Bearer synthetic-api-next'?state.alternateApi:'unknown'),path:req.url,payload:JSON.parse(Buffer.concat(chunks))});if(state.imageFixture&&(req.url.endsWith('/images/generations')||calls.at(-1).payload.tools?.[0]?.type==='image_generation')){
+  }const chunks=[];for await(const chunk of req)chunks.push(chunk);calls.push({account_id:req.headers['chatgpt-account-id']||(req.headers.authorization==='Bearer synthetic-api'?apiId:req.headers.authorization==='Bearer synthetic-api-next'?state.alternateApi:'unknown'),path:req.url,payload:JSON.parse(Buffer.concat(chunks))});if(state.imageFixture&&(req.url.endsWith('/images/generations')||req.url.endsWith('/images/edits')||calls.at(-1).payload.tools?.[0]?.type==='image_generation')){
    res.setHeader('content-type','application/json');
    const external=calls.at(-1).payload.tools?.[0]?.type==='image_generation';
-   res.end(JSON.stringify(external?{status:'completed',model:'gpt-6.2-sol',created_at:123,tools:[{type:'image_generation',model:'gpt-image-2-codex'}],output:[{type:'image_generation_call',status:'completed',result:'eA=='}],usage:{input_tokens:50,output_tokens:64}}:{data:[{b64_json:'eA=='}],usage:{input_tokens:13,output_tokens:10}}));return;
+   res.end(JSON.stringify(external?{status:'completed',model:'gpt-6.2-sol',created_at:123,tools:[{type:'image_generation',model:'gpt-image-2-codex'}],output:[{type:'image_generation_call',status:'completed',result:'eA=='}],usage:{input_tokens:50,output_tokens:64}}:{data:Array.from({length:calls.at(-1).payload.n??1},()=>({b64_json:'eA=='})),usage:{input_tokens:13,output_tokens:10}}));return;
   }if(req.url.startsWith('/v1/messages')){
     await state.messagesReply(req,res,calls.at(-1).payload);return;
   }if(req.headers.authorization==='Bearer synthetic-api'&&state.apiGate)await state.apiGate.promise;if(req.headers.authorization==='Bearer synthetic-api'&&state.apiEvents){res.writeHead(200,{'Content-Type':'text/event-stream'});res.end(state.apiEvents.map(event=>'data: '+JSON.stringify(event)+'\n\n').join(''));return;}if(state.rejectedSubscription?.id===calls.at(-1).account_id){res.writeHead(state.rejectedSubscription.status,{'Content-Type':'application/json'});res.end(JSON.stringify({error:{code:state.rejectedSubscription.code},...state.rejectedSubscription.facts}));return;}if(!['Bearer synthetic-api','Bearer synthetic-api-next'].includes(req.headers.authorization)&&state.subscriptionQuotaDenied){res.writeHead(429,{'Content-Type':'application/json'});res.end(JSON.stringify({error:{code:'usage_limit_reached'}}));return;}if(req.headers.authorization==='Bearer synthetic-api-next'&&state.alternateApiStatus){res.writeHead(state.alternateApiStatus,{'Content-Type':'application/json'});res.end(JSON.stringify({error:{code:'insufficient_quota'}}));return;}if(req.headers.authorization==='Bearer synthetic-api'&&state.apiStatus){res.writeHead(state.apiStatus,{'Content-Type':'application/json'});res.end(JSON.stringify({error:{code:state.apiCode},...state.apiErrorFacts}));return;}if(state.rejectEncrypted&&calls.at(-1).payload.input?.[0]?.type==='compaction'){res.writeHead(400,{'Content-Type':'application/json'});res.end(JSON.stringify({error:{code:'invalid_encrypted_content'}}));return;}if(state.sourceGate)await state.sourceGate.promise;if(state.disconnect){res.writeHead(200,{'Content-Type':'text/event-stream'});res.write('data: '+JSON.stringify({type:'response.output_text.delta',item_id:'message',output_index:0,delta:'合成片段'})+'\n\n');setImmediate(()=>res.destroy());return;}if(req.url.includes('images')){res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({model,data:[{b64_json:'c3ludGhldGlj'}],usage:{input_tokens:1000,output_tokens:200,input_tokens_details:{cached_tokens:100}}}));return;}const response={id:'synthetic-response',status:'completed',model,output:[{id:'message',type:'message',content:[{type:'output_text',text:state.answer?.(calls.at(-1))??'合成完成'}]}],usage:{input_tokens:1000,output_tokens:200,input_tokens_details:{cached_tokens:100}}};if(state.omitUsage)delete response.usage;response.output.push(...(state.extraOutput??[]));
@@ -103,7 +103,7 @@ async function fixture(t,{second=false,initial=50,api=true,recording=false,admin
    res.writeHead(200,{'Content-Type':'text/event-stream'});res.end(events.map(e=>'data: '+JSON.stringify(e)+'\n\n').join(''));return;
   }
   res.writeHead(200,{'Content-Type':'text/event-stream'});res.end((state.terminalOnly?'':'data: '+JSON.stringify({type:'response.output_text.delta',item_id:'message',output_index:0,delta:'合成完成'})+'\n\n')+'data: '+JSON.stringify({type:'response.completed',response})+'\n\n'+(state.trailingEvent?'data: '+JSON.stringify(state.trailingEvent)+'\n\n':''));})().catch(()=>res.destroy());});await new Promise(resolve=>upstream.listen(0,'127.0.0.1',resolve));const upstreamOrigin='http://127.0.0.1:'+upstream.address().port;
- const transport=apiMode=>createResponsesTransport({apiKeyMode:apiMode,credentials:async(_binary,home)=>{if(state.credentialGate){state.credentialsEntered?.resolve();await state.credentialGate.promise;}if(!apiMode&&state.subscriptionGate)await state.subscriptionGate.promise;if(!apiMode&&state.subCredentialError)throw new AppError(503,'synthetic credential failure','upstream_authentication');return {token:apiMode?(home===state.alternateApi?'synthetic-api-next':'synthetic-api'):'synthetic-subscription',accountId:home,...(apiMode&&(state.imageFixture||state.apiCatalog)?{baseUrl:'https://api.aiwelink.cc/v1'}:{})};},version:async()=>'0.160.1',fetchImpl:(url,options)=>fetch(upstreamOrigin+new URL(url).pathname,options)}),subscription=transport(false),apiTransport=transport(true);
+ const transport=apiMode=>createResponsesTransport({apiKeyMode:apiMode,credentials:async(_binary,home)=>{if(state.credentialGate){state.credentialsEntered?.resolve();await state.credentialGate.promise;}if(!apiMode&&state.subscriptionGate)await state.subscriptionGate.promise;if(!apiMode&&state.subCredentialError)throw new AppError(503,'synthetic credential failure','upstream_authentication');return {token:apiMode?(home===state.alternateApi?'synthetic-api-next':'synthetic-api'):'synthetic-subscription',accountId:home,...(apiMode&&(state.imageFixture||state.apiCatalog)?{baseUrl:state.imageBase===undefined?'https://api.aiwelink.cc/v1':state.imageBase}:{})};},version:async()=>'0.160.1',fetchImpl:(url,options)=>fetch(upstreamOrigin+new URL(url).pathname,options)}),subscription=transport(false),apiTransport=transport(true);
  const adminIdentity=createDepartmentScopeIssuer().superAdmin({credentialId:'synthetic-http-confirmation-admin',credentialVersion:0}); const recordings=new RecordingStore(store,{encryptionKey:key});buffer=await RecordingBuffer.create(recordings,{directory:join(root,'recording'),flushMs:10000});metering=await MeteringRecovery.create(store,{encryptionKey:key,directory:join(root,'metering'),flushMs:10000});handler=createPostgresResponsesHandler({store,companyMode:testRouting,...(testRouting?{adminContext:async req=>{if(req.headers.cookie==='synthetic-team')return createDepartmentScopeIssuer().departmentAdmin({departmentId:defaultDepartmentId,credentialId:'synthetic-team',credentialVersion:0});if(req.headers.cookie!=='synthetic-admin')throw new AppError(401,'synthetic admin required','admin_required');return adminIdentity;},revalidateAdminScope:async()=>adminIdentity}:{}),keyEncryptionKey:key,recordings,buffer,meteringRecovery:metering,extraRuntime,messagesTransport:createAnthropicMessagesTransport({
   credentials:async home=>{assert.equal(home,state.messagesAccount??apiId);return {token:'synthetic-api',baseUrl:'https://synthetic.example/v1'};},
   fetchImpl:(url,options)=>fetch(upstreamOrigin+new URL(url).pathname,options)
@@ -2355,7 +2355,7 @@ test('image generation uses a compatible Responses tool when subscriptions run o
  assert.equal(request.account_id,f.apiId);assert.ok(request.usage_unknown);
  const before=f.calls.length;
  assert.equal((await send('/v1/images/edits',{images:[{image_url:'data:image/png;base64,eA=='}]})).status,503);
- assert.equal((await send('/v1/images/generations',{n:2})).status,503);
+ assert.equal((await send('/v1/images/generations',{n:2})).status,503); // protected reference persists on this thread
  assert.equal((await send('/v1/images/generations',{prompt:'# Files mentioned by the user:\n## protected.pdf: /private/protected.pdf\n## My request:\nDraw.'},randomUUID())).status,503);
  assert.equal(f.calls.length,before);
  await f.store.run("UPDATE harbor.accounts SET route_block=NULL WHERE id=$1",f.accountId);
@@ -2601,4 +2601,223 @@ test('quality cooldown selects another eligible subscription only for new sessio
    quality.observe({id,auth_mode:'subscription'},model,'high',{status:'completed',usage:{output_tokens:5000,output_tokens_details:{reasoning_tokens:n}}});
  assert.equal((await resolve(thread)).account.id,first.account.id);
  for(let i=0;i<4;i++)assert.equal((await resolve(randomUUID())).account.id,other);
+});
+
+test('Responses request fields survive both protocols, load simulation leaves bindings and usage intact',integration,async t=>{
+ const f=await fixture(t,{testRouting:true,second:true,api:false,policy:'subscription_only'});
+ const extra={reasoning:{effort:'high',summary:'auto'},include:['reasoning.encrypted_content'],
+   tools:[{type:'function',name:'synthetic',parameters:{type:'object'}}],future_option:{secret:'synthetic-value'}};
+ const first=await f.send({extra});
+ assert.equal(first.status,200);
+ const second=await f.send({thread:first.thread,extra,stream:true});
+ assert.equal(second.status,200);assert.match(second.data,/response.completed/);
+ assert.equal(f.calls.length,2);
+ assert.equal(f.calls[0].account_id,f.calls[1].account_id);
+ for(const c of f.calls)for(const key in extra)assert.deepEqual(c.payload[key],extra[key]);
+ const report=await (await fetch(f.origin+'/api/admin/reasoning-quality',{headers:{cookie:'synthetic-admin'}})).json();
+ assert.equal(report.protocol.subscription.dispatches,2);
+ assert.equal(report.protocol.subscription.changed.stream,1);
+ assert.doesNotMatch(JSON.stringify(report),/synthetic-value|future_option/);
+ assert.equal(report.load_simulation.mode,'simulate');
+ assert.equal(report.load_simulation.compared,1);
+ assert.deepEqual(await f.store.all('SELECT input,output,cached,status FROM harbor.requests'),Array(2).fill({input:1000,output:200,cached:100,status:'ok'}));
+});
+
+test('Responses cache restores only same-route missing ciphertext and remembers precise HTTP rejection without retry',integration,async t=>{
+ const f=await fixture(t,{testRouting:true,fileRouting:true,policy:'api_only'});
+ const a={type:'reasoning',summary:[],id:'ra',encrypted_content:'cipher-a'};
+ const b={...a,id:'rb',encrypted_content:'cipher-b'};
+ const response={status:'completed',id:'resp_unique',model,output:[a,b],usage:{input_tokens:17,output_tokens:9}};
+ f.state.apiEvents=[{type:'response.completed',response}];
+ const first=await f.send({stream:true});assert.equal(first.status,200);
+ const input=[{role:'user',content:'hello'},{...a,encrypted_content:undefined},b,{role:'user',content:'continue'}];
+ const next={thread:first.thread,input};
+ f.state.apiEvents=null;f.state.apiStatus=400;f.state.apiCode='invalid_encrypted_content';
+ f.state.apiErrorFacts={error:{code:'invalid_encrypted_content',param:'input[1].encrypted_content'}};
+ const failed=await f.send(next);
+ assert.equal(failed.status,400);assert.equal(f.calls.length,2);
+ assert.deepEqual(f.calls.at(-1).payload.input[1],a);
+ f.state.apiStatus=0;
+ assert.equal((await f.send({...next,input:[input[0],a,b,input[3]]})).status,200);
+ assert.deepEqual(f.calls.at(-1).payload.input,[input[0],b,input[3]]);
+ assert.equal(f.calls.length,3);
+ const report=await (await fetch(f.origin+'/api/admin/reasoning-quality',{headers:{cookie:'synthetic-admin'}})).json();
+ assert.equal(report.protocol.openai_api.restored,1);
+ assert.equal(report.protocol.openai_api.invalid_removed,1);
+ assert.doesNotMatch(JSON.stringify(report),/cipher-a|cipher-b/);
+});
+
+test('Responses tool continuation recovers missing reasoning only on the original thread',integration,async t=>{
+ const f=await fixture(t,{testRouting:true,fileRouting:true,policy:'api_only'});
+ const a={type:'reasoning',summary:[],id:'ra',encrypted_content:'cipher-a'};
+ const call={type:'function_call',id:'fc_1',call_id:'call',name:'read',arguments:'{}'};
+ const result={type:'function_call_output',call_id:'call',output:'ok'};
+ const user={role:'user',content:'hello'};
+ f.state.apiEvents=[{type:'response.completed',response:{status:'completed',id:'resp_tool',model,output:[a,call],usage:{input_tokens:17,output_tokens:9}}}];
+ const first=await f.send();assert.equal(first.status,200);
+ f.state.apiEvents=null;f.state.apiStatus=0;
+ const input=[user,call,result];
+ assert.equal((await f.send({thread:first.thread,input})).status,200);
+ assert.deepEqual(f.calls.at(-1).payload.input,[user,a,call,result]);
+ assert.equal((await f.send({input})).status,200);
+ assert.deepEqual(f.calls.at(-1).payload.input,input);
+ assert.equal(f.calls.length,3);
+});
+
+test('Responses streamed tool continuation with metadata and empty terminal uses indexed done events',integration,async t=>{
+ const f=await fixture(t,{testRouting:true,fileRouting:true,policy:'api_only'});
+ const a={type:'reasoning',summary:[],id:'ra',encrypted_content:'cipher-a'};
+ const call={type:'function_call',id:'fc_1',call_id:'call',name:'read',arguments:'{}'};
+ const result={type:'function_call_output',call_id:'call',output:'ok'};
+ const user={role:'user',content:'hello',metadata:{source:'synthetic'}};
+ f.state.apiEvents=[a,call].map((item,output_index)=>({type:'response.output_item.done',output_index,item}));
+ f.state.apiEvents.push({type:'response.completed',response:{status:'completed',id:'resp_tool',model,output:[],usage:{input_tokens:17,output_tokens:9}}});
+ const first=await f.send({input:[user],stream:true});assert.equal(first.status,200);
+ assert.match(first.data,/response.completed/);
+ f.state.apiEvents=null;f.state.apiStatus=0;
+ const follow=async item=>{
+   assert.equal((await f.send({thread:first.thread,input:[user,item,result]})).status,200);
+   return f.calls.at(-1).payload.input;
+ };
+ assert.deepEqual(await follow(call),[user,a,call,result]);
+ const changed={...call,arguments:'{"x":1}'};
+ assert.deepEqual(await follow(changed),[user,changed,result]);
+ assert.equal(f.calls.length,3);
+});
+
+for(const stream of [false,true])test('Responses indexed recovery preserves client output and rejects gaps or duplicates, stream='+stream,integration,async t=>{
+ const f=await fixture(t,{testRouting:true,fileRouting:true,policy:'api_only'});
+ const user={role:'user',content:'hello',metadata:{source:'synthetic'}};
+ for(const order of ['01','10','011','02']){
+   const reasoning={type:'reasoning',summary:[],id:'rs_'+order,encrypted_content:'cipher-'+order};
+   const tool={type:'function_call',id:'fc_'+order,call_id:'b',name:'read',arguments:'{}'};
+   const other={...tool,id:'fc_other',call_id:'a'};
+   const result={type:'function_call_output',call_id:'b',output:'ok'};
+   const done=(output_index,item)=>({type:'response.output_item.done',output_index,item});
+   const events=[done(0,reasoning),done(order==='02'?2:1,tool)];
+   if(order==='10')events.reverse();
+   if(order==='02')events.splice(1,0,{type:'response.output_item.added',output_index:1,item:other});
+   if(order==='011')events.splice(1,0,done(1,other));
+   f.state.apiEvents=[...events,{type:'response.completed',response:{status:'completed',id:'resp_'+order,model,output:[],usage:{input_tokens:17,output_tokens:9}}}];
+   const first=await f.send({input:[user],stream});
+   assert.equal(first.status,200);
+   if(stream){
+     const frames=first.data.split('\n').filter(s=>s.startsWith('data:')&&!s.includes('[DONE]')).map(s=>JSON.parse(s.slice(5)));
+     assert.deepEqual(frames.filter(e=>e.type==='response.output_item.done').map(e=>[e.output_index,e.item]),events.filter(e=>e.type==='response.output_item.done').map(e=>[e.output_index,e.item]));
+     assert.deepEqual(frames.at(-1).response.output,[]);
+   }else assert.deepEqual(first.data.output,[reasoning,tool]);
+   f.state.apiEvents=null;f.state.apiStatus=0;
+   const input=[user,tool,result];
+   const next=await f.send({thread:first.thread,input,stream});
+   assert.equal(next.status,200);
+   assert.deepEqual(f.calls.at(-1).payload.input,['01','10'].includes(order)?[user,reasoning,tool,result]:input,order);
+ }
+ assert.equal(f.calls.length,8);
+});
+
+async function imageFixture(t,options={}){
+ const f=await fixture(t,{fileRouting:true,...options});f.state.imageFixture=true;f.state.apiStatus=0;
+ await f.store.run('UPDATE harbor.keys SET allowed_models=$1 WHERE id=$2',JSON.stringify([model,'gpt-image-2']),f.member.keyId);
+ await f.store.run('UPDATE harbor.accounts SET external_api_base_url=$1,platform_models=$2 WHERE id=$3','https://api.aiwelink.cc/v1',JSON.stringify(['gpt-6.2-sol','gpt-image-2',model]),f.apiId);
+ const {readFilePolicy,updateFilePolicy}=await import('../file-routing-settings.mjs');
+ f.files=async fields=>updateFilePolicy(f.store,{...await readFilePolicy(f.store),...fields},async()=>{});
+ f.images=[{image_url:'data:image/png;base64,eA=='},{image_url:'data:image/webp;base64,eQ=='}];
+ f.image=async(extra={},thread=randomUUID())=>{
+   const r=await fetch(f.origin+'/v1/images/'+(extra.images?'edits':'generations'),{method:'POST',headers:{authorization:'Bearer '+f.member.secret,'content-type':'application/json','thread-id':thread},body:JSON.stringify({model:'gpt-image-2',prompt:'draw',...extra})});
+   return {status:r.status,body:await r.json(),id:r.headers.get('x-harbor-request'),thread};
+ };
+ return f;
+}
+
+test('image API edit preserves every reference and option without billing the host model',integration,async t=>{
+ const f=await imageFixture(t,{initial:0,policy:'inherit'});
+ await f.files({protect_files:false});
+ const edit=await f.image({images:f.images,quality:'high',size:'1024x1024',background:'opaque'});
+ assert.equal(edit.status,200,JSON.stringify(edit.body));assert.equal(f.calls.length,1);
+ const sent=f.calls[0];assert.equal(sent.account_id,f.apiId);assert.equal(sent.path,'/v1/responses');
+ assert.deepEqual(sent.payload.input,[{role:'user',content:[{type:'input_text',text:'draw'},...f.images.map(image=>({type:'input_image',...image}))]}]);
+ assert.deepEqual(sent.payload.tools,[{type:'image_generation',model:'gpt-image-2',action:'edit',quality:'high',size:'1024x1024',background:'opaque'}]);
+ const row=await f.store.get('SELECT model,source_channel,usage_unknown FROM harbor.requests WHERE id=$1',edit.id);
+ assert.equal(row.model,'gpt-image-2');assert.equal(row.source_channel,'images/edits');assert.ok(row.usage_unknown);
+ await f.files({protect_files:true});
+ assert.equal((await f.image({},edit.thread)).body.error.code,'protected_subscription_unavailable');
+ assert.equal(f.calls.length,1);
+});
+
+test('image API preserves native batch generation and editing as one call per request',integration,async t=>{
+ const f=await imageFixture(t,{policy:'api_only'});
+ await f.files({file_types:['word','pdf']});
+ for(const extra of [{n:2},{n:2,images:f.images}]){
+   const reply=await f.image(extra);
+   assert.equal(reply.status,200,JSON.stringify(reply.body));assert.equal(reply.body.data.length,2);
+   assert.equal(f.calls.at(-1).path,extra.images?'/v1/images/edits':'/v1/images/generations');
+   assert.deepEqual(f.calls.at(-1).payload,{model:'gpt-image-2',prompt:'draw',...extra});
+ }
+ assert.equal(f.calls.length,2);
+});
+
+test('image API uses department preference and text-only generations do not protect later chat',integration,async t=>{
+ const f=await imageFixture(t,{dedicated:true});
+ await installApiKeyBudgets(f.store,(await f.store.get("SELECT current_user AS name")).name);
+ const issuer=createDepartmentScopeIssuer(),scope=issuer.forDepartment(issuer.superAdmin({credentialId:'image-test',credentialVersion:0}),defaultDepartmentId);
+ const policies=createPostgresConsumptionPolicy(f.store),prior=await policies.read(f.member.keyId);
+ await policies.set(f.member.keyId,{consumption_policy:'department_api_first',expected_consumption_policy_version:prior.consumption_policy_version},{scope});
+ const img=await f.image();
+ assert.equal(img.status,200,JSON.stringify(img.body));assert.equal(f.calls[0].account_id,f.apiId);
+ await f.store.run("UPDATE harbor.sessions SET protected_file_reason='subscription_image_route' WHERE id=(SELECT session_id FROM harbor.requests WHERE id=$1)",img.id);
+ const text=await f.send({thread:img.thread,input:'hello'});
+ assert.equal(text.status,200,JSON.stringify(text.data));assert.equal(f.calls[1].account_id,f.apiId);
+});
+
+test('image API rechecks protection before dispatch when protected types change',integration,async t=>{
+ const f=await imageFixture(t,{policy:'api_only'});
+ await f.files({file_types:['pdf']});
+ const gate=deferred(),entered=deferred();
+ f.state.credentialGate=gate;f.state.credentialsEntered=entered;
+ const pending=f.image({images:f.images});
+ try{
+   await Promise.race([entered.promise,pending.then(reply=>assert.fail(JSON.stringify(reply.body)))]);
+   await f.files({file_types:['pdf','image']});
+ }finally{gate.resolve();}
+ const denied=await pending;
+ assert.equal(denied.status,409);assert.equal(denied.body.error.code,'protected_file_requires_subscription');
+ assert.equal(f.calls.length,0);
+});
+
+for(const reason of ['pool','budget','catalog','protocol'])test('image API does not bypass '+reason,integration,async t=>{
+ const f=await imageFixture(t,{policy:'api_only',keysEnabled:reason!=='pool'});
+ if(reason==='budget'){
+   await installApiKeyBudgets(f.store,(await f.store.get('SELECT current_user AS name')).name);
+   await saveApiKeyBudget(f.store,f.apiId,'1.00');
+ }
+ if(reason==='catalog')await f.store.run("UPDATE harbor.accounts SET platform_models='[]' WHERE id=$1",f.apiId);
+ if(reason==='protocol')await f.store.run('UPDATE harbor.accounts SET platform_config=$1 WHERE id=$2',JSON.stringify({external_protocol:'messages',provider_family:'claude'}),f.apiId);
+ const denied=await f.image();
+ assert.equal(denied.status,503,JSON.stringify(denied.body));assert.equal(denied.body.error.code,'image_channel_unavailable');
+ assert.equal(f.calls.length,0);
+});
+
+test('image API preserves a real edit behind a legacy image-only marker',integration,async t=>{
+ const f=await imageFixture(t,{policy:'inherit'});
+ const edit=await f.image({images:f.images});
+ assert.equal(edit.status,200,JSON.stringify(edit.body));assert.equal(f.calls[0].account_id,f.accountId);
+ await f.store.run('DELETE FROM harbor.protected_client_threads WHERE member_id=$1',f.member.memberId);
+ await f.store.run("UPDATE harbor.sessions SET protected_file_reason='subscription_image_route' WHERE id=(SELECT session_id FROM harbor.requests WHERE id=$1)",edit.id);
+ await f.store.run("UPDATE harbor.accounts SET route_block='quota_exhausted' WHERE id=$1",f.accountId);
+ const next=await f.send({thread:edit.thread,input:'hello'});
+ assert.equal(next.status,503);assert.equal(next.data.error.code,'protected_subscription_unavailable');
+ assert.equal(f.calls.length,1);
+});
+
+test('image API native official Key and compatible external Key can use the same operation',integration,async t=>{
+ const f=await imageFixture(t,{policy:'api_first'});
+ for(const base of [null,'https://synthetic.example/v1']){
+   f.state.imageBase=base;
+   await f.store.run('UPDATE harbor.accounts SET external_api_base_url=$1,platform_models=$2 WHERE id=$3',base,base?'["gpt-image-2"]':'[]',f.apiId);
+   const result=await f.image();assert.equal(result.status,200,JSON.stringify(result.body));
+   assert.equal(f.calls.at(-1).path,'/v1/images/generations');assert.equal(f.calls.at(-1).account_id,f.apiId);
+   const row=await f.store.get('SELECT usage_unknown FROM harbor.requests WHERE id=$1',result.id);
+   assert.ok(!row.usage_unknown);
+ }
+ assert.equal(f.calls.length,2);
 });

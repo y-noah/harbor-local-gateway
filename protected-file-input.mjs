@@ -3,7 +3,7 @@ import {defaultFileTypes,fileTypeCatalog} from './file-type-catalog.mjs';
 const attachmentTypes = new Set(['input_image','image_url','input_file','computer_screenshot']);
 const toolCalls = new Set(['function_call','custom_tool_call','shell_call','local_shell_call']);
 const toolResults = new Set(['function_call_output','custom_tool_call_output','shell_call_output','computer_call_output']);
-const fileReasons=new Set(['attachment','file_reference','tool_file_reference','subscription_image_route']);
+const fileReasons=new Set(['attachment','file_reference','tool_file_reference']);
 export const isProvenFileReason=reason=>fileReasons.has(reason);
 
 function mentionedFile(text,documentPath) {
@@ -55,6 +55,10 @@ export function protectedFileReason(payload,fileTypes=defaultFileTypes) {
   const boundary=/(?=$|[\s"'<>),;\]}`])/.source;
   const documentPath=new RegExp('\\.(?:'+(extensions.join('|')||'(?!)')+')'+boundary,'i');
   const mimes=new Set(selected.flatMap(type=>type.mimes));
+  // Images carry materials outside Responses input. An image output alone
+  // says nothing about whether the user supplied a protected file.
+  if (Array.isArray(payload?.images) && payload.images.length && fileTypes.includes('image')) return 'attachment';
+  if (mentionedFile(payload?.prompt,documentPath)) return 'file_reference';
   const input = payload?.input;
   if (typeof input === 'string') return mentionedFile(input,documentPath) ? 'file_reference' : null;
   for (const item of Array.isArray(input) ? input : []) {

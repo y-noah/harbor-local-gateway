@@ -49,6 +49,7 @@ test('HTTP, stream, and successful operational events are searchable without exp
     http_status:429,error_status:429,code:'gateway_busy',diagnostic_id:denial.headers.get('x-harbor-diagnostic-id'),
     request_fingerprint:null,session_fingerprint:sha(session),member_fingerprint:sha(request),request_id_assigned:false,upstream_dispatched:false,
     source:undefined,gateway_active:8,gateway_limit:undefined,member_active:8,member_limit:8});
+  assert.equal(events[1].image_operation,'generations');
   assert.equal(events[1].http_status,200);
   assert.equal(events[1].error_status,502);
   assert.equal(events[1].session_fingerprint,sha(session));

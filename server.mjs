@@ -1,3 +1,4 @@
+import {validateLegacyChat} from './chat-facts.mjs';
 import {createGatewayDiagnostics,createGatewayDiagnosticWriter,noteGatewayError} from './gateway-diagnostics.mjs';
 import {rollingReferenceWindow} from './reference-window.mjs';
 import http from 'node:http';
@@ -632,18 +633,13 @@ export function createGateway(options={}) {
         store.allowance(m,config.reserveTokens);
         admittedMembers.add(m.id);
         try{
-        const b=await body(req);
-        if(!Array.isArray(b.messages)||!b.messages.length||b.messages.length>100||b.messages.some(v=>!v||!['system','user','assistant','developer'].includes(v.role)||typeof v.content!=='string'))throw new AppError(400,'仅支持 1–100 条纯文本 messages');
-        if(b.tools||b.functions)throw new AppError(400,'此版本是纯文本网关，不支持工具调用');
-        if(b.model!==undefined&&!['codex','claude'].includes(b.model))throw new AppError(400,'本地模型名为 codex 或 claude');
-        const kind=b.model||'codex';store.checkModel(m,kind);store.memberLimits.check(m.id,kind);
-        if(b.max_tokens!==undefined||b.max_completion_tokens!==undefined)throw new AppError(400,'订阅 CLI 无硬输出 Token 上限，暂不支持 max_tokens 参数');
-        if(b.stream!==undefined&&typeof b.stream!=='boolean')throw new AppError(400,'stream 必须为布尔值');
+        const b=validateLegacyChat(await body(req));
+        const kind=b.model;store.checkModel(m,kind);store.memberLimits.check(m.id,kind);
         if(stopping)throw new AppError(503,'服务停止','service_stopping');
         if(queue.length>=5)throw new AppError(429,'队列已满，请稍后重试','gateway_busy');
         if(!store.get("SELECT id FROM accounts WHERE kind=? AND enabled=1 AND state IN ('ready','degraded')",kind))throw new AppError(503,'没有可用的 '+kind+' 订阅账号，请检查账号池');
         const secret=(req.headers.authorization||'').replace(/^Bearer /,'');
-        const messages=b.messages.map(({role,content})=>({role,content})),predicted=expectedTokens(messages);
+        const messages=b.messages,predicted=expectedTokens(messages);
         const {session,delta,isNew}=await sessionFor(m,b.session_id||req.headers['x-harbor-session'],messages,predicted,kind);
         // Recheck queue and credentials after asynchronous quota reads.
         if(req.aborted||res.destroyed)throw new AppError(499,'客户端已断开');

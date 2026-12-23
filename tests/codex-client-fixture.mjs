@@ -17,3 +17,19 @@ export async function runAppServer({binary,cwd,env}){
   const turn=await completed;return {code:turn.status==='completed'?0:1,stdout:JSON.stringify(events),stderr};
  }finally{clearTimeout(timer);child.kill();await new Promise(r=>child.exitCode!==null?r():child.once('close',r));}
 }
+
+// Exercise the tool surface advertised by the actual client. Older code-mode
+// clients expose exec, newer clients can expose the MCP namespace directly.
+export function fixtureImageCall(payload,turn,legacy){
+ const namespace='mcp__harbor_image',name='image_generate';
+ if(!payload.tools?.some(tool=>tool.type==='namespace'&&tool.name===namespace&&
+    tool.tools?.some(child=>child.name===name)))return legacy;
+ const args=turn===1?{prompt:'blue circle',output_path:'generated.png'}:
+  {prompt:'red circle',output_path:'edited.png',reference_paths:['generated.png']};
+ return {type:'function_call',id:'fc_'+turn,call_id:legacy.call_id,namespace,name,arguments:JSON.stringify(args)};
+}
+
+export function fixtureEndpoints(example,origin){
+ return example.replace(/^base_url = "[^"]+"/m,'base_url = "'+origin+'/v1"')
+   .replace(/^model_catalog_url = "[^"]+"/m,'model_catalog_url = "'+origin+'/v1/codex/models"');
+}

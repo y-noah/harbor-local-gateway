@@ -1,3 +1,4 @@
+import {imageToolPayload,apiImageShape} from './image-capabilities.mjs';
 import {imageOnlyCatalog,savedChatModels} from './model-catalog-visibility.mjs';
 import {anthropicMessagesRunner,externalProtocol} from './anthropic-messages.mjs';
 import {externalApiEndpoint} from './external-api-endpoint.mjs';
@@ -170,25 +171,6 @@ export function validateResponses(value){
 }
 // Only Codex inference/tool routes belong here, never account, chat or memory APIs.
 export const codexJsonRoutes=new Set(['/images/generations','/images/edits']);
-const imageToolModel='gpt-image-2';
-const imageHostModel='gpt-6.2-sol';
-const imageToolOptions=new Set(['quality','size','background','output_format','output_compression','moderation']);
-function imageResponsesEndpoint(baseUrl){
-  try{return new URL(baseUrl).origin==='https://api.aiwelink.cc';}catch{return false;}
-}
-export function supportsResponsesImageAccount(account){
-  if(account?.auth_mode!=='openai_api'||externalProtocol(account)!=='responses'||!imageResponsesEndpoint(account.external_api_base_url))return false;
-  try{
-    const models=JSON.parse(account.platform_models??'[]');
-    return Array.isArray(models)&&models.includes(imageToolModel)&&models.includes(imageHostModel);
-  }catch{return false;}
-}
-export function responsesImagePayload(path,payload){
-  if(path!=='/images/generations'||payload?.model!==imageToolModel||typeof payload.prompt!=='string'||!payload.prompt.trim()||
-     (payload.n??1)!==1||Object.keys(payload).some(key=>!imageToolOptions.has(key)&&!['model','prompt','n','stream','store','background'].includes(key)))return null;
-  const params=Object.fromEntries(Object.entries(payload).filter(([key])=>imageToolOptions.has(key)));
-  return {model:imageHostModel,input:payload.prompt,tools:[{type:'image_generation',model:imageToolModel,...params}],tool_choice:{type:'image_generation'},store:false};
-}
 export function validateCodexJson(value,path){
   if(!codexJsonRoutes.has(path))throw new AppError(404,'接口不存在');
   if(typeof value.model!=='string'||!value.model)throw new AppError(400,'请指定有效模型名称','invalid_model');
@@ -303,7 +285,7 @@ export function createResponsesTransport({fetchImpl=fetch,credentials=accountCre
   }
   const stages=createStreamingStageObserver(stageObserver);
   const catalogs=new Map(),activeCatalogReads=new Map(),officialResponses=new WeakSet();
-  async function request(binary,home,path,{payload,signal,sessionId,protocolHeaders={},accept='text/event-stream',onPhase=()=>{},beforeDispatch=async()=>{},onDispatch=()=>{},stage,timing,imageFallback=false,onRejection}={}){
+  async function request(binary,home,path,{payload,signal,sessionId,protocolHeaders={},accept='text/event-stream',onPhase=()=>{},beforeDispatch=async()=>{},onDispatch=()=>{},stage,timing,imageFallback=false,imageEndpoint,onRejection}={}){
     observeTiming(timing,'preDispatch','credentialsStart');
     onPhase('credentials');
     let auth;
@@ -328,7 +310,7 @@ export function createResponsesTransport({fetchImpl=fetch,credentials=accountCre
     if(retryKey&&oversizedRetries.matches(retryKey,body))throw Object.assign(failure(413),{usageKnown:true});
     await beforeDispatch();signal?.throwIfAborted();
     onPhase('upstream');
-    if(imageFallback&&!imageResponsesEndpoint(auth.baseUrl))throw Object.assign(new AppError(503,'图片备用渠道不可用','upstream_configuration'),{usageKnown:true});
+    if(imageEndpoint&&imageEndpoint!==externalApiEndpoint(auth.baseUrl??'https://api.openai.com/v1'))throw Object.assign(new AppError(503,'图片备用渠道不可用','upstream_configuration'),{usageKnown:true});
     onDispatch();stage?.emit('dispatch');
     // Use the existing serialized payload length without a second encoding pass.
     if(path==='/responses'&&body!==undefined)observeTiming(timing,'outboundJson',body.length);
@@ -347,6 +329,10 @@ export function createResponsesTransport({fetchImpl=fetch,credentials=accountCre
           : [401,403,429].includes(result.status)?structuredFailure(details)
           : result.status>=500?overloadFailure(details)
           : result.status===400?rejectedEncryptedContext(details):null;
+      if(classified?.code==='upstream_invalid_encrypted_content'&&details?.error?.param!=null){
+        const match=typeof details.error.param==='string'&&/^input(?:\[(\d{1,6})\]|\.(\d{1,6}))\.encrypted_content$/.exec(details.error.param);
+        classified.encryptedIndex=match?Number(match[1]??match[2]):-1;
+      }
       // A Responses-based image fallback reports host-model usage only.
       if(!imageFallback&&facts.usage)onRejection?.(facts,upstreamModel(result.headers.get('openai-model')));
       throw Object.assign(classified||failure(result.status),{
@@ -357,13 +343,13 @@ export function createResponsesTransport({fetchImpl=fetch,credentials=accountCre
     if(official)officialResponses.add(result);
     return result;
   }
-  async function runJson({binary,home,path,payload,sessionId,signal,protocolHeaders,output,onPhase=()=>{},beforeDispatch,onDispatch=()=>{},timing}){
-    const imageFallback=apiKeyMode?responsesImagePayload(path,payload):null;
-    if(apiKeyMode&&!imageFallback)throw Object.assign(new AppError(400,'当前 API Key 暂不支持该图片请求','unsupported_api_route'),{usageKnown:true});
+  async function runJson({binary,home,path,payload,imagePlan,sessionId,signal,protocolHeaders,output,onPhase=()=>{},beforeDispatch,onDispatch=()=>{},timing}){
+    if(apiKeyMode&&(!imagePlan?.endpoint||!['native','tool'].includes(imagePlan.mode)||!apiImageShape(payload)))throw Object.assign(new AppError(400,'当前 API Key 暂不支持该图片请求','unsupported_api_route'),{usageKnown:true});
     if(!codexJsonRoutes.has(path))throw new AppError(404,'接口不存在');
+    const imageFallback=apiKeyMode&&imagePlan.mode==='tool'?imageToolPayload(payload):null;
     const stage=stages.capture();let usage=null,actualModel,upstreamRequestId,upstreamHttpStatus,dispatched=false,terminal='none',usageState='missing',bodyReadFailed=false;
     try{
-      const result=await request(binary,home,imageFallback?'/responses':path,{payload:imageFallback??payload,imageFallback:!!imageFallback,signal,sessionId,protocolHeaders,accept:'application/json',onPhase,beforeDispatch,stage,timing,onDispatch:()=>{dispatched=true;onDispatch();},
+      const result=await request(binary,home,imageFallback?'/responses':path,{payload:imageFallback??payload,imageFallback:!!imageFallback,imageEndpoint:imagePlan?.endpoint,signal,sessionId,protocolHeaders,accept:'application/json',onPhase,beforeDispatch,stage,timing,onDispatch:()=>{dispatched=true;onDispatch();},
         onRejection:(facts,headerModel)=>{usage=facts.usage;usageState=facts.state;actualModel=facts.actualModel??headerModel;}});
       ({upstreamRequestId,upstreamHttpStatus}=upstreamHttpMetadata(result));
       actualModel=upstreamModel(result.headers.get('openai-model'));
@@ -382,7 +368,7 @@ export function createResponsesTransport({fetchImpl=fetch,credentials=accountCre
         ({usage,state:usageState}=responseUsageState(response));
         actualModel=upstreamModel(response.model)??actualModel;
       }
-      if(!Array.isArray(response.data)||!response.data.length||response.data.some(image=>typeof image?.b64_json!=='string'||!image.b64_json))throw new AppError(502,'上游图片响应缺少图片数据','upstream_protocol');
+      if(!Array.isArray(response.data)||!response.data.length||apiKeyMode&&response.data.length!==(payload.n??1)||response.data.some(image=>typeof image?.b64_json!=='string'||!image.b64_json))throw new AppError(502,'上游图片响应缺少图片数据','upstream_protocol');
       return {input:0,output:0,cached:0,...usage,usageKnown:!!usage,meteringDiagnostic:transportMeteringDiagnostic({usageKnown:!!usage,usageState,terminal,dispatched}),...(actualModel?{actualModel}:{}),...(upstreamRequestId?{upstreamRequestId}:{}),upstreamHttpStatus,response};
     }catch(error){
       upstreamRequestId??=safeUpstreamRequestId(error.upstreamRequestId);

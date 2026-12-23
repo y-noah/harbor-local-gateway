@@ -65,3 +65,10 @@ test('图片权限拒绝与连接中断分别提示',async t=>{
  const disconnected=await setup(t,async()=>{throw Error('private');});
  await assert.rejects(disconnected.generate({prompt:'fixture',output_path:'offline.png'}),/图片连接中断/);
 });
+
+test('image MCP distinguishes file protection and unavailable image accounts without exposing upstream details',async t=>{
+ for(const [code,expected] of [['protected_subscription_unavailable',/文件保护/],['image_channel_unavailable',/支持该图片请求的账号/]]){
+  const app=await setup(t,async()=>Response.json({error:{code,message:'sensitive'}},{status:503}));
+  await assert.rejects(app.generate({prompt:'fixture',output_path:'out.png'}),error=>expected.test(error.message)&&!error.message.includes('sensitive'));
+ }
+});

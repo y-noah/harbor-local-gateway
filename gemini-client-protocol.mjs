@@ -27,14 +27,54 @@ function textParts(value){
  return value.parts.map(part=>part.text).join('\n');
 }
 
-export function nativeGeminiInput(body,route,{sse=false}={}){
- if(!body||typeof body!=='object'||Array.isArray(body)||!Array.isArray(body.contents)||!body.contents.length||
-  body.cachedContent!==undefined||body.toolConfig?.functionCallingConfig?.mode==='ANY')
-  throw invalid();
+const record=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
+const emptyList=value=>Array.isArray(value)&&value.length===0;
+const unsupported=name=>invalid('Gemini 文本通道不支持 '+name);
+const generationFields=new Set(['candidateCount','responseMimeType','responseModalities','thinkingConfig','stopSequences','responseLogprobs']);
+const unsupportedFields=['maxOutputTokens','temperature','topP','topK','seed','responseSchema','responseJsonSchema'];
+
+// The CLI receives only messages and a model ID. Reject constraints before
+// admission rather than dropping them while translating the request.
+function validateTextOptions(body){
+ for(const key of ['generation_config','safety_settings','tool_config','cached_content','system_instruction'])
+  if(Object.hasOwn(body,key))throw unsupported(key);
+ if(body.safetySettings!==undefined&&!emptyList(body.safetySettings))throw unsupported('safetySettings');
  const generation=body.generationConfig;
- if(generation?.candidateCount!==undefined&&generation.candidateCount!==1)throw invalid('Gemini 文本通道仅支持单条回复');
- if(generation?.responseMimeType!==undefined&&generation.responseMimeType!=='text/plain')throw invalid('Gemini 文本通道仅返回纯文本');
- if(Array.isArray(generation?.responseModalities)&&generation.responseModalities.some(value=>value!=='TEXT'))throw invalid();
+ if(generation===undefined)return;
+ if(!record(generation))throw invalid('generationConfig 格式无效');
+ for(const key of unsupportedFields)if(Object.hasOwn(generation,key))throw unsupported('generationConfig.'+key);
+ if(Object.keys(generation).some(key=>!generationFields.has(key)))throw invalid('generationConfig 含 Gemini 文本通道不支持的参数');
+ if(generation.stopSequences!==undefined&&!emptyList(generation.stopSequences))throw unsupported('generationConfig.stopSequences');
+ if(generation.responseLogprobs!==undefined&&generation.responseLogprobs!==false)throw unsupported('generationConfig.responseLogprobs');
+ if(generation.candidateCount!==undefined&&generation.candidateCount!==1)throw invalid('Gemini 文本通道仅支持单条回复');
+ if(generation.responseMimeType!==undefined&&generation.responseMimeType!=='text/plain')throw invalid('Gemini 文本通道仅返回纯文本');
+ const modalities=generation.responseModalities;
+ if(modalities!==undefined&&(!Array.isArray(modalities)||modalities.some(value=>value!=='TEXT')))throw unsupported('generationConfig.responseModalities');
+ const thinking=generation.thinkingConfig;
+ if(thinking!==undefined){
+  if(!record(thinking))throw invalid('thinkingConfig 格式无效');
+  if(thinking.includeThoughts!==undefined&&thinking.includeThoughts!==false)throw unsupported('thinkingConfig.includeThoughts');
+  if(Object.keys(thinking).some(key=>key!=='thinkingLevel'&&key!=='includeThoughts'))throw unsupported('thinkingConfig 中的额外参数');
+ }
+}
+
+function validateTextTools({tools,toolConfig}){
+ // Clients may advertise optional functions even on ordinary text turns.
+ // The CLI can answer with text, but cannot execute a required or hosted tool.
+ if(tools!==undefined&&(!Array.isArray(tools)||tools.some(tool=>!record(tool)||!Array.isArray(tool.functionDeclarations)||
+    Object.keys(tool).some(key=>key!=='functionDeclarations'))))throw unsupported('服务端工具');
+ if(toolConfig===undefined)return;
+ if(!record(toolConfig)||Object.keys(toolConfig).some(key=>key!=='functionCallingConfig'))throw unsupported('工具配置');
+ const calling=toolConfig.functionCallingConfig;
+ if(calling!==undefined&&(!record(calling)||Object.keys(calling).some(key=>key!=='mode')||
+    ![undefined,'AUTO','NONE','MODE_UNSPECIFIED'].includes(calling.mode)))throw unsupported('指定的工具调用模式');
+}
+
+export function nativeGeminiInput(body,route,{sse=false}={}){
+ if(!record(body)||!Array.isArray(body.contents)||!body.contents.length||body.cachedContent!==undefined)throw invalid();
+ validateTextOptions(body);
+ validateTextTools(body);
+ const generation=body.generationConfig;
  const level=generation?.thinkingConfig?.thinkingLevel;
  if(level!==undefined&&!Object.hasOwn(levelNames,level))throw invalid('Gemini 推理级别无效');
  const model=level&&route.model.startsWith('gemini-')&&!/-(?:minimal|low|medium|high|xhigh|max)$/.test(route.model)?route.model+'-'+levelNames[level]:route.model;

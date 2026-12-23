@@ -71,5 +71,5 @@ export function createInferenceBudget({maxConcurrent=defaultInferenceConcurrency
     };
     return release;
   }
-  return {acquire,accountAvailable,takeWindow,cliAccountAvailable:accountId=>accountAvailable(accountId)&&(accounts.get(accountId)?.cli??0)<maxCliPerAccount,recordAccountCapacityRejection,mayHaveFullAccounts:()=>active>=maxPerAccount,onRelease:listener=>{listeners.add(listener);return ()=>listeners.delete(listener);},status:()=>({active,cliActive,peak,cliPeak,rejected,members:members.size,accounts:accounts.size,maxConcurrent,maxPerMember,maxPerAccount,maxCli,maxCliPerMember,maxCliPerAccount})};
+  return {acquire,accountOccupancy,accountAvailable,takeWindow,cliAccountAvailable:accountId=>accountAvailable(accountId)&&(accounts.get(accountId)?.cli??0)<maxCliPerAccount,recordAccountCapacityRejection,mayHaveFullAccounts:()=>active>=maxPerAccount,onRelease:listener=>{listeners.add(listener);return ()=>listeners.delete(listener);},status:()=>({active,cliActive,peak,cliPeak,rejected,members:members.size,accounts:accounts.size,maxConcurrent,maxPerMember,maxPerAccount,maxCli,maxCliPerMember,maxCliPerAccount})};
 }

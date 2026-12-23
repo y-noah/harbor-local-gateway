@@ -1,7 +1,8 @@
 import {isApiVerificationSession} from './postgres-api-verification.mjs';
 import {accountPlatform,externalProtocol} from './anthropic-messages.mjs';
 import {apiKeyBudgetsInstalled} from './postgres-api-key-budgets.mjs';
-import {responsesTokenBound,supportsResponsesImageAccount} from './responses.mjs';
+import {responsesTokenBound} from './responses.mjs';
+import {supportsResponsesImageAccount} from './image-capabilities.mjs';
 import {readFilePolicy} from './file-routing-settings.mjs';
 import {isProvenFileReason,protectedFileReason} from './protected-file-input.mjs';
 
@@ -177,11 +178,17 @@ export function createPostgresConsumptionRouting(store,{router,clock=Date.now,sc
       WHERE member_id=$1 AND client_key=ANY($2::text[]) ORDER BY (client_key=$3) DESC LIMIT 1`,member.id,[clientKey,verifiedFileMarker(clientKey)],verifiedFileMarker(clientKey));
   }
   async function materialEvidence(member,clientKey,session,payload,continuation,config){
-    return protectedFileReason(payload,config.file_types)||
+    const reason=protectedFileReason(payload,config.file_types)||
       (continuation&&protectedFileReason(continuation,config.file_types))||
       storedFileReason((await fileMarker(member,clientKey))?.reason)||storedFileReason(session?.protected_file_reason);
+    // Legacy clients marked *every* image operation as protected. Retain
+    // evidence of actual edits, never mistake a text-to-image request for one.
+    if(!reason&&session?.protected_file_reason==='subscription_image_route'&&config.file_types.includes('image')&&
+       await store.get("SELECT 1 FROM harbor.requests WHERE session_id=$1 AND source_channel='images/edits' LIMIT 1",session.id))
+      return 'attachment';
+    return reason;
   }
-  function switchEligibility({priorAccount,source,candidates,payload,options,policy,reason,config,fixed,overloadBackup=false,imageFallback=false}){
+  function switchEligibility({priorAccount,source,candidates,payload,options,policy,reason,config,fixed,overloadBackup=false}){
     const portable=!!options.continuation;
     const previousSubscription=priorAccount?.auth_mode==='subscription';
     const internalRecovery=previousSubscription&&source==='subscription';
@@ -193,7 +200,8 @@ export function createPostgresConsumptionRouting(store,{router,clock=Date.now,sc
     const departmentApiMove=policy==='department_api_first'&&!reason&&source==='api'&&priorAccount&&
       externalProtocol(priorAccount)==='responses'&&replayableResponsesInput(options.continuation??payload)&&
       (options.capacity?.portableHistory||!!options.continuation)&&(!previousSubscription||!config.protect_files);
-    const externalContinuation=!!options.retryApi||departmentApiMove||imageFallback||(toApi||toSubscription)&&
+    const externalContinuation=!!options.retryApi||departmentApiMove||
+      (options.protocol==='images'&&options.apiImageCompatible===true)||(toApi||toSubscription)&&
       (portable||!config.protect_files&&nativeSubscriptionContinuation(payload));
     const blockedSwitch=!internalRecovery&&!externalContinuation&&(fixed||!portable);
     return {internalRecovery,missingHistory,toSubscription,externalContinuation,blockedSwitch};
@@ -242,12 +250,9 @@ export function createPostgresConsumptionRouting(store,{router,clock=Date.now,sc
     const config=await readFilePolicy(store);
     const enabled=await store.platformAccess?.read(),supports=options.modelSupported;
     if(enabled)options={...options,modelSupported:account=>enabled.includes(accountPlatform(account))&&(!supports||supports(account))};
-    const imageReason=options.protocol==='images'?'subscription_image_route':null;
-    const materialReason=await materialEvidence(member,clientKey,session,imageReason?{input:payload.prompt}:payload,options.continuation,config);
-    const recordedReason=materialReason||imageReason;
-    const imageFallback=options.imageViaResponses===true&&config.external_enabled&&snapshot.consumption_policy!=='subscription_only'&&
-      (!config.protect_files||!materialReason||materialReason==='subscription_image_route');
-    const reason=imageReason||(config.protect_files?recordedReason:null);
+    const image=options.protocol==='images';
+    const recordedReason=await materialEvidence(member,clientKey,session,payload,options.continuation,config);
+    const reason=config.protect_files?recordedReason:null;
     const policy=snapshot.consumption_policy;
     if(options.nativeMessages){
       if(reason)fail('protected_file_requires_subscription','受保护材料不能发往外部 Claude API',403);
@@ -267,31 +272,46 @@ export function createPostgresConsumptionRouting(store,{router,clock=Date.now,sc
     }
     const apiVerification=await isApiVerificationSession(store,session);
     if(apiVerification&&reason)fail('protected_file_requires_subscription','受保护材料不能发送到固定验证 API',403);
-    if(reason&&policy==='api_only'&&!imageFallback)fail('protected_file_requires_subscription','此会话含受保护材料，当前员工 Key 仅允许 API，无法发送',403);
+    if(reason&&policy==='api_only')fail('protected_file_requires_subscription','此会话含受保护材料，当前员工 Key 仅允许 API，无法发送',403);
     const at=clock();
     const protectedDepartmentFirst=reason&&policy==='department_api_first';
     const criteria={at,model:payload.model,protocol:options.protocol??'responses',scope:options.scope,modelSupported:options.modelSupported,apiBudgetDemand:options.apiBudgetDemand};
-    const view=await router.catalogCandidates({...criteria,diagnoseChannels:!reason,policy:protectedDepartmentFirst?'subscription_only':policy,boundSubscriptionId:session?.account_id});
-    const ordinaryApis=()=>fallbackApis(view,criteria,{includeExternal:config.external_enabled});
+    const allocation=protectedDepartmentFirst?'subscription_only':policy;
+    const discovery={...criteria,diagnoseChannels:!reason,policy:allocation,boundSubscriptionId:session?.account_id};
+    // Keep subscription package scope on images. API accounts use a separate
+    // catalog: restrict it by the requested operation before applying the
+    // existing source preference, account scope and pool allocation.
+    const imageApi=image&&options.apiImageCompatible===true&&!reason&&policy!=='subscription_only'&&config.external_enabled;
+    const apiCriteria=imageApi?{...discovery,protocol:'responses',modelSupported:account=>
+      supportsResponsesImageAccount(account,payload)&&(!options.modelSupported||options.modelSupported(account))}:discovery;
+    const view=await router.catalogCandidates(imageApi&&policy==='api_only'?apiCriteria:discovery);
+    const apiView=imageApi&&policy!=='api_only'&&(isApiFirstPolicy(policy)||apiVerification)?
+      await router.catalogCandidates(apiCriteria):view;
+    const ordinaryApis=async()=>{
+      if(image&&!imageApi)return [];
+      const ordinary=imageApi&&apiView===view&&policy==='inherit'?await router.catalogCandidates(apiCriteria):apiView;
+      return fallbackApis(ordinary,apiCriteria,{includeExternal:config.external_enabled});
+    };
     const subscriptions=view.candidates.filter(item=>item.source==='subscription').map(item=>item.account);
-    const apis=view.candidates.filter(item=>item.source==='api'&&(!item.account.external_api_base_url||config.external_enabled)).map(item=>item.account);
-    let allocationPolicy=protectedDepartmentFirst?'subscription_only':policy;
+    const apis=apiView.candidates.filter(item=>item.source==='api'&&(!item.account.external_api_base_url||config.external_enabled)).map(item=>item.account);
+    const boundApi=apiView.boundApi;
+    let allocationPolicy=allocation;
     const excluded={unverified:0,exhausted:0,reserve:0};
     let candidates=subscriptions;
     if(apiVerification){
-      if(!view.boundApi||view.boundApi.external_api_base_url&&!config.external_enabled)
+      if(!boundApi||boundApi.external_api_base_url&&!config.external_enabled)
         fail('session_account_unavailable','验证会话绑定的 API 账号不可用',503);
-      assertConsumptionSource(policy,view.boundApi);
-      candidates=[view.boundApi];
+      assertConsumptionSource(policy,boundApi);
+      candidates=[boundApi];
     }else if(!reason&&!options.retryApi){
       // API-only and available API-first paths do not consume a subscription.
       if(policy!=='api_only'&&!(policy==='api_first'&&apis.length))
         candidates=await aboveReserve(subscriptions,config,at,excluded);
       if(policy==='department_api_first'){
-        const usableApis=view.boundApi&&(!view.boundApi.external_api_base_url||config.external_enabled)&&!apis.some(account=>account.id===view.boundApi.id)?[...apis,view.boundApi]:apis;
+        const usableApis=boundApi&&(!boundApi.external_api_base_url||config.external_enabled)&&!apis.some(account=>account.id===boundApi.id)?[...apis,boundApi]:apis;
         const replay=options.continuation??payload;
         const protectedSubscriptionBinding=config.protect_files&&candidates.some(account=>account.id===session?.account_id);
-        const canMove=!protectedSubscriptionBinding&&options.capacity?.portableHistory&&replayableResponsesInput(replay);
+        const canMove=imageApi||!protectedSubscriptionBinding&&options.capacity?.portableHistory&&replayableResponsesInput(replay);
         candidates=departmentPriorityAccounts(options.scope,usableApis,candidates,{boundId:session?.account_id,canMove});
       }else if(policy==='api_only'||isApiFirstPolicy(policy)&&apis.length)candidates=apis;
       else if(!candidates.length&&policy!=='subscription_only'&&policy!=='department_api_first'){
@@ -322,16 +342,10 @@ export function createPostgresConsumptionRouting(store,{router,clock=Date.now,sc
       candidates=backups.map(item=>item.account).filter(row=>row.id!==id&&(!digest||row.api_secret_digest!==digest));
       allocationPolicy='api_only';
     }
-    if(imageFallback&&policy!=='department_api_first'&&(!candidates.length||policy==='api_only')){
-      const imageOptions={...options,at,protocol:'responses',model:payload.model,modelSupported:account=>supportsResponsesImageAccount(account)&&(!options.modelSupported||options.modelSupported(account))};
-      const backups=policy==='inherit'?await fallbackApis(await router.catalogCandidates({...imageOptions,policy}),imageOptions):
-        (await router.catalogCandidates({...imageOptions,policy:'api_only'})).candidates;
-      candidates=backups.filter(item=>item.source==='api').map(item=>item.account);
-      allocationPolicy='api_only';
-    }
     if(!config.external_enabled)candidates=candidates.filter(row=>!row.external_api_base_url);
     if(!candidates.length){
       if(reason)fail('protected_subscription_unavailable','受保护会话没有可用内部订阅，请等待额度恢复',503);
+      if(image)fail('image_channel_unavailable','当前没有可用且支持本次图片请求的渠道',503);
       const error=new AppError(503,'普通会话没有可用渠道，请检查订阅预留和 API 配置','channel_unavailable');
       if(view.channelFilters){
         const counts=view.channelFilters();
@@ -345,9 +359,8 @@ export function createPostgresConsumptionRouting(store,{router,clock=Date.now,sc
       throw error;
     }
     const accountIds=new Set(candidates.map(row=>row.id)),source=consumptionSource(candidates[0]);
-    const boundApi=view.boundApi;
-    if(!options.retryApi&&policy!=='department_api_first'&&source==='api'&&boundApi&&(!boundApi.external_api_base_url||config.external_enabled)&&
-       (options.protocol!=='images'||supportsResponsesImageAccount(boundApi)))accountIds.add(boundApi.id);
+    if(!options.retryApi&&policy!=='department_api_first'&&source==='api'&&boundApi&&(!boundApi.external_api_base_url||config.external_enabled))
+      accountIds.add(boundApi.id);
     // A zero allocation stops new work. Keep an account-owned continuation on its
     // existing internal subscription until the client supplies portable history.
     const weightPortable=options.capacity?.portableHistory===true;
@@ -363,7 +376,7 @@ export function createPostgresConsumptionRouting(store,{router,clock=Date.now,sc
     const priorAccount=changing&&options.protocol==='responses'?
       await priorBinding(session):null;
     const {internalRecovery,missingHistory,toSubscription,externalContinuation,blockedSwitch}=switchEligibility({
-      priorAccount,source,candidates,payload,options,policy,reason,config,fixed,overloadBackup,imageFallback});
+      priorAccount,source,candidates,payload,options,policy,reason,config,fixed,overloadBackup});
     if(missingHistory)
       fail('session_context_unsupported','备用订阅缺少此会话的历史，请在客户端重发完整上下文或等待原账号恢复');
     const outageTranscript=internalRecovery||externalContinuation?options.continuation:null;
@@ -377,7 +390,7 @@ export function createPostgresConsumptionRouting(store,{router,clock=Date.now,sc
       accountIds.add(boundApi.id);
     }
     const scope=createPostgresConsumptionRoutingScope({accountIds,source:keepApiBinding?'api':source,rebind:changing&&!keepApiBinding,expectedSession:session,internalRecovery,externalContinuation:Boolean(externalContinuation),apiPolicy:allocationPolicy});
-    const route=await router.resolve(member,outageTranscript??payload,headers,{...options,...(imageFallback&&source==='api'?{protocol:'responses'}:{}),consumptionScope:scope,deferredWeightAccountId:deferWeight?bound.id:null});
+    const route=await router.resolve(member,outageTranscript??payload,headers,{...options,...(imageApi&&source==='api'?{protocol:'responses',modelSupported:apiCriteria.modelSupported}:{}),consumptionScope:scope,deferredWeightAccountId:deferWeight?bound.id:null});
     if(!accountIds.has(route.account.id))fail('channel_route_conflict','账号已不符合渠道要求，请重试');
     assertConsumptionSource(policy,route.account);
     if(route.session.protected_file_reason!==(recordedReason||'ordinary'))await store.run('UPDATE harbor.sessions SET protected_file_reason=$1 WHERE id=$2',recordedReason||'ordinary',route.session.id);
@@ -443,7 +456,7 @@ export function createPostgresConsumptionRouting(store,{router,clock=Date.now,sc
       const {session,clientKey}=await findPostgresResponseSession(store,member,payload,headers,{lock:true,scope});
       if(clientKey)await store.run(`INSERT INTO harbor.protected_client_threads(member_id,client_key,reason)
         VALUES($1,$2,$4),($1,$3,$4) ON CONFLICT DO NOTHING`,member.id,clientKey,verifiedFileMarker(clientKey),reason);
-      if(session)await store.run("UPDATE harbor.sessions SET protected_file_reason=$1 WHERE id=$2 AND (protected_file_reason IS NULL OR protected_file_reason IN ('ordinary','tool_source_unverified','history_unverified'))",reason,session.id);
+      if(session)await store.run("UPDATE harbor.sessions SET protected_file_reason=$1 WHERE id=$2 AND (protected_file_reason IS NULL OR protected_file_reason IN ('ordinary','tool_source_unverified','history_unverified','subscription_image_route'))",reason,session.id);
     });
   }
   return {read,protectInput,defaultModelSources,resolve,fallback,catalogCandidates,noteOverload,supportsApiStandby:fileRouting};

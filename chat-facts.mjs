@@ -9,6 +9,11 @@ export function validateLegacyChat(value){
   if(value.tools||value.functions)throw new AppError(400,'此版本是纯文本网关，不支持工具调用');
   if(value.model!==undefined&&!['codex','claude'].includes(value.model))throw new AppError(400,'本地模型名为 codex 或 claude');
   if(value.max_tokens!==undefined||value.max_completion_tokens!==undefined)throw new AppError(400,'订阅 CLI 无硬输出 Token 上限，暂不支持 max_tokens 参数');
+  if(value.response_format!=null&&value.response_format.type!=='text'||
+    value.stop!=null&&!(Array.isArray(value.stop)&&value.stop.length===0)||
+    value.n!=null&&value.n!==1||value.tool_choice!=null&&value.tool_choice!=='none'||
+    value.function_call!=null&&value.function_call!=='none'||value.logprobs===true)
+    throw new AppError(400,'订阅 CLI 仅支持单条纯文本回复，不支持指定格式、停止序列、工具调用或概率输出','unsupported_chat_option');
   if(value.stream!==undefined&&typeof value.stream!=='boolean')throw new AppError(400,'stream 必须为布尔值');
   return {model:value.model||'codex',messages:value.messages.map(({role,content})=>({role,content})),session_id:value.session_id,stream:value.stream===true};
 }
