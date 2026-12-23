@@ -92,8 +92,9 @@ async function fixture(t,{second=false,initial=50,api=true,recording=false,admin
    res.end(JSON.stringify(api?{data:state.apiCatalog??[{id:model},{id:'private-model'}]}:{models:state.subscriptionCatalog?.(req.headers['chatgpt-account-id'])??[{slug:model},{slug:'company-model'}]}));return;
   }const chunks=[];for await(const chunk of req)chunks.push(chunk);calls.push({account_id:req.headers['chatgpt-account-id']||(req.headers.authorization==='Bearer synthetic-api'?apiId:req.headers.authorization==='Bearer synthetic-api-next'?state.alternateApi:'unknown'),path:req.url,payload:JSON.parse(Buffer.concat(chunks))});if(state.imageFixture&&(req.url.endsWith('/images/generations')||req.url.endsWith('/images/edits')||calls.at(-1).payload.tools?.[0]?.type==='image_generation')){
    res.setHeader('content-type','application/json');
-   const external=calls.at(-1).payload.tools?.[0]?.type==='image_generation';
-   res.end(JSON.stringify(external?{status:'completed',model:'gpt-6.2-sol',created_at:123,tools:[{type:'image_generation',model:'gpt-image-2-codex'}],output:[{type:'image_generation_call',status:'completed',result:'eA=='}],usage:{input_tokens:50,output_tokens:64}}:{data:Array.from({length:calls.at(-1).payload.n??1},()=>({b64_json:'eA=='})),usage:{input_tokens:13,output_tokens:10}}));return;
+   if(state.imageFailure){res.statusCode=502;res.end(JSON.stringify({error:{message:'Upstream request failed'}}));return;}
+   if(req.url==='/v1/responses'){res.statusCode=502;res.end(JSON.stringify({error:{message:'Upstream access forbidden'}}));return;}
+   res.end(JSON.stringify({data:Array.from({length:calls.at(-1).payload.n??1},()=>({b64_json:'eA=='})),usage:{input_tokens:13,output_tokens:10,total_tokens:23,input_tokens_details:{text_tokens:3,image_tokens:10},output_tokens_details:{image_tokens:10,text_tokens:0}}}));return;
   }if(req.url.startsWith('/v1/messages')){
     await state.messagesReply(req,res,calls.at(-1).payload);return;
   }if(req.headers.authorization==='Bearer synthetic-api'&&state.apiGate)await state.apiGate.promise;if(req.headers.authorization==='Bearer synthetic-api'&&state.apiEvents){res.writeHead(200,{'Content-Type':'text/event-stream'});res.end(state.apiEvents.map(event=>'data: '+JSON.stringify(event)+'\n\n').join(''));return;}if(state.rejectedSubscription?.id===calls.at(-1).account_id){res.writeHead(state.rejectedSubscription.status,{'Content-Type':'application/json'});res.end(JSON.stringify({error:{code:state.rejectedSubscription.code},...state.rejectedSubscription.facts}));return;}if(!['Bearer synthetic-api','Bearer synthetic-api-next'].includes(req.headers.authorization)&&state.subscriptionQuotaDenied){res.writeHead(429,{'Content-Type':'application/json'});res.end(JSON.stringify({error:{code:'usage_limit_reached'}}));return;}if(req.headers.authorization==='Bearer synthetic-api-next'&&state.alternateApiStatus){res.writeHead(state.alternateApiStatus,{'Content-Type':'application/json'});res.end(JSON.stringify({error:{code:'insufficient_quota'}}));return;}if(req.headers.authorization==='Bearer synthetic-api'&&state.apiStatus){res.writeHead(state.apiStatus,{'Content-Type':'application/json'});res.end(JSON.stringify({error:{code:state.apiCode},...state.apiErrorFacts}));return;}if(state.rejectEncrypted&&calls.at(-1).payload.input?.[0]?.type==='compaction'){res.writeHead(400,{'Content-Type':'application/json'});res.end(JSON.stringify({error:{code:'invalid_encrypted_content'}}));return;}if(state.sourceGate)await state.sourceGate.promise;if(state.disconnect){res.writeHead(200,{'Content-Type':'text/event-stream'});res.write('data: '+JSON.stringify({type:'response.output_text.delta',item_id:'message',output_index:0,delta:'合成片段'})+'\n\n');setImmediate(()=>res.destroy());return;}if(req.url.includes('images')){res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({model,data:[{b64_json:'c3ludGhldGlj'}],usage:{input_tokens:1000,output_tokens:200,input_tokens_details:{cached_tokens:100}}}));return;}const response={id:'synthetic-response',status:'completed',model,output:[{id:'message',type:'message',content:[{type:'output_text',text:state.answer?.(calls.at(-1))??'合成完成'}]}],usage:{input_tokens:1000,output_tokens:200,input_tokens_details:{cached_tokens:100}}};if(state.omitUsage)delete response.usage;response.output.push(...(state.extraOutput??[]));
@@ -2337,7 +2338,7 @@ test('a remaining Key automatically takes over regardless of legacy weights',int
  assert.equal(await availability([blank]),1);
 });
 
-test('image generation uses a compatible Responses tool when subscriptions run out',integration,async t=>{
+test('image generation switches subscription to native AiWeLink and back on the same thread',integration,async t=>{
  const f=await fixture(t,{fileRouting:true,policy:'inherit'});f.state.imageFixture=true;
  await f.store.run('UPDATE harbor.keys SET allowed_models=$1 WHERE id=$2',JSON.stringify(['gpt-image-2']),f.member.keyId);
  await f.store.run('UPDATE harbor.accounts SET external_api_base_url=$1,platform_models=$2 WHERE id=$3','https://api.aiwelink.cc/v1',JSON.stringify(['gpt-6.2-sol','gpt-image-2']),f.apiId);
@@ -2349,10 +2350,10 @@ test('image generation uses a compatible Responses tool when subscriptions run o
  const regular=await send();assert.equal(regular.status,200,JSON.stringify(regular.body));assert.equal(f.calls.at(-1).account_id,f.accountId);
  await f.store.run("UPDATE harbor.accounts SET route_block='quota_exhausted' WHERE id=$1",f.accountId);
  const fallback=await send();assert.equal(fallback.status,200,JSON.stringify(fallback.body));assert.deepEqual(fallback.body.data,[{b64_json:'eA=='}]);
- assert.equal(f.calls.at(-1).account_id,f.apiId);assert.equal(f.calls.at(-1).path,'/v1/responses');
- assert.equal(f.calls.at(-1).payload.tools[0].model,'gpt-image-2');
+ assert.equal(f.calls.at(-1).account_id,f.apiId);assert.equal(f.calls.at(-1).path,'/v1/images/generations');
+ assert.deepEqual(f.calls.at(-1).payload,{model:'gpt-image-2',prompt:'Synthetic square.'});
  const request=await f.store.get('SELECT account_id,usage_unknown FROM harbor.requests WHERE id=$1',fallback.id);
- assert.equal(request.account_id,f.apiId);assert.ok(request.usage_unknown);
+ assert.equal(request.account_id,f.apiId);assert.equal(Number(request.usage_unknown),0);
  const before=f.calls.length;
  assert.equal((await send('/v1/images/edits',{images:[{image_url:'data:image/png;base64,eA=='}]})).status,503);
  assert.equal((await send('/v1/images/generations',{n:2})).status,503); // protected reference persists on this thread
@@ -2734,11 +2735,11 @@ test('image API edit preserves every reference and option without billing the ho
  await f.files({protect_files:false});
  const edit=await f.image({images:f.images,quality:'high',size:'1024x1024',background:'opaque'});
  assert.equal(edit.status,200,JSON.stringify(edit.body));assert.equal(f.calls.length,1);
- const sent=f.calls[0];assert.equal(sent.account_id,f.apiId);assert.equal(sent.path,'/v1/responses');
- assert.deepEqual(sent.payload.input,[{role:'user',content:[{type:'input_text',text:'draw'},...f.images.map(image=>({type:'input_image',...image}))]}]);
- assert.deepEqual(sent.payload.tools,[{type:'image_generation',model:'gpt-image-2',action:'edit',quality:'high',size:'1024x1024',background:'opaque'}]);
- const row=await f.store.get('SELECT model,source_channel,usage_unknown FROM harbor.requests WHERE id=$1',edit.id);
- assert.equal(row.model,'gpt-image-2');assert.equal(row.source_channel,'images/edits');assert.ok(row.usage_unknown);
+ const sent=f.calls[0];assert.equal(sent.account_id,f.apiId);assert.equal(sent.path,'/v1/images/edits');
+ assert.deepEqual(sent.payload,{model:'gpt-image-2',prompt:'draw',images:f.images,quality:'high',size:'1024x1024',background:'opaque'});
+ const row=await f.store.get('SELECT model,source_channel,usage_unknown,input,output FROM harbor.requests WHERE id=$1',edit.id);
+ assert.equal(row.model,'gpt-image-2');assert.equal(row.source_channel,'images/edits');
+ assert.deepEqual([Number(row.usage_unknown),Number(row.input),Number(row.output)],[0,13,10]);
  await f.files({protect_files:true});
  assert.equal((await f.image({},edit.thread)).body.error.code,'protected_subscription_unavailable');
  assert.equal(f.calls.length,1);
@@ -2750,6 +2751,11 @@ test('image API preserves native batch generation and editing as one call per re
  for(const extra of [{n:2},{n:2,images:f.images}]){
    const reply=await f.image(extra);
    assert.equal(reply.status,200,JSON.stringify(reply.body));assert.equal(reply.body.data.length,2);
+   const row=await f.store.get('SELECT phase_history FROM harbor.requests WHERE id=$1',reply.id);
+   const terminal=JSON.parse(row.phase_history).at(-1);
+   assert.deepEqual(terminal.image_usage,{textInput:3,imageInput:10,imageOutput:10});
+   assert.equal(terminal.estimated_price.low_exact,'0.000395');
+   assert.equal(terminal.estimated_price.high_exact,'0.000395');
    assert.equal(f.calls.at(-1).path,extra.images?'/v1/images/edits':'/v1/images/generations');
    assert.deepEqual(f.calls.at(-1).payload,{model:'gpt-image-2',prompt:'draw',...extra});
  }
@@ -2818,6 +2824,34 @@ test('image API native official Key and compatible external Key can use the same
    assert.equal(f.calls.at(-1).path,'/v1/images/generations');assert.equal(f.calls.at(-1).account_id,f.apiId);
    const row=await f.store.get('SELECT usage_unknown FROM harbor.requests WHERE id=$1',result.id);
    assert.ok(!row.usage_unknown);
+ }
+ assert.equal(f.calls.length,2);
+});
+
+test('image API returns ambiguous 502 with a trace and no second dispatch',integration,async t=>{
+ const f=await imageFixture(t,{policy:'api_first'});
+ f.state.imageFailure=true;
+ const reply=await f.image({size:'1024x1024'});
+ assert.equal(reply.status,502);
+ assert.equal(reply.body.error.code,'upstream_error');
+ assert.ok(reply.id);assert.equal(f.calls.length,1);
+ const row=await f.store.get('SELECT phase_history,usage_unknown FROM harbor.requests WHERE id=$1',reply.id);
+ assert.equal(Number(row.usage_unknown),1);
+ assert.equal(JSON.parse(row.phase_history).at(-1).estimated_price,undefined);
+});
+
+test('Codex done normalizes once through HTTP and preserves usage without extra dispatch',integration,async t=>{
+ const f=await fixture(t),response={id:'resp_done',model,status:'completed',output:[],usage:{input_tokens:17,output_tokens:9,input_tokens_details:{cached_tokens:5}}};
+ for(const stream of [false,true]){
+  f.state.apiEvents=[{type:'response.done',response}];
+  const reply=await f.send({stream});
+  assert.equal(reply.status,200,JSON.stringify(reply.data));
+  if(stream){
+   assert.equal(reply.data.split('event: response.completed').length,2);
+   assert.doesNotMatch(reply.data,/response\.done/);
+  }else assert.equal(reply.data.id,response.id);
+  const row=await f.store.get('SELECT status,usage_unknown,input,output,cached FROM harbor.requests WHERE id=$1',reply.headers.get('x-harbor-request-id'));
+  assert.deepEqual([row.status,row.usage_unknown,Number(row.input),Number(row.output),Number(row.cached)],['ok',0,17,9,5]);
  }
  assert.equal(f.calls.length,2);
 });

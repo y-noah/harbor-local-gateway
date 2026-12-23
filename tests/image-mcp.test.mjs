@@ -72,3 +72,25 @@ test('image MCP distinguishes file protection and unavailable image accounts wit
   await assert.rejects(app.generate({prompt:'fixture',output_path:'out.png'}),error=>expected.test(error.message)&&!error.message.includes('sensitive'));
  }
 });
+
+test('MCP reports requested and actual dimensions without altering output',async t=>{
+ const app=await setup(t,async()=>Response.json({data:[{b64_json:png}]}));
+ for(const [size,mismatch] of [['1024x1024',true],['1x1',false],['auto',undefined]]){
+  const result=await app.generate({prompt:'fixture',size,output_path:size+'.png'});
+  const meta=JSON.parse(result.content[0].text);
+  assert.equal(meta.actual_size,'1x1');assert.equal(meta.size_mismatch,mismatch);
+  assert.equal(!!meta.warning,mismatch===true);assert.equal(result.content[1].data,png);
+ }
+});
+test('MCP labels upstream 502 failures without guessing, disclosing secrets or retrying',async t=>{
+ const id='64100312-1111-4011-9999-aaaa1111aaaa';
+ for(const [code,reason] of [['upstream_error','上游图片服务返回错误'],['upstream_connection','连接中断'],['upstream_protocol','响应格式异常'],['unknown','检查网关请求记录']]){
+  let calls=0;
+  const app=await setup(t,async()=>{calls++;return Response.json({error:{code,message:'secret'}},{status:502,headers:{'x-harbor-request':code==='unknown'?'secret':id}});});
+  await assert.rejects(app.generate({prompt:'fixture',output_path:'test.png'}),e=>{
+   assert.ok(e.message.includes(reason));assert.match(e.message,/核对.*未自动重试/);
+   assert.equal(e.message.includes(id),code!=='unknown');assert.doesNotMatch(e.message,/secret/);return true;
+  });
+  assert.equal(calls,1);assert.deepEqual(await readdir(app.workspace),[]);
+ }
+});

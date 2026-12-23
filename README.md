@@ -748,6 +748,8 @@ API账号卡片“创建固定会话”选择所属员工，在该员工已配�
 
 固定会话读取 `/v1/codex/models` 或 `/v1/models` 时须携带与请求相同的 `X-Harbor-Session`，目录只返回该固定账号可用且符合员工权限的模型。GET 不要求线程标识，也不会抢占会话；发送模型请求仍须携带真实客户端线程标识，沿用单线程绑定及部门、设备鉴权。人工固定的健康 API 账号可以是零分配权重；普通自动分配遵守当前账号池开关与可用范围。
 
+Codex Responses 流支持 LF、CRLF 和 CR 分行，以及仅由 SSE 的 `event` 提供事件类型的回执。上游发送 `response.done` 时，按明确的 `response.status` 识别完成、失败或未完成，成功时向客户端发送一次 `response.completed`。缺失终态、响应 ID 冲突或互相矛盾的状态不能作为成功凭据。客户端断开时只检查已经收到的完整事件，不追加请求。兼容转换不会单独触发额度切换。
+
 客户端模型名原样透传，官方API与订阅账号可用模型可能不同，验证时应明确固定到Key并选择官方模型。支持 Responses 文本和工具会话，图片兼容入口的资格见下文。旧网页 CLI 聊天继续使用订阅。转发保留Codex客户端标识，不因网关转发改变活动资格；失败不自动重放。
 
 普通官方调用Key未找到公开余额查询接口；组织Costs接口需Admin凭据，费用不等于余额或赠额抵扣。页面展示平台真实用量与查询限制，不把限流额度当资金，是否使用活动额度仍需官方账单证据。
@@ -943,8 +945,8 @@ node --test tests/*.test.mjs
 | 上游 | gpt-image-2 请求 | 用量 |
 | --- | --- | --- |
 | Codex 订阅 | 原 Images JSON | 按原回执 |
-| OpenAI 官方 Key 或 Responses 兼容 Key | 官方直发 Images，第三方目录须列出图片模型。批量保留 n，单次调用 | 有图片用量才计量 |
-| AiWeLink 同时列出图片模型与 gpt-6.2-sol | 单张走 Responses 图片工具，编辑保留全部内联图和参数。批量走原 Images | 工具宿主用量不当作图片用量 |
+| OpenAI 官方 Key | 原生 Images JSON | 按原回执 |
+| AiWeLink 等兼容第三方 Key | 目录须列出 gpt-image-2。生成走 /v1/images/generations，编辑走 /v1/images/edits，保留 JSON 内联图、参数与 n。无需聊天模型 | 按图片接口 usage 计量，缺失时保留未知 |
 
 目录只能用于筛选候选。供应商是否开放具体操作以其实际响应为准，失败不拆单、不自动重放。API Key 设有 USD 上限且图片用量无可靠上界时仍然不能派发。无兼容渠道返回 image_channel_unavailable，受保护且无订阅返回 protected_subscription_unavailable。错误诊断的 image_operation 区分 generations 和 edits，不含图片或提示词。
 

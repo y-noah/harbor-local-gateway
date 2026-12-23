@@ -48,3 +48,21 @@ export function normalizeSettlementUsage(result={}){
     reason:!valid?'settlement_usage_invalid':!usageKnown&&diagnostic.usage_known?'settlement_uncertain':diagnostic.reason}:null;
   return {input:valid?input:0,output:valid?output:0,cached:valid?cached:0,usageKnown,meteringDiagnostic};
 }
+
+// Optional evidence only. Never repair or override the settled counters.
+export function canonicalImageUsage(value,counts){
+  if(!value||!counts||counts.cached!==0)return null;
+  const {textInput,imageInput,imageOutput}=value;
+  if(![textInput,imageInput,imageOutput,counts.input].every(n=>Number.isSafeInteger(n)&&n>=0)||
+     textInput+imageInput!==counts.input||imageOutput!==counts.output)return null;
+  return {textInput,imageInput,imageOutput};
+}
+export function imageUsageDetails(raw,counts){
+  const input=raw?.input_tokens_details,output=raw?.output_tokens_details;
+  if(!input||!counts||input.cached_tokens!==undefined&&input.cached_tokens!==0||
+     raw.total_tokens!==undefined&&raw.total_tokens!==counts.input+counts.output||
+     output!==undefined&&(!output||output.text_tokens!==undefined&&output.text_tokens!==0||
+       output.reasoning_tokens!==undefined&&output.reasoning_tokens!==0))return null;
+  return canonicalImageUsage({textInput:input.text_tokens,imageInput:input.image_tokens,
+    imageOutput:output===undefined?counts.output:output.image_tokens},counts);
+}

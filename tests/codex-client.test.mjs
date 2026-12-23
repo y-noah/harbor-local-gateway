@@ -24,7 +24,7 @@ test('official Codex authenticates with employee Key, discovers and executes MCP
   ];
   const item=turns<=inputs.length?fixtureImageCall(payload,turns,{type:'custom_tool_call',id:'ct_'+turns,call_id:'call_'+turns,name:'exec',input:inputs[turns-1]}):{type:'message',id:'msg_final',role:'assistant',content:[{type:'output_text',text:'Fixture complete'}]};
   const response={id:'resp_'+turns,status:'completed',output:[item],usage:{input_tokens:10,output_tokens:5,total_tokens:15}};
-  return new Response([{type:'response.created',response:{id:response.id}},{type:'response.output_item.done',output_index:0,item},{type:'response.completed',response}].map(e=>'data: '+JSON.stringify(e)+'\n\n').join(''),{headers:{'Content-Type':'text/event-stream'}});
+  return new Response([{type:'response.created',response:{id:response.id}},{type:'response.output_item.done',output_index:0,item},{type:turns===2?'response.done':'response.completed',response}].map(e=>'data: '+JSON.stringify(e)+'\n\n').join(''),{headers:{'Content-Type':'text/event-stream'}});
  }});
  const app=createGateway({dataDir:join(root,'data'),runtimeDir:join(root,'runtime'),config:{adminToken:'fixture-admin',codexBinary:binary},checker:async()=>true,rateReader:async()=>null,responsesTransport:transport});
  app.store.run("INSERT INTO accounts(id,name,home,state) VALUES('fixture-account','Fixture','fixture-home','ready')");

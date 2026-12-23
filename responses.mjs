@@ -1,9 +1,9 @@
-import {imageToolPayload,apiImageShape} from './image-capabilities.mjs';
+import {apiImageShape} from './image-capabilities.mjs';
 import {imageOnlyCatalog,savedChatModels} from './model-catalog-visibility.mjs';
 import {anthropicMessagesRunner,externalProtocol} from './anthropic-messages.mjs';
 import {externalApiEndpoint} from './external-api-endpoint.mjs';
 import {replayableResponsesInput} from './responses-replay-context.mjs';
-import {responseUsageState,transportMeteringDiagnostic} from './request-metering-diagnostic.mjs';
+import {imageUsageDetails,responseUsageState,transportMeteringDiagnostic} from './request-metering-diagnostic.mjs';
 import {safeUpstreamRequestId} from './request-parameters.mjs';
 import {createOversizedRetryCache,officialErrorFields,readUpstreamErrorPayload,upstreamHttpMetadata,upstreamRetryAfter} from './upstream-http.mjs';
 import {createStreamingStageObserver} from './streaming-stage-observer.mjs';
@@ -197,6 +197,41 @@ function upstreamModel(value){
 export function responseUsage(response){return responseUsageState(response).usage;}
 const terminalTypes=new Map([['response.completed','completed'],['response.failed','failed'],
   ['response.incomplete','incomplete'],['error','failed']]);
+// Live delivery and recovery after a downstream disconnect must agree on the
+// same frame. An event name may supply a missing type, never override one.
+function decodeResponseFrame(frame,accountBytes){
+  const lines=frame.split('\n'),parts=[];
+  let name;
+  for(const line of lines){
+    if(line.startsWith('data:'))parts.push(line.slice(5).trimStart());
+    else if(line.startsWith('event:'))name=line.slice(6).trim();
+  }
+  const data=parts.join('\n');
+  if(!data||data==='[DONE]')return;
+  const bytes=Buffer.byteLength(data);
+  accountBytes(bytes);
+  let event;
+  try{event=JSON.parse(data);}catch{throw new AppError(502,'上游事件格式无效','upstream_protocol');}
+  const explicit=event?.type;
+  if(!event||typeof event!=='object'||Array.isArray(event)||
+     (name==='error'||name?.startsWith('response.'))&&explicit!==undefined&&name!==explicit)
+    throw new AppError(502,'上游事件类型不一致','upstream_protocol');
+  if(explicit===undefined&&name&&name!=='message')event.type=name;
+  if(typeof event.type!=='string'||!/^[-a-zA-Z0-9_.]+$/.test(event.type))
+    throw new AppError(502,'上游事件缺少类型','upstream_protocol');
+  if(explicit===undefined&&event.type==='response.completed'&&
+     (event.response?.status!=='completed'||event.error!=null||event.response.error!=null||event.response.incomplete_details!=null))
+    throw new AppError(502,'上游完成事件缺少明确终态','upstream_protocol');
+  if(event.type==='response.done'){
+    const status=event.response?.status;
+    if(!['completed','failed','incomplete'].includes(status)||
+       status==='completed'&&(event.error!=null||event.response.error!=null||event.response.incomplete_details!=null))
+      throw new AppError(502,'上游结束事件缺少明确终态或存在冲突','upstream_protocol');
+    event.type='response.'+status;
+  }
+  // Synthetic event types never provide proof for a spend-limit fallback.
+  return {event,bytes,explicit};
+}
 // Undefined means no identity seen yet. Null records a conflict and must
 // never be replaced by a later response id.
 function observedResponseId(previous,event){
@@ -230,10 +265,10 @@ function receivedTerminalFacts(tail,{current,responseId,output,maxBytes,maxFrame
       const end=tail.indexOf('\n\n',position);if(end<0)break;
       if(++frames>maxFrames)return null;const frame=tail.slice(position,end);position=end+2;
       output?.resize('sse:usage-recovery',frame.length*8);
-      const data=frame.split('\n').filter(line=>line.startsWith('data:')).map(line=>line.slice(5).trimStart()).join('\n');
-      if(!data||data==='[DONE]')continue;if(terminal)return null;
-      output?.resize('sse:usage-recovery',frame.length*8+Buffer.byteLength(data));
-      const event=JSON.parse(data);if(typeof event?.type!=='string'||!/^[-a-zA-Z0-9_.]+$/.test(event.type))return null;
+      const decoded=decodeResponseFrame(frame,bytes=>output?.resize('sse:usage-recovery',frame.length*8+bytes));
+      if(!decoded)continue;
+      if(terminal)return null;
+      const {event}=decoded;
       responseId=observedResponseId(responseId,event);
       if(terminalTypes.has(event.type))terminal=bufferedTerminal(event,responseId);
     }
@@ -285,7 +320,7 @@ export function createResponsesTransport({fetchImpl=fetch,credentials=accountCre
   }
   const stages=createStreamingStageObserver(stageObserver);
   const catalogs=new Map(),activeCatalogReads=new Map(),officialResponses=new WeakSet();
-  async function request(binary,home,path,{payload,signal,sessionId,protocolHeaders={},accept='text/event-stream',onPhase=()=>{},beforeDispatch=async()=>{},onDispatch=()=>{},stage,timing,imageFallback=false,imageEndpoint,onRejection}={}){
+  async function request(binary,home,path,{payload,signal,sessionId,protocolHeaders={},accept='text/event-stream',onPhase=()=>{},beforeDispatch=async()=>{},onDispatch=()=>{},stage,timing,imageEndpoint,onRejection}={}){
     observeTiming(timing,'preDispatch','credentialsStart');
     onPhase('credentials');
     let auth;
@@ -333,8 +368,7 @@ export function createResponsesTransport({fetchImpl=fetch,credentials=accountCre
         const match=typeof details.error.param==='string'&&/^input(?:\[(\d{1,6})\]|\.(\d{1,6}))\.encrypted_content$/.exec(details.error.param);
         classified.encryptedIndex=match?Number(match[1]??match[2]):-1;
       }
-      // A Responses-based image fallback reports host-model usage only.
-      if(!imageFallback&&facts.usage)onRejection?.(facts,upstreamModel(result.headers.get('openai-model')));
+      if(facts.usage)onRejection?.(facts,upstreamModel(result.headers.get('openai-model')));
       throw Object.assign(classified||failure(result.status),{
         meteringUpstreamRejected:facts.unexecuted,...(official?officialErrorFields(details?.error??details):{}),
         ...upstreamHttpMetadata(result),retryAfter:result.status===429?upstreamRetryAfter(result.headers.get('retry-after')):undefined,
@@ -344,12 +378,11 @@ export function createResponsesTransport({fetchImpl=fetch,credentials=accountCre
     return result;
   }
   async function runJson({binary,home,path,payload,imagePlan,sessionId,signal,protocolHeaders,output,onPhase=()=>{},beforeDispatch,onDispatch=()=>{},timing}){
-    if(apiKeyMode&&(!imagePlan?.endpoint||!['native','tool'].includes(imagePlan.mode)||!apiImageShape(payload)))throw Object.assign(new AppError(400,'当前 API Key 暂不支持该图片请求','unsupported_api_route'),{usageKnown:true});
+    if(apiKeyMode&&(!imagePlan?.endpoint||imagePlan.mode!=='native'||!apiImageShape(payload)))throw Object.assign(new AppError(400,'当前 API Key 暂不支持该图片请求','unsupported_api_route'),{usageKnown:true});
     if(!codexJsonRoutes.has(path))throw new AppError(404,'接口不存在');
-    const imageFallback=apiKeyMode&&imagePlan.mode==='tool'?imageToolPayload(payload):null;
     const stage=stages.capture();let usage=null,actualModel,upstreamRequestId,upstreamHttpStatus,dispatched=false,terminal='none',usageState='missing',bodyReadFailed=false;
     try{
-      const result=await request(binary,home,imageFallback?'/responses':path,{payload:imageFallback??payload,imageFallback:!!imageFallback,imageEndpoint:imagePlan?.endpoint,signal,sessionId,protocolHeaders,accept:'application/json',onPhase,beforeDispatch,stage,timing,onDispatch:()=>{dispatched=true;onDispatch();},
+      const result=await request(binary,home,path,{payload,imageEndpoint:apiKeyMode?imagePlan.endpoint:undefined,signal,sessionId,protocolHeaders,accept:'application/json',onPhase,beforeDispatch,stage,timing,onDispatch:()=>{dispatched=true;onDispatch();},
         onRejection:(facts,headerModel)=>{usage=facts.usage;usageState=facts.state;actualModel=facts.actualModel??headerModel;}});
       ({upstreamRequestId,upstreamHttpStatus}=upstreamHttpMetadata(result));
       actualModel=upstreamModel(result.headers.get('openai-model'));
@@ -357,19 +390,11 @@ export function createResponsesTransport({fetchImpl=fetch,credentials=accountCre
       let response=await jsonResponse(result,output,()=>{bodyReadFailed=true;});
       if(!response||typeof response!=='object'||Array.isArray(response))throw new AppError(502,'上游工具响应无效','upstream_protocol');
       terminal='json';
-      if(imageFallback){
-        const image=response.output?.find?.(item=>item.type==='image_generation_call'&&item.status==='completed'&&typeof item.result==='string'&&item.result);
-        actualModel=undefined;
-        const model=Array.isArray(response.tools)?response.tools.find(tool=>tool?.type==='image_generation')?.model:null;
-        if(response.status!=='completed'||!image||!['gpt-image-2','gpt-image-2-codex'].includes(model))throw new AppError(502,'第三方图片工具没有返回图片','upstream_protocol');
-        // Responses usage covers the host model; the provider does not expose image usage.
-        response={created:response.created_at,data:[{b64_json:image.result}]};
-      }else{
-        ({usage,state:usageState}=responseUsageState(response));
-        actualModel=upstreamModel(response.model)??actualModel;
-      }
+      ({usage,state:usageState}=responseUsageState(response));
+      actualModel=upstreamModel(response.model)??actualModel;
       if(!Array.isArray(response.data)||!response.data.length||apiKeyMode&&response.data.length!==(payload.n??1)||response.data.some(image=>typeof image?.b64_json!=='string'||!image.b64_json))throw new AppError(502,'上游图片响应缺少图片数据','upstream_protocol');
-      return {input:0,output:0,cached:0,...usage,usageKnown:!!usage,meteringDiagnostic:transportMeteringDiagnostic({usageKnown:!!usage,usageState,terminal,dispatched}),...(actualModel?{actualModel}:{}),...(upstreamRequestId?{upstreamRequestId}:{}),upstreamHttpStatus,response};
+      const imageUsage=imageUsageDetails(response.usage,usage);
+      return {input:0,output:0,cached:0,...usage,usageKnown:!!usage,...(imageUsage?{imageUsage}:{}),meteringDiagnostic:transportMeteringDiagnostic({usageKnown:!!usage,usageState,terminal,dispatched}),...(actualModel?{actualModel}:{}),...(upstreamRequestId?{upstreamRequestId}:{}),upstreamHttpStatus,response};
     }catch(error){
       upstreamRequestId??=safeUpstreamRequestId(error.upstreamRequestId);
       upstreamHttpStatus??=error.upstreamHttpStatus;
@@ -445,15 +470,15 @@ export function createResponsesTransport({fetchImpl=fetch,credentials=accountCre
         lifecycle.length=0;output?.resize('sse:api-lifecycle',0);
       };
       const consume=async(frame,complete=true)=>{
-        output?.resize('sse:parse',frame.length*8);const data=frame.split('\n').filter(l=>l.startsWith('data:')).map(l=>l.slice(5).trimStart()).join('\n');if(!data||data==='[DONE]'){output?.resize('sse:parse',0);return;}
-        const eventBytes=Buffer.byteLength(data);output?.resize('sse:event',eventBytes);
-        let event;try{event=JSON.parse(data);}catch{throw new AppError(502,'上游事件格式无效','upstream_protocol');}
-        if(typeof event.type!=='string'||!/^[-a-zA-Z0-9_.]+$/.test(event.type))throw new AppError(502,'上游事件缺少类型','upstream_protocol');
+        output?.resize('sse:parse',frame.length*8);
+        const decoded=decodeResponseFrame(frame,bytes=>output?.resize('sse:event',bytes));
+        if(!decoded){output?.resize('sse:parse',0);return;}
+        const {event,bytes:eventBytes,explicit}=decoded;
         // Reject any data after the first parsed terminal before it can replace
         // the confirmed billable model, token counts or account health.
         if(completed)throw new AppError(502,'上游结束后仍返回事件','upstream_protocol');
         observedId=observedResponseId(observedId,event);
-        const eventTerminal=terminalTypes.get(event.type),creditCode=apiKeyMode&&apiStreamCredit(event,official);
+        const eventTerminal=terminalTypes.get(event.type),creditCode=apiKeyMode&&explicit===event.type&&apiStreamCredit(event,official);
         if(conflictingReceipt(event,observedId,eventTerminal)||
           creditCode&&apiResponseId&&event.response!=null&&event.response.id!==apiResponseId){
           terminal=eventTerminal??'none';meteringUncertain=true;
@@ -465,7 +490,7 @@ export function createResponsesTransport({fetchImpl=fetch,credentials=accountCre
           try{if(typeof timing?.upstreamEvent==='function'){timingTerminalToken=timing.upstreamEvent(event);if(timingTerminalToken&&typeof timingTerminalToken.then==='function'){void Promise.resolve(timingTerminalToken).catch(()=>{});timingTerminalToken=null;}else timingTerminalObserved=true;}}catch{}
         }
         stage.content(event);
-        if(apiLifecycleOpen&&['response.created','response.in_progress'].includes(event.type)&&
+        if(apiLifecycleOpen&&explicit===event.type&&['response.created','response.in_progress'].includes(event.type)&&
           !creditSignal&&event.error==null&&event.usage==null&&event.output==null&&event.output_text==null&&
           emptyApiResponse(event.response)&&event.response.error==null&&event.response.response==null&&
           event.response.output_text==null&&event.response.status==='in_progress'&&
@@ -524,13 +549,31 @@ export function createResponsesTransport({fetchImpl=fetch,credentials=accountCre
         if(collectOutput&&event.type==='response.output_item.done'&&Number.isSafeInteger(event.output_index)&&event.output_index>=0&&event.item){const previous=finishedItems.get(event.output_index)?.bytes||0;const next=retainedItems-previous+eventBytes;output?.resize('sse:items',next);retainedItems=next;finishedItems.set(event.output_index,{item:event.item,bytes:eventBytes});}
         await deliver(event);output?.resize('sse:event',0);output?.resize('sse:parse',0);
       };
-      let receiving=false;
+      let receiving=false,afterCR=false,searchFrom=0;
       readingBody=true;for await(const chunk of response.body){
         readingBody=false;
         observeTiming(timing,'rawChunk',chunk.byteLength);
         if(!receiving){receiving=true;onPhase('streaming');}
-        output?.resize('sse:chunk',chunk.byteLength);output?.resize('sse:scratch',chunk.byteLength*2+(buffer.length+chunk.byteLength)*4);buffer=(buffer+decoder.decode(chunk,{stream:true})).replaceAll('\r\n','\n');output?.resize('sse:buffer',buffer.length*2);output?.resize('sse:scratch',0);
-        let at;while((at=buffer.indexOf('\n\n'))!==-1){receivedTail=buffer.slice(at+2);await consume(buffer.slice(0,at));output?.resize('sse:scratch',(buffer.length-at-2)*2);buffer=receivedTail;receivedTail='';output?.resize('sse:buffer',buffer.length*2);output?.resize('sse:scratch',0);}output?.resize('sse:chunk',0);readingBody=true;
+        output?.resize('sse:chunk',chunk.byteLength);output?.resize('sse:scratch',chunk.byteLength*2+(buffer.length+chunk.byteLength)*4);
+        // A CR is a complete SSE line ending even if the next chunk never comes.
+        let text=decoder.decode(chunk,{stream:true});
+        if(text){
+          const skipLF=afterCR&&text.startsWith('\n');
+          afterCR=text.endsWith('\r');
+          if(skipLF)text=text.slice(1);
+          buffer+=text.replace(/\r\n?/g,'\n');
+        }
+        output?.resize('sse:buffer',buffer.length*2);output?.resize('sse:scratch',0);
+        let at;
+        while((at=buffer.indexOf('\n\n',searchFrom))!==-1){
+          searchFrom=0;
+          receivedTail=buffer.slice(at+2);
+          await consume(buffer.slice(0,at));
+          output?.resize('sse:scratch',(buffer.length-at-2)*2);
+          buffer=receivedTail;receivedTail='';
+          output?.resize('sse:buffer',buffer.length*2);output?.resize('sse:scratch',0);
+        }
+        searchFrom=Math.max(0,buffer.length-1);output?.resize('sse:chunk',0);readingBody=true;
       }readingBody=false;
       output?.resize('sse:scratch',buffer.length*2+8);buffer+=decoder.decode();output?.resize('sse:buffer',buffer.length*2);output?.resize('sse:scratch',0);if(buffer.trim())await consume(buffer,false);buffer='';output?.resize('sse:buffer',0);
       if(!completed){if(creditSignal)throw creditError();throw new AppError(502,'上游连接提前结束，本次用量可能未计入累计','upstream_incomplete');}

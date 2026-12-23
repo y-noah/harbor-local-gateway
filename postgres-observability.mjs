@@ -40,7 +40,7 @@ async function formatObservation(store,row,at,{authorization,metadataOnly,window
   const book=quote.state==='unpriced'&&quote.revision?await store.pricingBook(quote.revision):undefined;
   if(estimate?.basis==='configured_rate_range'&&!estimate.source&&quote.revision===estimate.revision){
     // Older writers saved the endpoints but omitted their explanation.
-    const fromBook=estimatedPriceRange(row,quote,book);
+    const fromBook=estimatedPriceRange(row,quote,book,terminal?.image_usage);
     if(fromBook&&fromBook.low_exact===estimate.low_exact&&fromBook.high_exact===estimate.high_exact)estimate=fromBook;
   }
   const pricingDiagnostic=requestPricingDiagnostic({request:row,quote,projection,book});

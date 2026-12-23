@@ -179,3 +179,16 @@ test('Claude Haiku 5.5 uses the long-prompt rate after 100,000 input tokens incl
  assert.equal(quoteReference({...row,input:100000},book).totalAtoms,4600500000n);
  assert.equal(quoteReference({...row,input:100001},book).totalAtoms,23003000000n);
 });
+
+test('image breakdown narrows estimates only for consistent uncached receipts',async()=>{
+ const {imageUsageDetails}=await import('../request-metering-diagnostic.mjs');
+ const row={model:'gpt-image-2',source_channel:'images/generations',ended:1,input:6,output:425,cached:0};
+ const raw={total_tokens:431,input_tokens_details:{text_tokens:6,image_tokens:0,cached_tokens:0},output_tokens_details:{image_tokens:425,text_tokens:0,reasoning_tokens:0}};
+ const estimate=(data,changes={})=>estimatedPriceRange({...row,...changes},{state:'unpriced',revision:'test'},{},imageUsageDetails(data,row));
+ assert.equal(estimate(raw).low_exact,'0.01278');assert.equal(estimate(raw).high_exact,'0.01278');
+ for(const data of [null,{...raw,total_tokens:430},{...raw,input_tokens_details:{text_tokens:5,image_tokens:0}},{...raw,output_tokens_details:{image_tokens:424}},{...raw,output_tokens_details:{image_tokens:425,reasoning_tokens:1}}]){
+  assert.equal(estimate(data).high_exact,'0.012798');
+ }
+ assert.equal(estimate(raw,{cached:1}),null);
+ assert.equal(estimate(raw,{usage_unknown:true}),null);
+});

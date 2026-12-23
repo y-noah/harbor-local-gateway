@@ -250,7 +250,7 @@ export function createPostgresPricingRuntime(store,{clock=Date.now,fetchImpl=fet
     if(!Array.isArray(history))continue;
     const terminal=history.at(-1);
     if(terminal?.phase!==row.status||terminal.at!==row.ended)continue;
-    const estimate=estimatedPriceRange(row,quoteReference(row,book,row.price_version),book);
+    const estimate=estimatedPriceRange(row,quoteReference(row,book,row.price_version),book,terminal.image_usage);
     if(!estimate)continue;
     terminal.estimated_price=estimate;
     await store.run('UPDATE harbor.requests SET phase_history=$1 WHERE id=$2',JSON.stringify(history),row.id);

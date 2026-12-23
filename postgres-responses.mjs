@@ -623,7 +623,7 @@ export function createPostgresResponsesHandler({store,companyMode=false,readAiWe
       // or encrypted receipt race the intermediate write; recordAttempts rejects
       // stale progress. A source switch still waits for its dispatch evidence.
       settlementAttempted=true;if(consumption?.schemaAvailable)result={...result,consumptionAttempts:attemptSnapshot(),...(consumptionSelection?{consumptionSelection}:{})};const at=clock();
-      receipt.settlement={requestId,at,result:Object.fromEntries(['status','input','output','cached','usageKnown','actualModel','upstreamRequestId','consumptionAttempts','consumptionSelection','quotaSubjectDenial','meteringDiagnostic','handoffContext','handoffTranscriptAccepted','upstreamHttp'].filter(key=>result[key]!==undefined).map(key=>[key,result[key]]))};
+      receipt.settlement={requestId,at,result:Object.fromEntries(['status','input','output','cached','usageKnown','actualModel','upstreamRequestId','consumptionAttempts','consumptionSelection','quotaSubjectDenial','meteringDiagnostic','imageUsage','handoffContext','handoffTranscriptAccepted','upstreamHttp'].filter(key=>result[key]!==undefined).map(key=>[key,result[key]]))};
       const saved=await settleWithReceipt(store,meteringRecovery,requestId,result,at);
       await extraBoundary?.settle();
       return saved.persisted;

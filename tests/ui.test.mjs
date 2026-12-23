@@ -3785,6 +3785,8 @@ test('会话弹窗先取得可操作的真实绑定，再开始查询参考金�
 test('请求详情显示结算时的估算依据并转义配置来源',async()=>{
  const page=await ui(()=>response({})),render=estimate=>page.run('phaseDetail('+JSON.stringify({id:'s',estimatedPrice:estimate,timeline:[],started:1,ended:2})+')');
  const range={low_exact:'1',high_exact:'2'},configured=render({...range,basis:'configured_rate_range',lowModel:'lo',highModel:'hi',source:'<img src=x>'});
+ const image=render({basis:'configured_rate_range',low_exact:'0.01278',high_exact:'0.01278',lowModel:'gpt-image-2',highModel:'gpt-image-2',source:'fixture'});
+ assert.match(image,/预估金额/);assert.match(image,/图片参考费率/);assert.doesNotMatch(image,/预估范围|下界/);
  assert.match(configured,/下界 lo，上界 hi/);assert.match(configured,/来源：&lt;img src=x&gt;/);assert.doesNotMatch(configured,/<img src=x>/);
  assert.match(render({...range,basis:'calibrated_usage_range_v1',trainingCount:12,calibrationCount:10,holdoutCount:8,coverage:.875,relativeError:.02,maxObservedError:.05,singleErrorBudget:.07}),/独立验证 8 笔。验证集中 87.50%/);
  assert.match(render({...range,basis:'configured_rate_range'}),/结算时未保存详细依据/);

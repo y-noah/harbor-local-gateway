@@ -1,3 +1,4 @@
+import {canonicalImageUsage} from './request-metering-diagnostic.mjs';
 import {rollingReferenceWindow} from './reference-window.mjs';
 import {createHash} from 'node:crypto';
 import seed from './pricing-data.mjs';
@@ -94,19 +95,22 @@ export function quoteReference(row,book={rates:seed.rates,aliases:[]},revision=n
 // retain total input but do not distinguish text inputs from image inputs.
 export const standardImageEstimateModels=Object.freeze(['gpt-image-2','gpt-image-2-2026-04-21']);
 const imageTwoStandard={textInput:'5',imageInput:'8',imageOutput:'30',source:'https://developers.openai.com/api/docs/pricing#multimodal-image-pricing'};
-function standardImageEstimate(row,quote,model){
+function standardImageEstimate(row,quote,model,imageUsage){
   if(!standardImageEstimateModels.includes(model)||!['images/generations','images/edits'].includes(row.source_channel)||
      ![row.input,row.output].every(value=>Number.isSafeInteger(value)&&value>=0)||row.cached!==0)return null;
   const output=BigInt(row.output)*priceMicros(imageTwoStandard.imageOutput);
-  const amount=input=>exactUsd(BigInt(row.input)*priceMicros(input)+output);
+  const split=canonicalImageUsage(imageUsage,row);
+  const amount=input=>exactUsd(output+(split?
+    BigInt(split.textInput)*priceMicros(imageTwoStandard.textInput)+BigInt(split.imageInput)*priceMicros(imageTwoStandard.imageInput):
+    BigInt(row.input)*priceMicros(input)));
   return {basis:'configured_rate_range',revision:quote.revision,low_exact:amount(imageTwoStandard.textInput),
     high_exact:amount(imageTwoStandard.imageInput),lowModel:model,highModel:model,source:imageTwoStandard.source};
 }
 // Reference estimates remain separate from the exact quote used for quotas.
-export function estimatedPriceRange(row,quote,book){
+export function estimatedPriceRange(row,quote,book,imageUsage){
   if(quote?.state!=='unpriced'||!row.ended||row.usage_unknown)return null;
   const model=row.billing_model||row.model,range=Array.isArray(book?.estimateRanges)?book.estimateRanges.find(item=>item.model===model):null;
-  if(!range)return standardImageEstimate(row,quote,model);
+  if(!range)return standardImageEstimate(row,quote,model,imageUsage);
   const official=book.rates[referenceModel(model,row.started,book)];
   const amounts=[];
   for(const name of [range.low,range.high]){

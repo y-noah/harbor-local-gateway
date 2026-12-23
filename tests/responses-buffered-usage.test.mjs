@@ -167,3 +167,13 @@ test('订阅和 API 流在交付前或断线后都拒绝其他响应及状态矛
     ['upstream_protocol',true,101,terminal.response.model]);
  }
 });
+
+test('buffered Codex done uses the live decoder and requires an unambiguous final status',async()=>{
+ const done={...terminal,type:'response.done'};
+ for(const tail of [frame(done),'event: response.done\rdata: '+JSON.stringify({response:terminal.response})+'\r\r']){
+  const {error}=await scenario({tail});assert.equal(error.usageKnown,true);assert.equal(error.input,101);
+ }
+ for(const tail of [frame(done)+frame(terminal),frame({type:'response.done',response:{usage:terminal.response.usage}}),'event: response.failed\n'+frame(done)]){
+  assert.equal((await scenario({tail})).error.usageKnown,false);
+ }
+});

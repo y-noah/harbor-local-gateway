@@ -3,7 +3,7 @@ import {beginRoutingTransactionTiming,noteDatabasePoolCheckout} from './request-
 import {markSettledDeviceVerified} from './postgres-device-access.mjs';
 import {rollingReferenceWindow} from './reference-window.mjs';
 import {installEstimateSummary,savePriceEstimate} from './postgres-estimate-summary.mjs';
-import {normalizeSettlementUsage} from './request-metering-diagnostic.mjs';
+import {canonicalImageUsage,normalizeSettlementUsage} from './request-metering-diagnostic.mjs';
 import {createDepartmentScopeIssuer,requireDepartmentScope} from './department-access.mjs';
 import {verifyDepartmentIsolationAvailability,assertDepartmentIsolationReadiness} from './postgres-departments.mjs';
 import {canonicalStreamTiming} from './request-stream-timing-facts.mjs';
@@ -412,9 +412,13 @@ export class PostgresStore{
       const streamTiming=canonicalStreamTiming(result.streamTiming);
       const upstreamHttp=upstreamHttpObservations(result.upstreamHttp);
       const terminal={phase:status,at,...(streamTiming?{stream_timing:streamTiming}:{}),...(metering?{metering}:{}),...(upstreamHttp.length?{upstream_http:upstreamHttp}:{})};
+      if(usageKnown&&['images/generations','images/edits'].includes(row.source_channel)){
+        const details=canonicalImageUsage(result.imageUsage,{input,output,cached});
+        if(details)terminal.image_usage=details;
+      }
       const book=books.get(prior.revision);
       if(next.price_version===prior.revision){
-        const estimate=prior.state==='unmetered'?usageEstimateFromBook(next,terminal,book):estimatedPriceRange(next,prior,book);
+        const estimate=prior.state==='unmetered'?usageEstimateFromBook(next,terminal,book):estimatedPriceRange(next,prior,book,terminal.image_usage);
         if(estimate)terminal.estimated_price=estimate;
       }
       let history;try{history=JSON.parse(row.phase_history);}catch{}if(!Array.isArray(history))history=[];

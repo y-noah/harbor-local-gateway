@@ -341,3 +341,40 @@ for(const stream of [false,true])test('overload '+(stream?'after SSE starts':'be
  const account=app.store.get('SELECT state,last_error,route_block FROM accounts');assert.equal(account.state,'ready');assert.equal(account.last_error,null);assert.equal(account.route_block,null);
  const request=app.store.get('SELECT status,error FROM requests');assert.equal(request.status,'unknown');assert.equal(request.error,'上游服务当前过载，请稍后重试');assert.equal(app.store.get('SELECT unmetered FROM keys').unmetered,1);
 });
+
+test('Codex done and event-only frames preserve tool output, UTF-8 and usage across splits',async()=>{
+ for(const nl of ['\n','\r\n','\r']){
+  const text=[': heartbeat','','event: response.output_item.done','data: {"output_index":0,','data: "item":'+JSON.stringify({...output,arguments:'{"path":"你好"}'})+'}','','event: response.done','data: '+JSON.stringify({response:complete([]).response}),'','data: [DONE]','',''].join(nl);
+  const {transport,calls}=fixtureTransport(()=>new Response(new ReadableStream({start(c){for(const b of Buffer.from(text))c.enqueue(Uint8Array.of(b));c.close();}}),{headers:{'Content-Type':'text/event-stream'}}));
+  const events=[],r=await transport.run({binary:'unused',home:'fixture',payload:validateResponses({model,input:[]}),sessionId:'fixture',collectOutput:true,onEvent:async e=>events.push(e)});
+  assert.equal(r.terminal.type,'response.completed');assert.equal(r.response.output[0].arguments,'{"path":"你好"}');
+  assert.deepEqual(events.map(e=>e.type),['response.output_item.done']);assert.deepEqual([r.input,r.output,r.cached,calls.length],[80,10,20,1]);
+ }
+});
+test('Codex response.done respects explicit status and rejects ambiguous receipts',async()=>{
+ const run=async events=>{
+  const {transport}=fixtureTransport(()=>eventStream(events));
+  return transport.run({binary:'unused',home:'fixture',payload:validateResponses({model,input:[]}),sessionId:'fixture'});
+ };
+ const done=status=>({type:'response.done',response:{...complete([]).response,status}});
+ assert.equal((await run([done('completed')])).terminal.type,'response.completed');
+ for(const status of [undefined,'in_progress','cancelled'])await assert.rejects(run([done(status)]),{code:'upstream_protocol'});
+ await assert.rejects(run([done('failed')]),{code:'upstream_incomplete',input:80});
+ await assert.rejects(run([done('incomplete')]),{code:'upstream_incomplete',input:80});
+ await assert.rejects(run([complete([]),done('completed')]),{code:'upstream_protocol'});
+ await assert.rejects(run([{type:'response.created',response:{id:'different'}},done('completed')]),{code:'upstream_protocol'});
+});
+
+test('SSE event names cannot turn a missing receipt or an error into a completed response',async()=>{
+ for(const body of ['event: response.completed\ndata: {}','event: response.completed\ndata: {"type":"error"}',
+  'data: null','data: {"type":"response.done","response":{"status":"completed","error":{"code":"bad"}}}']){
+  const {transport}=fixtureTransport(()=>new Response(Buffer.from(body+'\n\n')));
+  await assert.rejects(transport.run({binary:'unused',home:'fixture',payload:validateResponses({model,input:[]})}),{code:'upstream_protocol'});
+ }
+});
+
+test('unrelated SSE wrapper labels do not override explicit Responses types',async()=>{
+ const {transport}=fixtureTransport(()=>new Response(Buffer.from('event: upstream\ndata: '+JSON.stringify(complete([]))+'\n\n')));
+ const r=await transport.run({binary:'unused',home:'fixture',payload:validateResponses({model,input:[]})});
+ assert.equal(r.input,80);
+});

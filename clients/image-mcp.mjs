@@ -19,6 +19,29 @@ function imageMime(data){
   if(data.toString('ascii',0,4)==='RIFF'&&data.toString('ascii',8,12)==='WEBP')return 'image/webp';
   throw Error('文件不是支持的 PNG、JPEG 或 WebP 图片');
 }
+// Read only headers. Never decode, crop or overwrite the original image.
+function imageDimensions(b,mime){
+  const size=(w,h)=>w&&h?w+'x'+h:undefined;
+  if(mime==='image/png'&&b.length>=24&&b.toString('latin1',12,16)==='IHDR')return size(b.readUInt32BE(16),b.readUInt32BE(20));
+  if(mime==='image/webp'){
+    const kind=b.toString('latin1',12,16);
+    if(kind==='VP8X'&&b.length>=30)return size(1+b.readUIntLE(24,3),1+b.readUIntLE(27,3));
+    if(kind==='VP8L'&&b.length>=25&&b[20]===47){
+      const bits=b.readUInt32LE(21);
+      return size(1+(bits&16383),1+((bits>>>14)&16383));
+    }
+    if(kind==='VP8 '&&b.length>=30&&b.readUIntBE(23,3)===0x9d012a)return size(b.readUInt16LE(26)&16383,b.readUInt16LE(28)&16383);
+  }
+  if(mime==='image/jpeg'){
+    for(let i=2;i+9<=b.length&&i<1048576&&b[i]===255;){
+      const marker=b[i+1],length=b.readUInt16BE(i+2);
+      if(marker===255){i++;continue;}
+      if(length<2||i+2+length>b.length||marker===218||marker===217)break;
+      if(length>=8&&marker>=192&&marker<=207&&![196,200,204].includes(marker))return size(b.readUInt16BE(i+7),b.readUInt16BE(i+5));
+      i+=2+length;
+    }
+  }
+}
 async function gatewayImageError(response){
   const descriptions={401:'员工 Key 或设备认证未通过',403:'网关拒绝了这次图片请求',429:'请求达到额度或速率限制'};
   let detail=descriptions[response.status]??'请检查网关请求记录';
@@ -30,6 +53,11 @@ async function gatewayImageError(response){
         const {done,value}=await reader.read();
         if(done){
           const code=JSON.parse(Buffer.concat(chunks).toString()).error?.code;
+          if(response.status===502){
+            if(code==='upstream_error')detail='上游图片服务返回错误';
+            if(code==='upstream_connection')detail='网关与上游图片服务的连接中断';
+            if(code==='upstream_protocol')detail='上游图片响应格式异常或缺少图片';
+          }
           if(code==='department_model_not_allowed')detail='团队未开放图片模型，请联系管理员';
           if(code==='protected_subscription_unavailable')detail='文件保护要求使用内部订阅，当前没有可用订阅';
           if(code==='protected_file_requires_subscription')detail='此会话含受保护材料，需使用内部订阅';
@@ -41,6 +69,9 @@ async function gatewayImageError(response){
       }
     }catch{}finally{await reader.cancel().catch(()=>{});}
   }
+  const id=response.headers?.get('x-harbor-request')||response.headers?.get('x-harbor-request-id');
+  if(response.status===502)detail+='，请先核对是否出图和扣费';
+  if(/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id))detail+='，Harbor 请求编号 '+id;
   return Error(`图片请求失败（HTTP ${response.status}）：${detail}。未自动重试`);
 }
 export async function createImageTool({root,baseUrl,key,localToken,fetchImpl=fetch}){
@@ -80,7 +111,10 @@ export async function createImageTool({root,baseUrl,key,localToken,fetchImpl=fet
       if(!Array.isArray(value.data)||value.data.length!==1||typeof value.data[0]?.b64_json!=='string'||!value.data[0].b64_json||!/^[A-Za-z0-9+/]+={0,2}$/.test(value.data[0].b64_json))throw Error('网关未返回有效图片；未自动重试');
       const bytes=Buffer.from(value.data[0].b64_json,'base64');const mimeType=imageMime(bytes);
       signal?.throwIfAborted();await output.writeFile(bytes);await output.sync();succeeded=true;
-      return {content:[{type:'text',text:JSON.stringify({path:target,mimeType,bytes:bytes.length})},{type:'image',mimeType,data:bytes.toString('base64')}]};
+      const actual_size=imageDimensions(bytes,mimeType);
+      const requested_size=args.size?.match(/^(\d+)[xX×](\d+)$/)?.slice(1).join('x');
+      const size_mismatch=requested_size&&actual_size?requested_size!==actual_size:undefined;
+      return {content:[{type:'text',text:JSON.stringify({path:target,mimeType,bytes:bytes.length,requested_size,actual_size,size_mismatch,...(size_mismatch?{warning:'上游尺寸与请求不符，已保留原图，请按实际尺寸交付'}:{})})},{type:'image',mimeType,data:bytes.toString('base64')}]};
     }finally{
       await output.close();
       if(!succeeded){const {unlink}=await import('node:fs/promises');await unlink(target).catch(()=>{});}
@@ -98,7 +132,7 @@ export async function serve({input=process.stdin,output=process.stdout,generate}
     const id=message.id;
     if(message.method==='initialize'){send({id,result:{protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'harbor-image',version:'1.0.0'}}});return;}
     if(message.method==='ping'){send({id,result:{}});return;}
-    if(message.method==='tools/list'){send({id,result:{tools:[{name:'image_generate',description:'通过 Harbor 现有 Codex 订阅生成或修改图片并保存工作区。需要改图时传 reference_paths；失败不自动重试。',inputSchema:schema}]}});return;}
+    if(message.method==='tools/list'){send({id,result:{tools:[{name:'image_generate',description:'通过 Harbor 使用 gpt-image-2 生成或修改图片并保存到工作区。需要改图时传 reference_paths；失败不自动重试。',inputSchema:schema}]}});return;}
     if(message.method!=='tools/call'){send({id,error:{code:-32601,message:'Method not found'}});return;}
     if(message.params?.name!=='image_generate'){send({id,error:{code:-32602,message:'Unknown tool'}});return;}
     if(pending.has(id)){send({id,error:{code:-32600,message:'Duplicate request ID'}});return;}

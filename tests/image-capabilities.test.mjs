@@ -10,8 +10,8 @@ const payload={model:'gpt-image-2',prompt:'hello',images:[{image_url:'data:image
 const path='/images/edits';
 
 test('image plan depends on protocol, catalog and shape, not a global host allowlist',()=>{
- assert.equal(imageApiPlan(bridge,payload).mode,'tool');
- for(const account of [official,provider,{...bridge,platform_models:provider.platform_models}])
+ assert.equal(imageApiPlan({auth_mode:'subscription'},payload),null);
+ for(const account of [official,provider,bridge,{...bridge,platform_models:provider.platform_models}])
   assert.equal(imageApiPlan(account,payload).mode,'native');
  for(const account of [{...provider,platform_models:'broken'},{...provider,platform_models:'[]'},
    {...provider,platform_config:'{"external_protocol":"messages"}'},{...provider,platform_config:'{"provider_family":"gemini"}'},
@@ -26,7 +26,7 @@ test('image plan depends on protocol, catalog and shape, not a global host allow
 });
 
 test('official and third-party Images pass native edits through once, preserving image metering',async()=>{
- for(const account of [official,provider]){
+ for(const account of [official,provider,bridge]){
   const calls=[];
   const transport=createResponsesTransport({apiKeyMode:true,credentials:async()=>({token:'synthetic',baseUrl:account.external_api_base_url}),
     fetchImpl:async(url,options)=>{calls.push({url,body:JSON.parse(options.body)});return Response.json({data:[{b64_json:'eA=='}],usage:{input_tokens:7,output_tokens:9}});}});
@@ -44,4 +44,22 @@ test('endpoint changes abort before dispatch, partial batches and upstream rejec
  await assert.rejects(run(bridge),{code:'upstream_configuration'});assert.equal(dispatched,0);
  await assert.rejects(run(provider),{code:'upstream_protocol'});assert.equal(calls,1);
  await assert.rejects(run(provider),{upstreamHttpStatus:404});assert.equal(calls,2);
+});
+
+test('subscription and AiWeLink keep separate origins and credentials on both image operations',async()=>{
+ for(const apiKeyMode of [true,false]){
+  const calls=[];
+  const transport=createResponsesTransport({apiKeyMode,credentials:async()=>({token:'fixture',accountId:'subscription-id',baseUrl:bridge.external_api_base_url}),
+   fetchImpl:async(url,options)=>{
+    calls.push(url);
+    assert.equal(options.headers['ChatGPT-Account-ID'],apiKeyMode?undefined:'subscription-id');
+    return Response.json({data:[{b64_json:'eA=='}]});
+   }});
+  for(const [route,body] of [[path,payload],['/images/generations',{model:payload.model,prompt:'draw'}]]){
+   const result=await transport.runJson({path:route,payload:body,imagePlan:apiKeyMode?imageApiPlan(bridge,body):null});
+   assert.equal(result.usageKnown,false);
+  }
+  const base=apiKeyMode?bridge.external_api_base_url:'https://chatgpt.com/backend-api/codex';
+  assert.deepEqual(calls,[base+path,base+'/images/generations']);
+ }
 });

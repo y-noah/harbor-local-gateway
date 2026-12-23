@@ -1,5 +1,5 @@
 import {canonicalStreamTiming} from './request-stream-timing-facts.mjs';
-import {normalizeSettlementUsage} from './request-metering-diagnostic.mjs';
+import {canonicalImageUsage,normalizeSettlementUsage} from './request-metering-diagnostic.mjs';
 import {safeUpstreamRequestId} from './request-parameters.mjs';
 import {upstreamHttpObservations} from './upstream-http.mjs';
 import {createCipheriv,createDecipheriv,randomBytes,hkdfSync} from 'node:crypto';
@@ -25,7 +25,8 @@ function facts(command){
   const consumptionAttempts=result.consumptionAttempts===undefined?undefined:normalizeConsumptionAttempts(result.consumptionAttempts);
   const consumptionSelection=canonicalConsumptionSelection(result.consumptionSelection,consumptionAttempts);if(consumptionSelection)assertConsumptionSelectionUsage(result);
   const {input,output,cached,usageKnown,meteringDiagnostic}=normalizeSettlementUsage(result);
-  return {type:'settle',requestId:command.requestId,at:command.at,result:{status,input,output,cached,usageKnown,...(handoffContext===undefined?{}:{handoffContext}),...(result.handoffTranscriptAccepted===true?{handoffTranscriptAccepted:true}:{}),...(meteringDiagnostic?{meteringDiagnostic}:{}),...(result.quotaSubjectDenial===true?{quotaSubjectDenial:true}:{}),...(streamTiming?{streamTiming}:{}),...(actualModel===undefined?{}:{actualModel}),...(upstreamRequestId?{upstreamRequestId}:{}),...(upstreamHttp.length?{upstreamHttp}:{}),...(chat===undefined?{}:{chat}),...(consumptionAttempts===undefined?{}:{consumptionAttempts}),...(consumptionSelection===undefined?{}:{consumptionSelection})}};
+  const imageUsage=usageKnown&&canonicalImageUsage(result.imageUsage,{input,output,cached});
+  return {type:'settle',requestId:command.requestId,at:command.at,result:{status,input,output,cached,usageKnown,...(imageUsage?{imageUsage}:{}),...(handoffContext===undefined?{}:{handoffContext}),...(result.handoffTranscriptAccepted===true?{handoffTranscriptAccepted:true}:{}),...(meteringDiagnostic?{meteringDiagnostic}:{}),...(result.quotaSubjectDenial===true?{quotaSubjectDenial:true}:{}),...(streamTiming?{streamTiming}:{}),...(actualModel===undefined?{}:{actualModel}),...(upstreamRequestId?{upstreamRequestId}:{}),...(upstreamHttp.length?{upstreamHttp}:{}),...(chat===undefined?{}:{chat}),...(consumptionAttempts===undefined?{}:{consumptionAttempts}),...(consumptionSelection===undefined?{}:{consumptionSelection})}};
 }
 
 // Same bounded, fsynced spool mechanism, but a separate directory, encryption

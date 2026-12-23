@@ -163,3 +163,13 @@ test('encrypted Responses receipts preserve context across restart and accept ol
   await recovery.flush();
   assert.deepEqual(replayed,cases.map(([id,context])=>[id,context.handoffContext,context.handoffTranscriptAccepted]));
 });
+
+test('image receipt recovery retains only validated numerical breakdowns',async t=>{
+ const directory=await mkdtemp(join(tmpdir(),'harbor-image-metering-')),calls=[];
+ const recovery=await MeteringRecovery.create({finish:async(...args)=>calls.push(args)},{encryptionKey:randomBytes(32),directory,flushMs:10000});
+ t.after(async()=>{await recovery.close();await rm(directory,{recursive:true,force:true});});
+ for(const textInput of [3,4])recovery.settle('img-'+textInput,{input:13,output:10,cached:0,usageKnown:true,imageUsage:{textInput,imageInput:10,imageOutput:10,extra:'secret'}},1000);
+ await recovery.flush();assert.equal(calls.length,2);
+ assert.deepEqual(calls.find(([id])=>id==='img-3')[1].imageUsage,{textInput:3,imageInput:10,imageOutput:10});
+ assert.equal(calls.find(([id])=>id==='img-4')[1].imageUsage,undefined);
+});
